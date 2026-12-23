@@ -365,3 +365,87 @@ test('synced chat directory, push names & unread counts persist across restarts'
     assert.equal(byJid.get(GRP)?.archived, true);
 });
 
+test('multi-chunk history sync never inflates unread, counts archived unread chats (not messages), and suppresses blank pinned ghosts', async (t) => {
+    const ACTIVE = '2348010101010@s.whatsapp.net';
+    const ARCH1 = '2348020202020@s.whatsapp.net';
+    const ARCH2 = '2348030303030@s.whatsapp.net';
+    const DUP_LID = '79999999999999@lid';
+    const GHOST = '2348040404040@s.whatsapp.net';
+    const ctx = await startHarness();
+    t.after(() => ctx.cleanup());
+
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Pre-existing wrong archive flag on ACTIVE (simulating earlier stale snapshot)
+    ctx.chatStore.setArchived(ACTIVE, true);
+
+    // Chunk 1: INITIAL_BOOTSTRAP — 2 archived chats with 50 + 44 = 94 unread messages total
+    ctx.handle.handleHistorySync({
+        syncType: 0,
+        chats: [
+            { id: ACTIVE, name: 'Active Friend', conversationTimestamp: nowSec - 60, unreadCount: 3, pinned: { toNumber: () => 0 } },
+            { id: ARCH1, name: 'Archived Group 1', conversationTimestamp: nowSec - 120, archived: true, unreadCount: 50 },
+            { id: ARCH2, name: 'Archived Group 2', conversationTimestamp: nowSec - 180, archived: true, unreadCount: 44 },
+            { id: DUP_LID, name: 'Shadow Dup', pnhDuplicateLidThread: true, conversationTimestamp: nowSec - 30, unreadCount: 9 },
+        ],
+        messages: [
+            makeMsg({ id: 'B1', jid: ACTIVE, text: 'hello', ts: nowSec - 100 }),
+        ],
+    });
+
+    // Chunk 2: RECENT follow-up with newer historical messages and no unreadCount
+    ctx.handle.handleHistorySync({
+        syncType: 3,
+        chats: [{ id: ACTIVE, conversationTimestamp: nowSec - 50 }],
+        messages: [
+            makeMsg({ id: 'R1', jid: ACTIVE, text: 'recent 1', ts: nowSec - 80 }),
+            makeMsg({ id: 'R2', jid: ACTIVE, text: 'recent 2', ts: nowSec - 60 }),
+        ],
+    });
+
+    // Stale bare pinAction for a deleted/empty chat ("supremes" ghost bug)
+    ctx.handle.handleChats([{ id: GHOST, pinned: 1700000000 }], 'chats.update');
+
+    const data = await ctx.get('/api/chats?limit=250');
+    const byJid = new Map(data.chats.map((c) => [c.jid, c]));
+
+    // Active chat healed from archived=true -> false, pinned=Long(0) -> false, unread stays exact 3 (NOT 3+2=5!)
+    assert.equal(byJid.get(ACTIVE)?.archived, false);
+    assert.equal(byJid.get(ACTIVE)?.pinned, false);
+    assert.equal(byJid.get(ACTIVE)?.unread, 3);
+
+    // Duplicate LID shadow thread skipped; blank pinned ghost suppressed
+    assert.equal(byJid.has(DUP_LID), false);
+    assert.equal(byJid.has(GHOST), false);
+
+    // 2 archived unread CHATS (not 94 messages!), 1 active unread chat
+    assert.equal(data.archivedUnreadChats, 2);
+    assert.equal(data.unreadChats, 1);
+});
+
+test('ensureAppStateSynced uses isInitialSync=true on version-0 snapshot and false on incremental sync', async () => {
+    const { ensureAppStateSynced } = require('../utils/appState/chatPatch');
+    const calls = [];
+    const versions = { regular_high: null, regular_low: { version: 7 } };
+    const sock = {
+        authState: {
+            keys: {
+                async get(type, ids) {
+                    const out = {};
+                    for (const id of ids) out[id] = versions[id] || null;
+                    return out;
+                },
+            },
+        },
+        async resyncAppState(cols, isInitial) {
+            calls.push({ cols, isInitial });
+        },
+    };
+    await ensureAppStateSynced(sock, ['regular_high', 'regular_low']);
+    assert.deepEqual(calls, [
+        { cols: ['regular_high'], isInitial: true },
+        { cols: ['regular_low'], isInitial: false },
+    ]);
+});
+
+

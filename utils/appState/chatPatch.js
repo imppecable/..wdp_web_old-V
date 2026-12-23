@@ -159,10 +159,23 @@ function resyncOne(sock, collection) {
     }
     let pending = perSock.get(collection);
     if (!pending) {
-        // isInitialSync=false: continue from the saved version, apply changes
-        // normally (read markers/deletions are not suppressed).
+        // When a collection has never been synced locally (version 0), pass
+        // isInitialSync=true so Baileys applies its conditional message-range
+        // checks instead of blindly replaying years-old archive/pin actions
+        // onto active chats. Once synced (version > 0), pass false for normal
+        // live delta updates.
         pending = Promise.resolve()
-            .then(() => sock.resyncAppState([collection], false))
+            .then(async () => {
+                let isInitial = false;
+                try {
+                    if (typeof sock?.authState?.keys?.get === 'function') {
+                        const res = await sock.authState.keys.get('app-state-sync-version', [collection]);
+                        const ver = Number(res?.[collection]?.version || 0);
+                        isInitial = !ver;
+                    }
+                } catch (_) {}
+                return sock.resyncAppState([collection], isInitial);
+            })
             .finally(() => {
                 if (perSock.get(collection) === pending) perSock.delete(collection);
             });

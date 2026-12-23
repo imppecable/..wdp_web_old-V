@@ -453,12 +453,19 @@ function attachChatUI(app, deps) {
         res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/`);
     }
 
+    const ASSET_VERSION = Date.now().toString(36);
+
     function serveChatPage(req, res) {
         fs.readFile(PAGE_PATH, 'utf8', (err, html) => {
             if (err) return res.status(500).send('Web Chat page is missing');
+            // Bust stale mobile browser caches immediately after every VPS update.
+            const stamped = html.replace(
+                /(\/webchat-assets\/(?:css|js)\/[^"'?]+)(?=["'])/g,
+                `$1?v=${ASSET_VERSION}`
+            );
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache');
-            res.send(html);
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.send(stamped);
         });
     }
 
@@ -809,10 +816,13 @@ function attachChatUI(app, deps) {
             handleContacts(contacts, 'history');
 
             // 3. Chat directory entries (names, timestamps, unread counts, archived, pinned, muted).
+            const isBootstrap = syncType === 0;
             const explicitUnread = new Map();
             let syncedChats = 0;
             for (const c of (Array.isArray(chats) ? chats : [])) {
                 if (!c?.id) continue;
+                // WhatsApp LID migration emits hidden duplicate shadow threads; WA Web ignores them.
+                if (c.pnhDuplicateLidThread === true) continue;
                 const rawId = String(c.id);
                 if (rawId === 'status@broadcast' || rawId.endsWith('@broadcast')) continue;
                 const displayName = String(c.name || c.displayName || c.username || '').trim();
@@ -833,8 +843,18 @@ function attachChatUI(app, deps) {
                     }]);
                 }
 
-                if (typeof c.archived === 'boolean') chatStore.setArchived(canon, c.archived);
-                if ('pinned' in c && c.pinned !== undefined) chatStore.setFlag(canon, 'pinned', !!c.pinned);
+                // In INITIAL_BOOTSTRAP, WhatsApp's phone provides exact ground-truth archived & pinned state.
+                if (isBootstrap) {
+                    chatStore.setArchived(canon, c.archived === true);
+                    const isPinned = c.pinned === true || toTsMs(c.pinned) > 0;
+                    chatStore.setFlag(canon, 'pinned', isPinned);
+                } else {
+                    if (typeof c.archived === 'boolean') chatStore.setArchived(canon, c.archived);
+                    if ('pinned' in c && c.pinned !== undefined) {
+                        const isPinned = c.pinned === true || toTsMs(c.pinned) > 0;
+                        chatStore.setFlag(canon, 'pinned', isPinned);
+                    }
+                }
                 if (c.markedAsUnread === true) chatStore.setFlag(canon, 'manual_unread', true);
 
                 const hasUnread = typeof c.unreadCount === 'number' && Number.isFinite(c.unreadCount) && c.unreadCount >= 0;
@@ -891,14 +911,21 @@ function attachChatUI(app, deps) {
                         unreadCount: -1,
                         muteEnd: -1,
                     });
+                    const prevRead = chatStore.getRead(canon);
+                    const nextRead = Math.max(prevRead, info.ts);
                     const waUnread = explicitUnread.get(canon);
-                    if (typeof waUnread === 'number' && waUnread > 0) {
+                    if (waUnread === 0) {
+                        // WhatsApp explicitly reports 0 unread — advance cursor and clear synced unread.
+                        chatStore.setRead(canon, nextRead);
+                    } else if (typeof waUnread === 'number' && waUnread > 0) {
                         // Preserve WhatsApp's real unread count while anchoring read-ts so
                         // only messages arriving AFTER this sync add to it.
-                        chatStore.setRead(canon, info.ts, { keepSyncedUnread: true });
-                    } else if (chatStore.getRead(canon) === 0) {
-                        // No explicit unread count from WhatsApp: historical messages are not unread.
-                        chatStore.setRead(canon, info.ts);
+                        chatStore.setRead(canon, nextRead, { keepSyncedUnread: true });
+                    } else {
+                        // Follow-up chunk (e.g. RECENT/FULL/ON_DEMAND) without unreadCount:
+                        // advance read-ts so historical messages never double-count as unread,
+                        // while preserving any unread count already set by INITIAL_BOOTSTRAP.
+                        chatStore.setRead(canon, nextRead, { keepSyncedUnread: true });
                     }
                 }
             }
@@ -1152,8 +1179,11 @@ function attachChatUI(app, deps) {
     if (fs.existsSync(PUBLIC_DIR)) {
         app.use('/webchat-assets', express.static(PUBLIC_DIR, {
             etag: true,
-            maxAge: '1h',
+            maxAge: 0,
             index: false,
+            setHeaders: (res) => {
+                res.setHeader('Cache-Control', 'no-cache');
+            },
         }));
     }
 
@@ -1498,10 +1528,17 @@ function attachChatUI(app, deps) {
                 manualUnread: manual,
                 unread: totalUnread > 0 ? totalUnread : (manual ? 1 : 0),
             };
+        }).filter((c) => {
+            // Never float empty non-group ghost entries (e.g. stale pinAction for a deleted chat)
+            // with no timestamp, no preview, and no messages into the active inbox.
+            if (!c.isGroup && !c.archived && !c.lastTs && !c.preview && c.count === 0) return false;
+            return true;
         });
         chats.sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || ((b.lastTs || 0) - (a.lastTs || 0)));
+        const unreadChats = chats.filter((c) => !c.archived && c.unread > 0).length;
+        const archivedUnreadChats = chats.filter((c) => c.archived && c.unread > 0).length;
         refreshGroupNames(chats.slice(0, MAX_GROUP_NAME_FETCHES));
-        res.json({ ok: true, chats: chats.slice(0, limit) });
+        res.json({ ok: true, chats: chats.slice(0, limit), unreadChats, archivedUnreadChats });
     });
 
     // Presence can arrive under either address of a chat — check them all.
@@ -2397,7 +2434,10 @@ function attachChatUI(app, deps) {
                 if (isGroup && displayName) groupNames.set(canon, displayName);
                 else if (!isGroup && displayName) handleContacts([{ id: rawId, name: displayName }]);
 
-                if ('pinned' in c && c.pinned !== undefined) chatStore.setFlag(canon, 'pinned', !!c.pinned);
+                if ('pinned' in c && c.pinned !== undefined) {
+                    const isPinned = c.pinned === true || toTsMs(c.pinned) > 0;
+                    chatStore.setFlag(canon, 'pinned', isPinned);
+                }
                 if (typeof c.archived === 'boolean') {
                     flagged++;
                     if (c.archived) archived++;
@@ -2424,8 +2464,9 @@ function attachChatUI(app, deps) {
                     ? (c.muteEndTime === null ? 0 : toTsMs(c.muteEndTime))
                     : -1;
 
+                // Do not resurrect empty deleted chats from a bare pinAction (no timestamp/name/archive).
                 const worthStoring = source === 'chats.upsert' || source === 'chats.set' ||
-                    !!displayName || lastTs > 0 || c.archived === true || !!c.pinned ||
+                    !!displayName || lastTs > 0 || c.archived === true ||
                     upsertUnread > 0 || c.unreadCount === -1 || c.markedAsUnread === true || muteEnd > 0;
                 if (worthStoring) {
                     chatStore.upsertChat?.({

@@ -202,12 +202,12 @@ export async function loadChats(force = false) {
   if (loadChatsInFlight) return loadChatsInFlight;
   loadChatsInFlight = (async () => {
     try {
-      const r = await api('/api/chats?limit=200');
+      const r = await api('/api/chats?limit=250');
       const next = r.chats || [];
-      const sig = JSON.stringify(next);
+      const sig = JSON.stringify(next) + '|' + String(r.unreadChats ?? '');
       const changed = sig !== lastChatsSig;
       state.chats = next;
-      updateTotalUnreadBadge();
+      updateTotalUnreadBadge(typeof r.unreadChats === 'number' ? r.unreadChats : null);
       if (!changed && !force) return;
       lastChatsSig = sig;
       state.chatsDirty = true;
@@ -277,12 +277,18 @@ function buildSyncHint() {
   return card;
 }
 
-function updateTotalUnreadBadge() {
+function updateTotalUnreadBadge(serverTotal = null) {
+  const localTotal = state.chats.filter((c) => !c.archived && (c.unread || 0) > 0).length;
+  const total = typeof serverTotal === 'number' && serverTotal >= localTotal ? serverTotal : localTotal;
   const badge = $('chats-badge');
-  if (!badge) return;
-  const total = state.chats.filter((c) => !c.archived && (c.unread || 0) > 0).length;
-  badge.hidden = total <= 0;
-  if (total > 0) badge.textContent = total > 99 ? '99+' : String(total);
+  if (badge) {
+    badge.hidden = total <= 0;
+    if (total > 0) badge.textContent = total > 99 ? '99+' : String(total);
+  }
+  const unreadChip = document.querySelector('#filter-chips .chip[data-filter="unread"]');
+  if (unreadChip) {
+    unreadChip.textContent = total > 0 ? `Unread ${total}` : 'Unread';
+  }
 }
 
 export function highlightActiveChat() {
@@ -320,8 +326,9 @@ export function renderChats() {
     const ic = el('span', 'archive-ico');
     ic.innerHTML = iconHtml('archive');
     archRow.append(ic, el('span', 'archive-label', 'Archived'));
-    const unread = archived.reduce((n, c) => n + (c.unread || 0), 0);
-    if (unread > 0) archRow.appendChild(el('span', 'archive-count', String(unread)));
+    // Official WhatsApp Web counts archived CHATS with unread messages (not sum of messages).
+    const unreadChats = archived.filter((c) => (c.unread || 0) > 0).length;
+    if (unreadChats > 0) archRow.appendChild(el('span', 'archive-count', String(unreadChats)));
     archRow.addEventListener('click', () => { state.showArchived = true; renderChats(); });
     desiredNodes.push(archRow);
   }

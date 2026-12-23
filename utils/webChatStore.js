@@ -93,6 +93,15 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     `);
     // Reaction rows written by earlier builds show up as "❤️ Reaction" bubbles. Remove them.
     db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('❤️ Reaction');
+    // Prune blank non-group ghost rows created by stale app-state pin actions (no messages, no timestamp, no preview).
+    try {
+        db.prepare(
+            `DELETE FROM webchat_chats
+              WHERE is_group = 0 AND last_ts = 0 AND (preview IS NULL OR preview = '')
+                AND chat_jid NOT IN (SELECT DISTINCT chat_jid FROM webchat_messages)
+                AND chat_jid NOT IN (SELECT chat_jid FROM webchat_archived WHERE archived = 1)`
+        ).run();
+    } catch (_) {}
     // Forward-only migrations for databases created by earlier phases.
     for (const sql of [
         'ALTER TABLE webchat_meta ADD COLUMN quoted TEXT',
