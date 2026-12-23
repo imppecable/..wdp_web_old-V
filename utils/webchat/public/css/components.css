@@ -766,6 +766,46 @@
   background: transparent;
 }
 
+/* Floating borderless sticker bubbles (matches WhatsApp Web) */
+.bubble.sticker-bubble {
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 2px 0 !important;
+}
+
+.bubble.sticker-bubble::before {
+  display: none !important;
+}
+
+.bubble.sticker-bubble .media-wrap {
+  margin-bottom: 2px;
+  overflow: visible;
+}
+
+.bubble.sticker-bubble .msg-meta {
+  display: inline-flex;
+  float: right;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(11, 20, 26, 0.58);
+  color: rgba(255, 255, 255, 0.9);
+  margin-top: 2px;
+}
+
+.media-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 120px;
+  min-height: 54px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-style: italic;
+}
+
 .media-video {
   display: block;
   width: min(300px, 72vw);

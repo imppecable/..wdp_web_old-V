@@ -376,7 +376,16 @@ function buildMessageRow(m, cont) {
   const row = el('div', `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}`);
   if (m.id) row.dataset.msgId = m.id;
 
-  const bubble = el('div', 'bubble' + (m.deleted ? ' deleted' : '') + (m.notice ? ' notice-msg' : ''));
+  const isStandaloneSticker = !!(
+    m.media && m.media.kind === 'sticker' && !m.text && !m.quoted && !m.forwarded && !m.deleted
+  );
+  const bubble = el(
+    'div',
+    'bubble' +
+      (m.deleted ? ' deleted' : '') +
+      (m.notice ? ' notice-msg' : '') +
+      (isStandaloneSticker ? ' sticker-bubble' : '')
+  );
   attachSwipeReply(row, bubble, m);
 
   if (!m.fromMe && state.currentIsGroup && m.sender && !cont) {
@@ -457,8 +466,8 @@ function renderMeta(m) {
 function renderTicks(status) {
   const span = el('span', 'ticks');
   if (status === 0) { span.classList.add('err'); span.innerHTML = iconHtml('alert'); span.title = 'Failed'; }
-  else if (status === 1 || status == null) { span.innerHTML = iconHtml('clock'); span.title = 'Sending'; }
-  else if (status === 2) { span.innerHTML = iconHtml('tick1'); span.title = 'Sent'; }
+  else if (status === 1) { span.innerHTML = iconHtml('clock'); span.title = 'Sending'; }
+  else if (status === 2 || status == null) { span.innerHTML = iconHtml('tick1'); span.title = 'Sent'; }
   else if (status === 3) { span.innerHTML = iconHtml('tick2'); span.title = 'Delivered'; }
   else { span.classList.add('read'); span.innerHTML = iconHtml('tick2'); span.title = 'Read'; }
   return span;
@@ -501,6 +510,18 @@ function renderMedia(m) {
     img.alt = m.text || kind;
     img.loading = 'lazy';
     img.decoding = 'async';
+    img.addEventListener('load', () => {
+      const box = $('messages');
+      if (box && (box.scrollHeight - box.scrollTop - box.clientHeight) < 240) {
+        box.scrollTop = box.scrollHeight;
+      }
+    });
+    img.addEventListener('error', () => {
+      if (img.dataset.failed) return;
+      img.dataset.failed = '1';
+      const fallback = el('div', 'media-fallback', kind === 'sticker' ? 'Sticker unavailable' : 'Photo unavailable');
+      img.replaceWith(fallback);
+    });
     if (kind === 'image') {
       img.addEventListener('click', (ev) => { ev.stopPropagation(); openLightbox('image', src, m.text || ''); });
     }

@@ -46,9 +46,9 @@ const { spawn } = require('child_process');
 const pollCrypto = require('./webChatPoll');
 const {
     unwrapMessage, extractMedia, slimMessage, msgTs, STATUS, normalizeStatus,
-    cleanDisplayName, applyReaction, quotedDescriptor, editedTextFromProtocol,
-    digits, protoTypeOf, secretEditOf, messageText, mediaKindOf, isSilentRow,
-    extractMentions,
+    extractMessageStatus, cleanDisplayName, applyReaction, quotedFromContext,
+    quotedDescriptor, editedTextFromProtocol, digits, protoTypeOf, secretEditOf,
+    messageText, mediaKindOf, isSilentRow, extractMentions,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
 const { proto: waProto } = require('@whiskeysockets/baileys');
@@ -980,8 +980,9 @@ function attachChatUI(app, deps) {
                         lastFromMe = false;
                         lastMedia = null;
                     }
-                    if (lastMsgId && inlineMsg.status != null) {
-                        recordStatusMeta(canon, lastMsgId, inlineMsg.status);
+                    if (lastMsgId) {
+                        const inlineSt = extractMessageStatus(inlineMsg);
+                        if (inlineSt != null) recordStatusMeta(canon, lastMsgId, inlineSt);
                     }
                 }
 
@@ -1234,23 +1235,84 @@ function attachChatUI(app, deps) {
         }
     }
 
+    function thumbnailFallback(content) {
+        if (!content || typeof content !== 'object') return null;
+        for (const [field, mime] of [['pngThumbnail', 'image/png'], ['jpegThumbnail', 'image/jpeg']]) {
+            const raw = content[field];
+            if (!raw) continue;
+            let buf = null;
+            if (Buffer.isBuffer(raw)) buf = raw;
+            else if (ArrayBuffer.isView(raw)) buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+            else if (typeof raw === 'string' && raw.length > 16) {
+                try { buf = Buffer.from(raw, 'base64'); } catch (_) {}
+            }
+            if (buf && buf.length > 16) return { buf, mime };
+        }
+        return null;
+    }
+
     async function resolveMedia(jid, msgId) {
-        let msg = store?.messages?.get(jid)?.get(msgId);
-        // Fall back to the saved body when the recent store no longer has the message.
-        if (!msg) msg = chatStore.getRaw(jid, msgId);
+        // Search across all linked addresses (LID ↔ PN) in both memory and SQLite raw storage.
+        const candidates = getJidMap().related(jid);
+        let msg = null;
+        let foundJid = jid;
+        for (const cj of candidates) {
+            const m = store?.messages?.get(cj)?.get(msgId);
+            if (m) { msg = m; foundJid = cj; break; }
+        }
+        if (!msg) {
+            for (const cj of candidates) {
+                const raw = chatStore.getRaw(cj, msgId);
+                if (raw) { msg = raw; foundJid = cj; break; }
+            }
+        }
         if (!msg) return { error: 404, message: 'message not in recent store (media expired)' };
-        const media = extractMedia(unwrapMessage(msg.message || {}));
+        let media = extractMedia(unwrapMessage(msg.message || {}));
         if (!media) return { error: 400, message: 'not a media message' };
-        const key = `${jid}|${msgId}`;
+        const key = `${canonicalChat(jid)}|${msgId}`;
         const cached = mediaCache.get(key);
         if (cached && Date.now() - cached.ts < MEDIA_CACHE_TTL_MS) {
             return { buf: cached.buf, mime: cached.mime, fileName: cached.fileName, kind: cached.kind };
         }
-        const buf = await downloadMedia(media.content, media.kind);
+        let buf = null;
+        let playMime = media.mime;
+        let lastErr = null;
+        try {
+            buf = await downloadMedia(media.content, media.kind);
+        } catch (err) {
+            lastErr = err;
+            // Historical media CDN links expire after a while; ask the primary phone
+            // to re-upload via Baileys' updateMediaMessage when connected.
+            const sock = getSock();
+            if (sock && typeof sock.updateMediaMessage === 'function') {
+                try {
+                    const refreshed = await withTimeout(sock.updateMediaMessage(msg), 12000);
+                    const refreshedMedia = extractMedia(unwrapMessage((refreshed || msg).message || {}));
+                    if (refreshedMedia) {
+                        media = refreshedMedia;
+                        playMime = media.mime;
+                        buf = await downloadMedia(media.content, media.kind);
+                        try { chatStore.saveRaw(foundJid, msgId, msgTs(refreshed || msg) || Date.now(), refreshed || msg); } catch (_) {}
+                        lastErr = null;
+                    }
+                } catch (reErr) {
+                    lastErr = reErr;
+                }
+            }
+            if (!buf) {
+                const thumb = thumbnailFallback(media.content);
+                if (thumb) {
+                    buf = thumb.buf;
+                    playMime = thumb.mime;
+                    lastErr = null;
+                }
+            }
+        }
+        if (!buf) throw (lastErr || new Error('media download failed'));
         // WhatsApp voice notes are Ogg/Opus, which iPhone Safari cannot play (the player spins forever).
         // Convert them to MP3 for the browser. If conversion fails, serve the original file.
-        let playBuf = buf, playMime = media.mime;
-        if (media.kind === 'audio' && /ogg|opus/i.test(media.mime || '')) {
+        let playBuf = buf;
+        if (media.kind === 'audio' && /ogg|opus/i.test(playMime || '')) {
             try {
                 playBuf = await runFfmpeg(['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-vn', '-codec:a', 'libmp3lame', '-b:a', '64k', '-f', 'mp3', 'pipe:1'], buf);
                 playMime = 'audio/mpeg';
@@ -1545,10 +1607,28 @@ function attachChatUI(app, deps) {
 
     function getMsgStatusAny(canon, msgId, fallbackRaw) {
         if (msgId) {
-            for (const rj of getJidMap().related(canon)) {
+            const related = getJidMap().related(canon);
+            for (const rj of related) {
                 const st = chatStore.getMsgMeta(rj, msgId)?.status;
                 if (typeof st === 'number') return st;
             }
+            for (const rj of related) {
+                const m = store?.messages?.get(rj)?.get(msgId);
+                if (m) {
+                    const st = extractMessageStatus(m);
+                    if (st != null) return st;
+                }
+            }
+            for (const rj of related) {
+                const raw = chatStore.getRaw(rj, msgId);
+                if (raw) {
+                    const st = extractMessageStatus(raw);
+                    if (st != null) return st;
+                }
+            }
+        }
+        if (fallbackRaw && typeof fallbackRaw === 'object') {
+            return extractMessageStatus(fallbackRaw);
         }
         return normalizeStatus(fallbackRaw);
     }
@@ -1597,7 +1677,7 @@ function attachChatUI(app, deps) {
                 }
                 if (!last) continue;
                 const name = chatDisplayName(jid, lastIn) || canon.split('@')[0];
-                const lastTs = last.messageTimestamp ? Number(last.messageTimestamp) * 1000 : null;
+                const lastTs = msgTs(last) || null;
                 const lastMsgId = last.key?.id ? String(last.key.id) : '';
                 const lastIsStub = !last.message && last.messageStubType != null;
                 const lastFromMe = lastIsStub ? false : !!last.key?.fromMe;
@@ -1609,7 +1689,7 @@ function attachChatUI(app, deps) {
                         ? String(messageText(last, { resolveName: resolveStubActorName }) || '')
                         : String(slimMessage(last).text || ''));
                 const preview = previewRaw.slice(0, 120);
-                const lastStatus = lastFromMe ? getMsgStatusAny(canon, lastMsgId, last.status) : null;
+                const lastStatus = lastFromMe ? getMsgStatusAny(canon, lastMsgId, last) : null;
                 const existing = merged.get(canon);
                 if (!existing) {
                     merged.set(canon, {
@@ -1748,6 +1828,9 @@ function attachChatUI(app, deps) {
             let lastTs = c.lastTs || null;
             let lastFromMe = !!c.lastFromMe;
             let lastStatus = lastFromMe ? (c.lastStatus ?? getMsgStatusAny(c.jid, c.lastMsgId, null)) : null;
+            if (lastFromMe && ownChatLabel(c.jid) && (lastStatus == null || (lastStatus >= 1 && lastStatus < STATUS.READ))) {
+                lastStatus = STATUS.READ;
+            }
             let lastMediaKind = c.lastMediaKind || null;
             let isReactionPreview = false;
             if (rx?.emoji && ((rx.ts || 0) >= (lastTs || 0) || (c.lastMsgId && rx.msgId === c.lastMsgId))) {
@@ -1826,8 +1909,19 @@ function attachChatUI(app, deps) {
     // A message row rebuilt from SQLite (after a restart, or older history). When the saved
     // message body exists, rebuild the full DTO so media, quotes and polls still show.
     function dbRowToDto(r, meta, mine) {
-        const raw = r.chatJid ? chatStore.getRaw(r.chatJid, r.id) : null;
-        if (raw) return slimMessage(raw, meta, mine);
+        let raw = r.chatJid ? chatStore.getRaw(r.chatJid, r.id) : null;
+        if (!raw && r.chatJid) {
+            for (const rj of getJidMap().related(r.chatJid)) {
+                if (rj === r.chatJid) continue;
+                raw = chatStore.getRaw(rj, r.id);
+                if (raw) break;
+            }
+        }
+        if (raw) {
+            const dto = slimMessage(raw, meta, mine);
+            if (!dto.ts && r.ts) dto.ts = r.ts;
+            return dto;
+        }
         return {
             ...r, chatJid: undefined, media: null, status: meta.status ?? null,
             // Stored reactions are { emoji, senders }; the page expects { emoji, count, byMe }.
@@ -1837,6 +1931,75 @@ function attachChatUI(app, deps) {
             quoted: meta.quoted || null, edited: !!meta.edited, deleted: false,
             mentions: [], forwarded: false, poll: null,
         };
+    }
+
+    // Fill missing ticks (status == null) on outgoing messages in self-chat and 1:1 DMs:
+    // - Own "(You)" self-chat messages are always READ (blue ✓✓), matching WhatsApp Web.
+    // - In a 1:1 DM, if a newer outgoing message is READ (or the contact sent a later reply),
+    //   earlier outgoing messages with unknown status (e.g. synced before status persistence)
+    //   were necessarily read too; never overrides an explicit non-null status.
+    function applyDmStatusInference(dtos, jid) {
+        if (!Array.isArray(dtos) || !dtos.length) return;
+        const canon = canonicalChat(jid);
+        if (ownChatLabel(canon)) {
+            for (const d of dtos) {
+                if (d.fromMe && !d.deleted && (d.status == null || (d.status >= 1 && d.status < STATUS.READ))) {
+                    d.status = STATUS.READ;
+                }
+            }
+            return;
+        }
+        if (canon.endsWith('@g.us') || canon.endsWith('@newsletter') || canon === 'status@broadcast') return;
+        let seenRead = false;
+        let seenDelivered = false;
+        let newestIncomingTs = 0;
+        for (let i = dtos.length - 1; i >= 0; i--) {
+            const d = dtos[i];
+            if (d.deleted || d.hidden) continue;
+            if (!d.fromMe) {
+                if ((d.ts || 0) > newestIncomingTs) newestIncomingTs = d.ts || 0;
+                continue;
+            }
+            if (d.status != null) {
+                if (d.status >= STATUS.READ) seenRead = true;
+                else if (d.status >= STATUS.DELIVERY_ACK) seenDelivered = true;
+                continue;
+            }
+            if (seenRead || (newestIncomingTs > 0 && (d.ts || 0) < newestIncomingTs)) {
+                d.status = STATUS.READ;
+            } else if (seenDelivered) {
+                d.status = STATUS.DELIVERY_ACK;
+            }
+        }
+    }
+
+    function enrichQuotedNames(dtos, jids, canon, mine) {
+        for (const d of dtos) {
+            if (d.quoted && !d.quoted.pushName) {
+                if (d.quoted.id) {
+                    for (const j of jids) {
+                        const qm = store?.messages?.get(j)?.get(d.quoted.id);
+                        if (qm) {
+                            d.quoted.pushName = qm.pushName || '';
+                            d.quoted.fromMe = !!qm.key?.fromMe;
+                            break;
+                        }
+                    }
+                }
+                if (!d.quoted.pushName) {
+                    if (d.quoted.fromMe === true || (d.quoted.sender && mine.has(digits(d.quoted.sender)))) {
+                        d.quoted.pushName = 'You';
+                        d.quoted.fromMe = true;
+                    } else if (d.quoted.sender) {
+                        const qCanon = canonicalChat(d.quoted.sender);
+                        d.quoted.pushName = chatDisplayName(qCanon, null) || d.quoted.sender.split('@')[0];
+                    } else if (!canon.endsWith('@g.us')) {
+                        d.quoted.pushName = chatDisplayName(canon, null) || canon.split('@')[0];
+                    }
+                }
+            }
+            if (d.deleted) { d.text = 'This message was deleted'; d.media = null; d.poll = null; }
+        }
     }
 
     app.get('/api/messages', requireAuth, async (req, res) => {
@@ -1854,6 +2017,7 @@ function attachChatUI(app, deps) {
         ]);
         subscribePresence(jid);
         const jids = getJidMap().related(jid);
+        const canonJid = canonicalChat(jid);
 
         // Infinite scroll: older history from the SQLite index.
         const before = Number(req.query.before) || 0;
@@ -1864,9 +2028,20 @@ function attachChatUI(app, deps) {
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(rows.length - limit) : rows;
             const mineOld = myDigits();
+            const oldMetas = new Map();
+            const oldIds = page.map((r) => r.id);
+            for (const j of jids) {
+                for (const [id, meta] of chatStore.getMsgMetas(j, oldIds)) {
+                    if (!oldMetas.has(id)) oldMetas.set(id, meta);
+                }
+            }
+            const oldDtos = page.map((r) => dbRowToDto(r, oldMetas.get(r.id) || {}, mineOld))
+                .filter((d) => !d.hidden);
+            applyDmStatusInference(oldDtos, canonJid);
+            enrichQuotedNames(oldDtos, jids, canonJid, mineOld);
             return res.json({
                 ok: true, jid, history: true, hasMore,
-                messages: page.map((r) => dbRowToDto(r, {}, mineOld)),
+                messages: oldDtos,
             });
         }
 
@@ -1910,20 +2085,8 @@ function attachChatUI(app, deps) {
             .filter((d) => !d.hidden) // protocol rows are not shown; the target carries the state
             .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)))
             .slice(-limit);
-        // Enrich quoted blocks with the sender's profile name when we have it.
-        for (const d of dtos) {
-            if (d.quoted?.id && !d.quoted.pushName) {
-                for (const j of jids) {
-                    const qm = store?.messages?.get(j)?.get(d.quoted.id);
-                    if (qm) {
-                        d.quoted.pushName = qm.pushName || '';
-                        d.quoted.fromMe = !!qm.key?.fromMe;
-                        break;
-                    }
-                }
-            }
-            if (d.deleted) { d.text = 'This message was deleted'; d.media = null; d.poll = null; }
-        }
+        applyDmStatusInference(dtos, canonJid);
+        enrichQuotedNames(dtos, jids, canonJid, mine);
         // Cursor = oldest message on screen. With nothing in memory, ask the
         // index for anything at all, so chats that only exist in SQLite still page.
         const cursorTs = dtos.length ? (dtos[0].ts || 0) : Number.MAX_SAFE_INTEGER;
@@ -2641,7 +2804,10 @@ function attachChatUI(app, deps) {
             const canonSend = canonicalChat(jid);
             try { store?.storeMessage?.(jid, sent); } catch (_) {}
             try { chatStore.logMessage(sent); } catch (_) {}
-            try { chatStore.setMsgMeta(canonSend, sent?.key?.id, { status: STATUS.PENDING }); } catch (_) {}
+            try {
+                const initialStatus = ownChatLabel(canonSend) ? STATUS.READ : STATUS.SERVER_ACK;
+                chatStore.setMsgMeta(canonSend, sent?.key?.id, { status: initialStatus });
+            } catch (_) {}
             try {
                 const sentPreview = String(messageText(sent) || '').slice(0, 120);
                 if (sentPreview) {
@@ -2840,8 +3006,18 @@ function attachChatUI(app, deps) {
             } else {
                 chatStore.logMessage(msg, textOpts);
             }
-            if (canon && msg?.key?.id && msg.status != null) {
-                recordStatusMeta(canon, String(msg.key.id), msg.status);
+            if (canon && msg?.key?.id) {
+                const msgId = String(msg.key.id);
+                const msgStatus = extractMessageStatus(msg);
+                if (msgStatus != null) {
+                    recordStatusMeta(canon, msgId, msgStatus);
+                } else if (msg.key.fromMe && ownChatLabel(canon)) {
+                    recordStatusMeta(canon, msgId, STATUS.READ);
+                }
+                const q = quotedFromContext(inner);
+                if (q) {
+                    chatStore.setMsgMeta(canon, msgId, { quoted: q });
+                }
             }
             if (canon && !rawJid.endsWith('@newsletter') && rawJid !== 'status@broadcast' && !rawJid.endsWith('@broadcast')) {
                 const preview = String(messageText(msg, textOpts) || '').slice(0, 120);

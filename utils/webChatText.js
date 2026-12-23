@@ -9,6 +9,7 @@
 const MEDIA_MAP = {
     imageMessage: 'image',
     videoMessage: 'video',
+    ptvMessage: 'video',
     audioMessage: 'audio',
     stickerMessage: 'sticker',
     documentMessage: 'document',
@@ -71,6 +72,49 @@ function normalizeStatus(raw) {
     return null;
 }
 
+// Convert protobufjs Long (live instance or JSON-deserialized { low, high, unsigned }),
+// numeric string, or number into a JS number. Returns 0 when absent/unparseable.
+function toLongNumber(v) {
+    if (v == null) return 0;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    if (typeof v === 'bigint') return Number(v);
+    if (typeof v === 'string') {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : 0;
+    }
+    if (typeof v === 'object') {
+        if (typeof v.toNumber === 'function') {
+            const n = v.toNumber();
+            return Number.isFinite(n) ? n : 0;
+        }
+        if (typeof v.low === 'number' && typeof v.high === 'number') {
+            const low = v.low >>> 0;
+            const high = v.unsigned ? (v.high >>> 0) : (v.high | 0);
+            const n = high * 4294967296 + low;
+            return Number.isFinite(n) ? n : 0;
+        }
+    }
+    return 0;
+}
+
+// Derive outgoing tick status from a WebMessageInfo (checks both msg.status
+// and msg.userReceipt timestamps, returning the highest known status).
+function extractMessageStatus(msg) {
+    if (!msg || typeof msg !== 'object') return null;
+    let best = normalizeStatus(msg.status);
+    if (Array.isArray(msg.userReceipt) && msg.userReceipt.length) {
+        for (const r of msg.userReceipt) {
+            if (!r || typeof r !== 'object') continue;
+            let st = null;
+            if (toLongNumber(r.playedTimestamp) > 0) st = STATUS.PLAYED;
+            else if (toLongNumber(r.readTimestamp) > 0) st = STATUS.READ;
+            else if (toLongNumber(r.receiptTimestamp) > 0) st = STATUS.DELIVERY_ACK;
+            if (st != null && (best == null || st > best)) best = st;
+        }
+    }
+    return best;
+}
+
 // Strip invisible Unicode fillers (Hangul Filler U+3164, Braille Blank U+2800,
 // zero-width spaces/marks, bidi/format controls) so contacts whose profile name
 // is an invisible character never render as completely blank chat rows.
@@ -97,6 +141,7 @@ function unwrapMessage(m) {
             inner.viewOnceMessageV2Extension?.message ||
             inner.documentWithCaptionMessage?.message ||
             inner.editedMessage?.message ||
+            inner.lottieStickerMessage?.message ||
             inner.botForwardedMessage?.message ||
             inner.botInvokeMessage?.message ||
             inner.associatedChildMessage?.message ||
@@ -397,7 +442,9 @@ function extractMedia(inner) {
 }
 
 function msgTs(m) {
-    return m?.messageTimestamp ? Number(m.messageTimestamp) * 1000 : 0;
+    const raw = toLongNumber(m?.messageTimestamp);
+    if (!raw || raw <= 0) return 0;
+    return raw > 1e12 ? raw : raw * 1000;
 }
 
 function digits(v) {
@@ -570,7 +617,7 @@ function slimMessage(m, meta, meJids) {
             seconds: typeof media.content?.seconds === 'number' ? media.content.seconds : null,
             waveform: media.content?.waveform ? Array.from(media.content.waveform) : null,
         } : null,
-        status: meta && meta.status != null ? meta.status : null,
+        status: (meta && meta.status != null) ? meta.status : extractMessageStatus(m),
         reactions: reactions.map((r) => ({
             emoji: r.emoji,
             count: (r.senders || []).length,
@@ -594,6 +641,8 @@ module.exports = {
     DEFAULT_MIME,
     STATUS,
     normalizeStatus,
+    toLongNumber,
+    extractMessageStatus,
     cleanDisplayName,
     unwrapMessage,
     extractRichResponseText,

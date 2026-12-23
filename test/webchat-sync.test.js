@@ -49,7 +49,7 @@ function makeMsg({ id, jid, text, ts, fromMe = false, pushName = '', participant
     };
 }
 
-async function startHarness({ sockRef, botStateRef = { value: 'connected' }, dbDir } = {}) {
+async function startHarness({ sockRef, botStateRef = { value: 'connected' }, dbDir, downloadMedia } = {}) {
     const dir = dbDir || fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-sync-'));
     const chatStore = createWebChatStore({
         dbPath: path.join(dir, 'webchat.db'),
@@ -68,6 +68,7 @@ async function startHarness({ sockRef, botStateRef = { value: 'connected' }, dbD
         store,
         chatStore,
         jidMap,
+        ...(downloadMedia ? { downloadMedia } : {}),
         log: () => {},
     });
 
@@ -636,6 +637,218 @@ test('chat list parity: outgoing ticks, reaction previews, Meta AI richResponse,
     assert.equal(byJid.get(BLANK_NAME)?.name, '2348055556666');
     assert.equal(byJid.has(ZEROW), false);
     assert.equal(byJid.has(PHANTOM_LID), false);
+});
+
+test('sticker persistence across restart (protobuf Long + Uint8Array + legacy self-heal), reupload/thumbnail fallback, historical ticks, self-chat blue ticks & persisted quotes', async (t) => {
+    const { proto } = require('@whiskeysockets/baileys');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-sticker-ticks-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const ME_PN = '2348158109977@s.whatsapp.net';
+    const ME_LID = '79887280914666@lid';
+    const WIFEY_PN = '2348152643302@s.whatsapp.net';
+    const WIFEY_LID = '44556677889900@lid';
+    const FRIEND_PN = '2348011122233@s.whatsapp.net';
+
+    const baseSec = 1766525000;
+    let reuploadCalls = 0;
+    let downloadMode = 'ok';
+    const downloadedKeys = [];
+
+    const mockSock = {
+        user: { id: `${ME_PN.split('@')[0]}:1@s.whatsapp.net`, lid: `${ME_LID.split('@')[0]}:1@lid`, name: 'impeccable' },
+        authState: { creds: { me: { id: ME_PN, lid: ME_LID, name: 'impeccable' } } },
+        async sendMessage(jid, payload) {
+            return {
+                key: { id: `SENT_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, remoteJid: jid, fromMe: true },
+                message: { conversation: payload.text || '' },
+                messageTimestamp: baseSec + 500,
+            };
+        },
+        async updateMediaMessage(msg) {
+            reuploadCalls++;
+            return {
+                ...msg,
+                message: {
+                    stickerMessage: {
+                        ...msg.message.stickerMessage,
+                        url: 'https://mmg.whatsapp.net/refreshed-sticker',
+                    },
+                },
+            };
+        },
+    };
+
+    const fakeDownload = async (content, kind) => {
+        downloadedKeys.push({ kind, isBuf: Buffer.isBuffer(content.mediaKey), url: content.url });
+        if (downloadMode === 'fail-once' && content.url !== 'https://mmg.whatsapp.net/refreshed-sticker') {
+            throw new Error('410 Gone');
+        }
+        if (downloadMode === 'always-fail') {
+            throw new Error('410 Gone');
+        }
+        return Buffer.from('RIFF....WEBPFAKE');
+    };
+
+    // ── Session 1: ingest protobuf LID-canonicalized sticker, quotes, userReceipt & self-chat ──
+    const ctx1 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir, downloadMedia: fakeDownload });
+    try {
+        // Real protobuf WebMessageInfo (Long messageTimestamp + Uint8Array mediaKey) under LID!
+        const protoSticker = proto.WebMessageInfo.decode(proto.WebMessageInfo.encode({
+            key: { id: 'W_STK', remoteJid: WIFEY_LID, fromMe: true },
+            messageTimestamp: baseSec + 300,
+            status: proto.WebMessageInfo.Status.READ,
+            message: {
+                stickerMessage: {
+                    url: 'https://mmg.whatsapp.net/original-sticker',
+                    mediaKey: Buffer.alloc(32, 9),
+                    mimetype: 'image/webp',
+                    pngThumbnail: Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex'),
+                },
+            },
+        }).finish());
+
+        // Message whose status is carried only in userReceipt (no top-level status)
+        const receiptMsg = proto.WebMessageInfo.decode(proto.WebMessageInfo.encode({
+            key: { id: 'F_RCPT', remoteJid: FRIEND_PN, fromMe: true },
+            messageTimestamp: baseSec + 100,
+            userReceipt: [{ userJid: FRIEND_PN, readTimestamp: baseSec + 105 }],
+            message: { conversation: 'read via userReceipt' },
+        }).finish());
+
+        ctx1.handle.handleHistorySync({
+            syncType: 0,
+            progress: 100,
+            lidPnMappings: [{ lid: WIFEY_LID, pn: WIFEY_PN }],
+            contacts: [{ id: WIFEY_PN, name: 'Wifey' }],
+            chats: [
+                { id: WIFEY_LID, pnJid: WIFEY_PN, name: 'Wifey', conversationTimestamp: baseSec + 300 },
+                { id: ME_PN, name: 'impeccable', conversationTimestamp: baseSec + 200 },
+            ],
+            messages: [
+                // Pre-d9e2f99 style historical outgoing message (no status) followed by Wifey reply
+                { key: { id: 'W_1', remoteJid: WIFEY_PN, fromMe: true }, message: { conversation: "You're welcome" }, messageTimestamp: baseSec + 10 },
+                { key: { id: 'W_2', remoteJid: WIFEY_PN, fromMe: false }, message: { conversation: 'Alr' }, messageTimestamp: baseSec + 20, pushName: 'Wifey' },
+                // Historical quoted reply (non-media, no webchat_raw -> must persist quote in webchat_meta)
+                {
+                    key: { id: 'W_3', remoteJid: WIFEY_PN, fromMe: true },
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Good night my love',
+                            contextInfo: {
+                                stanzaId: 'W_2',
+                                participant: WIFEY_PN,
+                                quotedMessage: { conversation: 'Alr' },
+                            },
+                        },
+                    },
+                    messageTimestamp: baseSec + 200,
+                },
+                protoSticker,
+                // Self-chat message with no status
+                { key: { id: 'ME_1', remoteJid: ME_PN, fromMe: true }, message: { conversation: 'Note to self' }, messageTimestamp: baseSec + 200 },
+                receiptMsg,
+            ],
+        });
+
+        // Simulate a legacy pre-fix corrupted webchat_raw row (Long { low, high, unsigned } + byte-map mediaKey)
+        const legacyByteMap = {};
+        for (let i = 0; i < 32; i++) legacyByteMap[String(i)] = (i * 7) & 0xff;
+        const legacyRaw = {
+            key: { id: 'W_LEGACY_STK', remoteJid: WIFEY_PN, fromMe: true },
+            messageTimestamp: { low: baseSec + 250, high: 0, unsigned: true },
+            status: 4,
+            message: {
+                stickerMessage: {
+                    url: 'https://mmg.whatsapp.net/legacy-sticker',
+                    mediaKey: legacyByteMap,
+                    mimetype: 'image/webp',
+                },
+            },
+        };
+        ctx1.chatStore.logMessage({
+            key: { id: 'W_LEGACY_STK', remoteJid: WIFEY_PN, fromMe: true },
+            messageTimestamp: baseSec + 250,
+            message: { stickerMessage: { mimetype: 'image/webp' } },
+        });
+        // Overwrite webchat_raw directly via saveRaw with raw legacy shape (no Buffer/Long prototype)
+        ctx1.chatStore.saveRaw(WIFEY_PN, 'W_LEGACY_STK', (baseSec + 250) * 1000, legacyRaw);
+
+        // Also clear webchat_meta.status on W_STK so we prove raw.status is recovered even on pre-d9e2f99 DBs!
+        ctx1.chatStore.setMsgMeta(WIFEY_PN, 'W_STK', { status: null });
+
+        // POST /api/send to friend -> SERVER_ACK (2), NOT PENDING (1); self-chat -> READ (4)
+        const sendFriend = await ctx1.post('/api/send', { jid: FRIEND_PN, text: 'hello friend' });
+        assert.equal(sendFriend.status, 200);
+        assert.equal(sendFriend.json.ok, true);
+        const friendMsgs = await ctx1.get(`/api/messages?jid=${encodeURIComponent(FRIEND_PN)}`);
+        const sentF = friendMsgs.messages.find((m) => m.id === sendFriend.json.id);
+        assert.equal(sentF?.status, 2, 'POST /api/send sets SERVER_ACK (2), not PENDING clock (1)');
+        assert.equal(friendMsgs.messages.find((m) => m.id === 'F_RCPT')?.status, 4, 'userReceipt.readTimestamp resolves to READ (4)');
+
+        const sendSelf = await ctx1.post('/api/send', { jid: ME_PN, text: 'self note 2' });
+        assert.equal(sendSelf.status, 200);
+        assert.equal(sendSelf.json.ok, true);
+        const selfMsgs = await ctx1.get(`/api/messages?jid=${encodeURIComponent(ME_PN)}`);
+        assert.equal(selfMsgs.messages.find((m) => m.id === sendSelf.json.id)?.status, 4, 'self-chat send immediately gets blue READ (4)');
+    } finally {
+        await ctx1.cleanup(true);
+    }
+
+    // ── Session 2: FULL RESTART (empty in-memory store!) ──
+    const ctx2 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir, downloadMedia: fakeDownload });
+    t.after(() => ctx2.cleanup(true));
+
+    // 1. Chat list ticks after restart: Wifey (recovered from webchat_raw.status!) & self-chat both blue ✓✓ (4)
+    const chatsData = await ctx2.get('/api/chats?limit=250');
+    const chatByJid = new Map(chatsData.chats.map((c) => [c.jid, c]));
+    assert.equal(chatByJid.get(WIFEY_PN)?.lastStatus, 4, 'Wifey chat list recovers READ (4) from webchat_raw after restart');
+    assert.equal(chatByJid.get(ME_PN)?.lastStatus, 4, 'Self-chat (You) shows blue READ (4) in chat list');
+
+    // 2. Wifey thread after restart: stickers stay in chronological order at the bottom (NOT ts = 0!)
+    const wifeyData = await ctx2.get(`/api/messages?jid=${encodeURIComponent(WIFEY_PN)}`);
+    const ids = wifeyData.messages.map((m) => m.id);
+    assert.deepEqual(ids, ['W_1', 'W_2', 'W_3', 'W_LEGACY_STK', 'W_STK'], 'protobuf & legacy stickers stay in exact chronological order after restart');
+
+    const byId = new Map(wifeyData.messages.map((m) => [m.id, m]));
+    assert.equal(byId.get('W_STK')?.media?.kind, 'sticker');
+    assert.equal(byId.get('W_STK')?.ts, (baseSec + 300) * 1000);
+    assert.equal(byId.get('W_STK')?.status, 4, 'W_STK recovers blue READ (4) from webchat_raw');
+    assert.equal(byId.get('W_LEGACY_STK')?.ts, (baseSec + 250) * 1000);
+    assert.equal(byId.get('W_1')?.status, 4, 'earlier outgoing DM message inferred as READ (4)');
+    assert.equal(byId.get('W_3')?.status, 4, 'outgoing DM message before READ sticker inferred as READ (4)');
+    assert.equal(byId.get('W_3')?.quoted?.id, 'W_2', 'quoted reply persists across restart');
+    assert.equal(byId.get('W_3')?.quoted?.text, 'Alr');
+    assert.equal(byId.get('W_3')?.quoted?.pushName, 'Wifey');
+
+    // 3. Pagination (?before=...) hydrates webchat_meta (quotes & ticks, not empty {})
+    const olderPage = await ctx2.get(`/api/messages?jid=${encodeURIComponent(WIFEY_PN)}&before=${(baseSec + 250) * 1000}`);
+    const olderW3 = olderPage.messages.find((m) => m.id === 'W_3');
+    assert.equal(olderW3?.quoted?.id, 'W_2', 'before= pagination hydrates persisted quoted reply');
+
+    // 4. GET /api/media serves both the new sticker AND the self-healed legacy byte-map sticker
+    const rStk = await fetch(`${ctx2.base}/api/media?jid=${encodeURIComponent(WIFEY_PN)}&id=W_STK`, { headers: { cookie: ctx2.cookie } });
+    assert.equal(rStk.status, 200);
+    assert.equal(rStk.headers.get('content-type'), 'image/webp');
+
+    const rLegacy = await fetch(`${ctx2.base}/api/media?jid=${encodeURIComponent(WIFEY_PN)}&id=W_LEGACY_STK`, { headers: { cookie: ctx2.cookie } });
+    assert.equal(rLegacy.status, 200);
+    assert.equal(downloadedKeys.at(-1)?.isBuf, true, 'legacy plain-object byte-map mediaKey is self-healed back into a Buffer');
+
+    // 5. Expired CDN -> updateMediaMessage reupload succeeds; when reupload also fails -> pngThumbnail fallback serves PNG
+    const ctx3 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir, downloadMedia: fakeDownload });
+    t.after(() => ctx3.cleanup(true));
+    downloadMode = 'fail-once';
+    const rReup = await fetch(`${ctx3.base}/api/media?jid=${encodeURIComponent(WIFEY_PN)}&id=W_STK`, { headers: { cookie: ctx3.cookie } });
+    assert.equal(rReup.status, 200, 'expired sticker retries via sock.updateMediaMessage');
+    assert.equal(reuploadCalls, 1);
+
+    const ctx4 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir, downloadMedia: fakeDownload });
+    t.after(() => ctx4.cleanup(true));
+    downloadMode = 'always-fail';
+    const rThumb = await fetch(`${ctx4.base}/api/media?jid=${encodeURIComponent(WIFEY_PN)}&id=W_STK`, { headers: { cookie: ctx4.cookie } });
+    assert.equal(rThumb.status, 200, 'falls back to embedded pngThumbnail when CDN and reupload fail');
+    assert.equal(rThumb.headers.get('content-type'), 'image/png');
 });
 
 

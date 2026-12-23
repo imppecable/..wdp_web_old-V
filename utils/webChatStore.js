@@ -272,7 +272,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             // Keep the full body of media messages so /api/media still works after the
             // in-memory recent store has dropped them (restart, eviction, or a missed echo).
             const inner = unwrapMessage(msg.message || {});
-            if (['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].some((k) => inner[k])) {
+            if (['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].some((k) => inner[k])) {
                 saveRaw(jid, String(msg.key.id), msgTs(msg) || Date.now(), msg);
             }
             // Phonebook: remember the WhatsApp profile name of everyone who DMs us.
@@ -424,14 +424,46 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         ).all(limit).map((r) => ({ jid: r.chat_jid, lastTs: r.last_ts }));
     }
 
-    // Raw message JSON (Buffers kept), so media can be downloaded after a restart.
+    // Raw message JSON (Buffers / Uint8Arrays / protobuf Longs kept), so media
+    // and timestamps survive restarts intact — and self-heal older rows where a
+    // Uint8Array was previously serialized as a plain {"0":...} object.
     const RAW_BUF = '__buf64';
+    const BINARY_MEDIA_KEYS = new Set([
+        'mediaKey', 'fileSha256', 'fileEncSha256', 'jpegThumbnail', 'pngThumbnail',
+        'firstFrameSidecar', 'scansSidecar', 'midQualityFileSha256',
+        'streamingSidecar', 'waveform', 'messageSecret', 'encIv', 'encPayload',
+    ]);
+    function byteMapToBuffer(obj) {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj) || Buffer.isBuffer(obj)) return null;
+        const keys = Object.keys(obj);
+        if (!keys.length || keys.length > 65536) return null;
+        const arr = new Uint8Array(keys.length);
+        for (let i = 0; i < keys.length; i++) {
+            const val = obj[String(i)];
+            if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 255) return null;
+            arr[i] = val;
+        }
+        return Buffer.from(arr);
+    }
     function rawReplacer(k, v) {
         if (v && v.type === 'Buffer' && Array.isArray(v.data)) return { [RAW_BUF]: Buffer.from(v.data).toString('base64') };
+        if (ArrayBuffer.isView(v)) {
+            return { [RAW_BUF]: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64') };
+        }
+        if (v && typeof v === 'object' && typeof v.low === 'number' && typeof v.high === 'number' &&
+            (typeof v.unsigned === 'boolean' || typeof v.toNumber === 'function')) {
+            const low = v.low >>> 0;
+            const high = v.unsigned ? (v.high >>> 0) : (v.high | 0);
+            return high * 4294967296 + low;
+        }
         return v;
     }
     function rawReviver(k, v) {
         if (v && typeof v === 'object' && typeof v[RAW_BUF] === 'string') return Buffer.from(v[RAW_BUF], 'base64');
+        if (k && BINARY_MEDIA_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v) && !Buffer.isBuffer(v)) {
+            const healed = byteMapToBuffer(v);
+            if (healed) return healed;
+        }
         return v;
     }
     function saveRaw(chatJid, msgId, ts, msg) {
