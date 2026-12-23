@@ -749,6 +749,53 @@ const DISCONNECT_REASONS = {
 };
 
 
+// Resolve the Baileys `browser` tuple for a socket connection.
+//
+// Always keep a single consistent WhatsApp Web desktop identity across pairing,
+// initial history sync, and every subsequent server restart. Switching a
+// Chrome-paired session to `Browsers.android('13')` after `accountSyncCounter`
+// increments changes the ClientPayload UserAgent from Platform.WEB + webInfo to
+// Platform.ANDROID + device='Android' + osVersion='0.1' with no webInfo — which
+// WhatsApp rejects on restart with `<failure reason="401"/>` (Connection Failure),
+// triggering a full session wipe.
+//
+// Only opt into the experimental Android companion tuple when explicitly
+// requested via `JUNE_BROWSER_PROFILE=android`.
+function resolveBrowserProfile({ Browsers, credsRegistered = false, envProfile = process.env.JUNE_BROWSER_PROFILE } = {}) {
+    const webTuple = (typeof Browsers?.macOS === 'function')
+        ? Browsers.macOS('Chrome')
+        : ['Mac OS', 'Chrome', '14.4.1'];
+    const profile = String(envProfile || '').trim().toLowerCase();
+    if (profile === 'android' && credsRegistered && typeof Browsers?.android === 'function') {
+        return Browsers.android('13');
+    }
+    return webTuple;
+}
+
+// Extract compact, non-sensitive server disconnect metadata (e.g. CB:failure
+// `reason`/`location` or stream:error `<conflict type="device_removed"/>`) so
+// console logs distinguish login payload rejections from real phone unlinks.
+function formatDisconnectDetail(error) {
+    const data = error?.data;
+    if (!data || typeof data !== 'object') return '';
+    const parts = [];
+    const attrs = (data.attrs && typeof data.attrs === 'object') ? data.attrs : data;
+    for (const key of ['reason', 'location', 'code', 'type']) {
+        const val = attrs[key];
+        if (val !== undefined && val !== null && val !== '') {
+            parts.push(`${key}=${String(val).slice(0, 32)}`);
+        }
+    }
+    if (Array.isArray(data.content)) {
+        for (const child of data.content) {
+            if (!child || typeof child !== 'object' || !child.tag) continue;
+            const childType = child.attrs?.type;
+            parts.push(childType ? `${child.tag}=${String(childType).slice(0, 32)}` : String(child.tag).slice(0, 32));
+        }
+    }
+    return parts.length ? ` [${parts.join(', ')}]` : '';
+}
+
 function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -781,5 +828,7 @@ module.exports = {
     noteConnectionOpen,
     nextReconnectDelay,
     DISCONNECT_REASONS,
+    resolveBrowserProfile,
+    formatDisconnectDetail,
     delay,
 };

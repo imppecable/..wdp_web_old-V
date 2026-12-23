@@ -448,4 +448,54 @@ test('ensureAppStateSynced uses isInitialSync=true on version-0 snapshot and fal
     ]);
 });
 
+test('resolveBrowserProfile keeps consistent Chrome Web identity across restarts (no Android 401 flip) and formats disconnect diagnostics', () => {
+    const juneAuth = require('../utils/store/juneAuth');
+    const mockBrowsers = {
+        macOS: (b) => ['Mac OS', b, '14.4.1'],
+        android: (b) => [b, 'Android', ''],
+    };
+
+    // Unregistered pairing and registered restarts both stay on Chrome/Web by default
+    assert.deepEqual(
+        juneAuth.resolveBrowserProfile({ Browsers: mockBrowsers, credsRegistered: false, envProfile: '' }),
+        ['Mac OS', 'Chrome', '14.4.1'],
+    );
+    assert.deepEqual(
+        juneAuth.resolveBrowserProfile({ Browsers: mockBrowsers, credsRegistered: true, envProfile: '' }),
+        ['Mac OS', 'Chrome', '14.4.1'],
+    );
+    assert.deepEqual(
+        juneAuth.resolveBrowserProfile({ Browsers: mockBrowsers, credsRegistered: true, envProfile: 'web' }),
+        ['Mac OS', 'Chrome', '14.4.1'],
+    );
+
+    // Explicit opt-in JUNE_BROWSER_PROFILE=android only activates after registration
+    assert.deepEqual(
+        juneAuth.resolveBrowserProfile({ Browsers: mockBrowsers, credsRegistered: false, envProfile: 'android' }),
+        ['Mac OS', 'Chrome', '14.4.1'],
+    );
+    assert.deepEqual(
+        juneAuth.resolveBrowserProfile({ Browsers: mockBrowsers, credsRegistered: true, envProfile: 'android' }),
+        ['13', 'Android', ''],
+    );
+
+    // Disconnect diagnostics surface CB:failure location & stream:error conflict
+    assert.equal(
+        juneAuth.formatDisconnectDetail({ data: { reason: '401', location: 'cco' } }),
+        ' [reason=401, location=cco]',
+    );
+    assert.equal(
+        juneAuth.formatDisconnectDetail({
+            data: {
+                tag: 'stream:error',
+                attrs: { code: '516' },
+                content: [{ tag: 'conflict', attrs: { type: 'device_removed' } }],
+            },
+        }),
+        ' [code=516, conflict=device_removed]',
+    );
+    assert.equal(juneAuth.formatDisconnectDetail({}), '');
+});
+
+
 

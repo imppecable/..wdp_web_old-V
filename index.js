@@ -1788,10 +1788,14 @@ function attachJuneConnectionHandler(sock, state, generation) {
             const statusCode = normaliseDisconnectStatus(lastDisconnect?.error)
             const reasonName =
                 juneAuth.DISCONNECT_REASONS[statusCode] || 'unknown (' + (statusCode ?? 'no code') + ')'
+            const disconnectDetail = typeof juneAuth.formatDisconnectDetail === 'function'
+                ? juneAuth.formatDisconnectDetail(lastDisconnect?.error)
+                : ''
             juneAuth.printLog(
                 'connection',
                 'Connection closed: ' + reasonName +
-                    (lastDisconnect?.error?.message ? ' - ' + lastDisconnect.error.message : ''),
+                    (lastDisconnect?.error?.message ? ' - ' + lastDisconnect.error.message : '') +
+                    disconnectDetail,
             )
             global.botState = 'connecting'
             try { webChatHandle?.notifyStatus?.('connecting') } catch (_) {}
@@ -1952,10 +1956,13 @@ async function connectSocketOnce(generation, opts = {}) {
             onCredsUpdate()
         }
         const credsRegistered = juneAuth.isCredsRegistered(state.creds)
-        const hasCompletedInitialSync = Number(state.creds?.accountSyncCounter || 0) > 0
         const syncFullHistory = !/^(0|false|no|off)$/i.test(String(process.env.JUNE_SYNC_FULL_HISTORY ?? 'true').trim())
         const syncDeepHistory = /^(1|true|yes|on)$/i.test(String(process.env.JUNE_SYNC_DEEP_HISTORY ?? 'false').trim())
-        const preferWebBrowser = /^(web|chrome|desktop)$/i.test(String(process.env.JUNE_BROWSER_PROFILE || '').trim())
+        const browserTuple = juneAuth.resolveBrowserProfile({
+            Browsers,
+            credsRegistered,
+            envProfile: process.env.JUNE_BROWSER_PROFILE,
+        })
         const stealthEnabled = (() => {
             try { return require('./utils/stealthMode').isEnabled() } catch (_) { return false }
         })()
@@ -1975,16 +1982,12 @@ async function connectSocketOnce(generation, opts = {}) {
             waVersion,
             version: waVersion,
             logger: pino({ level: 'silent' }),
-            // Keep the Chrome Web identity while pairing AND during the initial
-            // post-link history sync (accountSyncCounter === 0) so WhatsApp pushes
-            // INITIAL_BOOTSTRAP + RECENT + PUSH_NAME chats like web.whatsapp.com.
-            // Once initial sync completes, switch to Android companion for reliable
-            // view-once media delivery (unless JUNE_BROWSER_PROFILE=web).
-            browser: (credsRegistered && hasCompletedInitialSync && !preferWebBrowser)
-                ? (typeof Browsers.android === 'function'
-                    ? Browsers.android('13')
-                    : Browsers.macOS('Chrome'))
-                : Browsers.macOS('Chrome'),
+            // Keep a single consistent Chrome/Web identity across pairing, initial
+            // history sync, and every server restart so WhatsApp never sees a
+            // Platform.WEB -> Platform.ANDROID flip on restart (which triggers
+            // 401 Connection Failure / session wipe). Set JUNE_BROWSER_PROFILE=android
+            // only if explicitly opting into the experimental Android companion.
+            browser: browserTuple,
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(
@@ -3496,6 +3499,9 @@ global.__JUNE_SHUTDOWN = async () => {
             const sock = global.currentSock
             if (sock?.ws?.close) sock.ws.close()
             else if (sock?.end) sock.end(new Error('process shutdown'))
+        } catch (_) {}
+        try {
+            await Promise.race([credsSaveChain.catch(() => {}), delay(2500)])
         } catch (_) {}
         try { keepAliveServer?.close?.() } catch (_) {}
         try { await juneDatabase.shutdownDatabase() } catch (error) {
