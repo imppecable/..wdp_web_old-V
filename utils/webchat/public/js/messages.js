@@ -1,0 +1,975 @@
+// Keyed Message Thread, Stable Scroll Anchoring, Voice Player, Lightbox, Polls & Gestures
+
+import { api, postJson } from './api.js';
+import { $, el, fmtTime, fmtLastSeen, fmtDuration, fmtBytes, dayLabel, senderColor, createAvatar, toast, isInteractiveTarget } from './dom.js';
+import { iconHtml } from './icons.js';
+import { state, MY_EDIT_MS, MY_DELETE_MS, MEDIA_LABELS, saveLocalSet } from './state.js';
+
+let callbacks = {
+  onReply: () => {},
+  onEdit: () => {},
+  onForward: () => {},
+  onInfo: () => {},
+  onComposerUpdate: () => {},
+  onOpenChat: () => {},
+  onMessagesChanged: () => {},
+};
+
+// Keyed DOM cache for the active conversation — zero media flicker on updates!
+const rowNodes = new Map(); // key -> { row, sig, mediaKey }
+let activeAudio = null; // ensures only one voice note plays at once
+let unreadBelowCount = 0;
+
+export function initMessages(cbs) {
+  callbacks = { ...callbacks, ...cbs };
+  bindScrollBehavior();
+  bindInChatSearch();
+  bindLightbox();
+  bindAdminsModal();
+  bindGlobalDismiss();
+}
+
+export function resetThreadDom() {
+  rowNodes.clear();
+  unreadBelowCount = 0;
+  stopActiveAudio();
+  closeMenus();
+  const box = $('messages');
+  if (box) box.textContent = '';
+  const btn = $('scroll-bottom-btn');
+  if (btn) btn.hidden = true;
+  const badge = $('scroll-bottom-badge');
+  if (badge) badge.hidden = true;
+  setHistoryStatus('');
+}
+
+function stopActiveAudio() {
+  if (activeAudio) {
+    try { activeAudio.pause(); } catch (_) {}
+    activeAudio = null;
+  }
+}
+
+export function combinedMessages() {
+  const seen = new Set();
+  const out = [];
+  for (const m of [...state.history, ...state.memory]) {
+    if (m.id && seen.has(m.id)) continue;
+    if (m.id) seen.add(m.id);
+    out.push(m);
+  }
+  return out;
+}
+
+function pendingRows(all) {
+  const now = Date.now();
+  state.pending = state.pending.filter((p) =>
+    now - p.ts < 30000 &&
+    !(p.jid === state.currentJid && all.some((m) => m.fromMe && m.text === p.text && m.ts >= p.ts - 15000))
+  );
+  return state.pending.filter((p) => p.jid === state.currentJid);
+}
+
+/* ── Load Messages & Older History ──────────────────────────────────────── */
+let lastMemorySig = '';
+
+export async function loadMessages(force = false) {
+  if (!state.currentJid || state.loadingJid === state.currentJid) return;
+  const jid = state.currentJid;
+  state.loadingJid = jid;
+  try {
+    const r = await api(`/api/messages?jid=${encodeURIComponent(jid)}&limit=200`);
+    if (jid !== state.currentJid) return;
+
+    const msgs = r.messages || [];
+    const sig = jid + '|' + JSON.stringify(msgs);
+    const unchanged = !force && sig === lastMemorySig && !state.pending.length;
+    lastMemorySig = sig;
+    state.memory = msgs;
+    if (!state.history.length) state.hasMore = !!r.hasMore;
+    if (r.groupAccess) state.groupCanSend = r.groupAccess.canSend !== false;
+    state.presence = r.presence || null;
+    state.lastSeen = r.lastSeen || null;
+
+    renderPresence();
+    callbacks.onComposerUpdate();
+    if (!unchanged) renderMessages(true);
+  } catch (_) {} finally {
+    if (state.loadingJid === jid) state.loadingJid = null;
+  }
+}
+
+export function renderPresence() {
+  const pc = $('chat-presence');
+  if (!pc) return;
+  let text = '';
+  let cls = 'head-sub';
+  if (state.presence === 'composing') {
+    text = 'typing…';
+    cls = 'head-sub typing';
+  } else if (state.presence === 'recording') {
+    text = 'recording audio…';
+    cls = 'head-sub typing';
+  } else if (state.presence === 'available') {
+    text = 'online';
+    cls = 'head-sub online';
+  } else if (state.lastSeen) {
+    text = 'last seen ' + fmtLastSeen(state.lastSeen);
+  } else if (state.currentJid && state.currentJid.endsWith('@s.whatsapp.net')) {
+    text = '+' + state.currentJid.split('@')[0];
+  } else if (state.currentIsGroup) {
+    text = 'Group conversation';
+  } else if (state.readOnly) {
+    text = 'WhatsApp Channel';
+  }
+  if (pc.textContent !== text) pc.textContent = text;
+  if (pc.className !== cls) pc.className = cls;
+}
+
+export function setHistoryStatus(text, isError = false) {
+  const pill = $('history-pill');
+  if (!pill) return;
+  pill.hidden = !text;
+  pill.classList.toggle('err', !!isError);
+  const span = pill.querySelector('span');
+  if (span) span.textContent = text || '';
+}
+
+export function loadOlder() {
+  if (!state.currentJid || !state.hasMore) return Promise.resolve(false);
+  if (state.olderPromise) return state.olderPromise;
+
+  const jid = state.currentJid;
+  const gen = state.historyGen;
+  const all = combinedMessages();
+  const oldest = all[0];
+  if (!oldest || !oldest.ts) {
+    state.hasMore = false;
+    return Promise.resolve(false);
+  }
+  setHistoryStatus('Loading earlier messages…');
+  state.olderPromise = (async () => {
+    try {
+      const url = `/api/messages?jid=${encodeURIComponent(jid)}&before=${oldest.ts}&beforeId=${encodeURIComponent(oldest.id || '')}&limit=100`;
+      const r = await api(url);
+      if (gen !== state.historyGen || jid !== state.currentJid) return false;
+      const older = r.messages || [];
+      state.history = [...older, ...state.history];
+      state.hasMore = !!r.hasMore && older.length > 0;
+      state.historyFailures = 0;
+      setHistoryStatus('');
+      if (older.length) renderMessages(false);
+      return older.length > 0;
+    } catch (_) {
+      state.historyFailures++;
+      setHistoryStatus('Could not load older messages', true);
+      return false;
+    } finally {
+      state.olderPromise = null;
+    }
+  })();
+  return state.olderPromise;
+}
+
+export async function autoLoadInitialHistory() {
+  const gen = state.historyGen;
+  // Pull up to 2 older pages silently if the initial store only had a few items
+  let pages = 0;
+  while (gen === state.historyGen && state.hasMore && combinedMessages().length < 60 && pages < 2) {
+    const ok = await loadOlder();
+    if (!ok) break;
+    pages++;
+  }
+}
+
+/* ── Keyed Message Reconciliation ───────────────────────────────────────── */
+function rowSignature(m, cont) {
+  return JSON.stringify([
+    m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts,
+    m.reactions || null, m.poll || null, m.quoted?.id || '', cont,
+    m.media?.kind || '', m.media?.size || 0,
+  ]);
+}
+
+export function renderMessages(scrollToBottomIfNear = true) {
+  const box = $('messages');
+  if (!box) return;
+
+  const wasEmpty = box.children.length === 0;
+  const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
+  const nearBottom = wasEmpty || distFromBottom < 100;
+  const prevScrollHeight = box.scrollHeight;
+  const prevScrollTop = box.scrollTop;
+
+  const all = combinedMessages();
+  const pending = pendingRows(all);
+  const items = [...all, ...pending];
+
+  // Build ordered list of desired DOM nodes using keyed caching
+  const desired = [];
+  let e2e = box.querySelector('.e2e-notice');
+  if (!e2e) {
+    e2e = el('div', 'e2e-notice', '🔒 Messages are end-to-end encrypted through your linked WhatsApp session.');
+  }
+  desired.push(e2e);
+
+  if (!items.length) {
+    let empty = box.querySelector('.list-empty');
+    if (!empty) empty = el('div', 'list-empty', 'No messages yet in this chat.');
+    desired.push(empty);
+  } else {
+    let prev = null;
+    let lastDay = null;
+    const sepByDay = new Map();
+    for (const node of box.querySelectorAll('.date-sep')) {
+      sepByDay.set(node.dataset.day, node);
+    }
+
+    let appendedNew = 0;
+    for (const m of items) {
+      const day = m.ts ? new Date(m.ts).toDateString() : null;
+      if (day && day !== lastDay) {
+        let sep = sepByDay.get(day);
+        if (!sep) {
+          sep = el('div', 'date-sep', dayLabel(m.ts));
+          sep.dataset.day = day;
+        }
+        desired.push(sep);
+        lastDay = day;
+      }
+
+      const cont = !!prev && !m.pending && !prev.pending &&
+        prev.sender === m.sender && prev.fromMe === m.fromMe &&
+        !prev.media && !m.media && !prev.poll && !m.poll &&
+        (!m.ts || !prev.ts || m.ts - prev.ts < 10 * 60 * 1000);
+
+      const key = m.id || ('pending-' + m.ts + '-' + (m.text || '').slice(0, 16));
+      const sig = rowSignature(m, cont);
+      let cached = rowNodes.get(key);
+
+      if (!cached) {
+        const row = buildMessageRow(m, cont);
+        cached = { row, sig, mediaKey: m.media ? `${m.media.kind}|${m.id}` : '' };
+        rowNodes.set(key, cached);
+        if (!wasEmpty && !m.fromMe && !m.history) appendedNew++;
+      } else if (cached.sig !== sig) {
+        // Patch in place if media didn't change (prevents audio/video/img reload!)
+        const nextMediaKey = m.media ? `${m.media.kind}|${m.id}` : '';
+        if (cached.mediaKey && cached.mediaKey === nextMediaKey && !m.deleted) {
+          patchMessageRowMeta(cached.row, m, cont);
+          cached.sig = sig;
+        } else {
+          const fresh = buildMessageRow(m, cont);
+          cached.row.replaceWith(fresh);
+          cached.row = fresh;
+          cached.sig = sig;
+          cached.mediaKey = nextMediaKey;
+        }
+      }
+      desired.push(cached.row);
+      prev = m;
+    }
+
+    if (appendedNew > 0 && !nearBottom) {
+      unreadBelowCount += appendedNew;
+      updateScrollBottomBtn();
+    }
+  }
+
+  // Reconcile children cleanly
+  const desiredSet = new Set(desired);
+  for (const child of Array.from(box.children)) {
+    if (!desiredSet.has(child)) child.remove();
+  }
+  for (let i = 0; i < desired.length; i++) {
+    const node = desired[i];
+    const current = box.children[i];
+    if (current !== node) box.insertBefore(node, current || null);
+  }
+
+  // Prune removed keys from cache
+  const liveKeys = new Set(items.map((m) => m.id || ('pending-' + m.ts + '-' + (m.text || '').slice(0, 16))));
+  for (const k of rowNodes.keys()) {
+    if (!liveKeys.has(k)) rowNodes.delete(k);
+  }
+
+  // Stable scroll positioning — zero unexpected jumps
+  if (wasEmpty || (scrollToBottomIfNear && nearBottom)) {
+    box.scrollTop = box.scrollHeight;
+    unreadBelowCount = 0;
+  } else if (!scrollToBottomIfNear) {
+    // Older history prepended: keep exact visual anchor
+    const delta = box.scrollHeight - prevScrollHeight;
+    if (delta > 0) box.scrollTop = prevScrollTop + delta;
+  }
+  updateScrollBottomBtn();
+}
+
+function patchMessageRowMeta(row, m, cont) {
+  row.classList.toggle('cont', cont);
+  const bubble = row.querySelector('.bubble');
+  if (!bubble) return;
+
+  // Update reactions
+  const oldRx = bubble.querySelector('.rx-row');
+  if (oldRx) oldRx.remove();
+  if (m.reactions && m.reactions.length && !m.deleted) {
+    const metaEl = bubble.querySelector('.msg-meta');
+    bubble.insertBefore(renderReactions(m), metaEl || null);
+  }
+
+  // Update ticks & edited tag
+  const metaEl = bubble.querySelector('.msg-meta');
+  if (metaEl) {
+    metaEl.replaceWith(renderMeta(m));
+  }
+}
+
+/* ── Build a Single Message Bubble ──────────────────────────────────────── */
+function buildMessageRow(m, cont) {
+  const row = el('div', `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}`);
+  if (m.id) row.dataset.msgId = m.id;
+
+  const bubble = el('div', 'bubble' + (m.deleted ? ' deleted' : '') + (m.notice ? ' notice-msg' : ''));
+  attachSwipeReply(row, bubble, m);
+
+  if (!m.fromMe && state.currentIsGroup && m.sender && !cont) {
+    const senderEl = el('div', 'msg-sender', m.pushName || m.sender.split('@')[0]);
+    senderEl.style.color = senderColor(m.sender);
+    bubble.appendChild(senderEl);
+  }
+
+  if (m.forwarded) {
+    bubble.appendChild(el('div', 'msg-fwd', '↪ Forwarded'));
+  }
+
+  if (m.quoted) {
+    const q = el('div', 'quote-card');
+    q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
+    q.appendChild(el('div', 'quote-name', m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || 'Message'));
+    q.appendChild(el('div', 'quote-text', m.quoted.text || MEDIA_LABELS[m.quoted.mediaKind] || ''));
+    bubble.appendChild(q);
+  }
+
+  if (m.poll) {
+    bubble.appendChild(renderPoll(m));
+  } else if (m.media && m.media.kind === 'audio' && !m.deleted) {
+    bubble.appendChild(renderVoicePlayer(m));
+  } else if (m.media && !m.deleted) {
+    bubble.appendChild(renderMedia(m));
+    if (m.text) bubble.appendChild(renderBodyText(m.text));
+  } else {
+    bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || '')));
+  }
+
+  if (m.reactions && m.reactions.length && !m.deleted) {
+    bubble.appendChild(renderReactions(m));
+  }
+
+  bubble.appendChild(renderMeta(m));
+
+  // Desktop subtle chevron menu trigger
+  if (!m.pending) {
+    const menuBtn = el('button', 'bubble-hover-btn');
+    menuBtn.type = 'button';
+    menuBtn.title = 'Message options';
+    menuBtn.setAttribute('aria-label', 'Message options');
+    menuBtn.innerHTML = iconHtml('chevronDown');
+    menuBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openMessageContext(m, bubble);
+    });
+    bubble.appendChild(menuBtn);
+  }
+
+  attachLongPress(row, bubble, m);
+  row.appendChild(bubble);
+  return row;
+}
+
+function renderBodyText(text) {
+  const wrap = el('div', 'msg-body');
+  const s = String(text || '');
+  const parts = s.split(/(@\d{6,15})/g);
+  for (const part of parts) {
+    if (/^@\d{6,15}$/.test(part)) wrap.appendChild(el('span', 'mention', part));
+    else if (part) wrap.appendChild(document.createTextNode(part));
+  }
+  return wrap;
+}
+
+function renderMeta(m) {
+  const meta = el('div', 'msg-meta');
+  if (m.edited) meta.appendChild(el('span', 'edited-tag', 'edited'));
+  meta.appendChild(document.createTextNode(fmtTime(m.ts)));
+  if (m.fromMe && !m.deleted) {
+    meta.appendChild(renderTicks(m.pending ? 1 : m.status));
+  }
+  return meta;
+}
+
+function renderTicks(status) {
+  const span = el('span', 'ticks');
+  if (status === 0) { span.classList.add('err'); span.innerHTML = iconHtml('alert'); span.title = 'Failed'; }
+  else if (status === 1 || status == null) { span.innerHTML = iconHtml('clock'); span.title = 'Sending'; }
+  else if (status === 2) { span.innerHTML = iconHtml('tick1'); span.title = 'Sent'; }
+  else if (status === 3) { span.innerHTML = iconHtml('tick2'); span.title = 'Delivered'; }
+  else { span.classList.add('read'); span.innerHTML = iconHtml('tick2'); span.title = 'Read'; }
+  return span;
+}
+
+function renderReactions(m) {
+  const row = el('div', 'rx-row');
+  for (const r of m.reactions) {
+    const pill = el('button', 'rx-pill' + (r.byMe ? ' by-me' : ''));
+    pill.type = 'button';
+    pill.textContent = r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji;
+    pill.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      try {
+        await postJson('/api/react', { jid: state.currentJid, msgId: m.id, emoji: r.byMe ? '' : r.emoji });
+        loadMessages(true);
+      } catch (err) {
+        toast(err.message || 'Reaction failed');
+      }
+    });
+    row.appendChild(pill);
+  }
+  return row;
+}
+
+/* ── Media, Lightbox & Custom Voice Note Player ─────────────────────────── */
+function mediaUrl(m) {
+  const jid = m.mediaJid || state.currentJid;
+  return `/api/media?jid=${encodeURIComponent(jid)}&id=${encodeURIComponent(m.id)}`;
+}
+
+function renderMedia(m) {
+  const wrap = el('div', 'media-wrap');
+  const src = mediaUrl(m);
+  const kind = m.media.kind;
+
+  if (kind === 'image' || kind === 'sticker') {
+    const img = el('img', 'media-img' + (kind === 'sticker' ? ' sticker' : ''));
+    img.src = src;
+    img.alt = m.text || kind;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    if (kind === 'image') {
+      img.addEventListener('click', (ev) => { ev.stopPropagation(); openLightbox('image', src, m.text || ''); });
+    }
+    wrap.appendChild(img);
+  } else if (kind === 'video') {
+    const v = el('video', 'media-video');
+    v.src = src;
+    v.controls = true;
+    v.playsInline = true;
+    v.preload = 'metadata';
+    wrap.appendChild(v);
+  } else {
+    const a = el('a', 'doc-card');
+    a.href = src;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    const ic = el('span', 'doc-ico');
+    ic.innerHTML = iconHtml('file');
+    const col = el('div', 'doc-col');
+    col.appendChild(el('span', 'doc-name', m.media.fileName || 'Document'));
+    const sub = [fmtBytes(m.media.size), m.media.mime].filter(Boolean).join(' · ');
+    col.appendChild(el('span', 'doc-sub', sub || 'Tap to download'));
+    a.append(ic, col);
+    wrap.appendChild(a);
+  }
+  return wrap;
+}
+
+function renderVoicePlayer(m) {
+  const player = el('div', 'voice-player');
+  const audio = document.createElement('audio');
+  audio.preload = 'none';
+  audio.src = mediaUrl(m);
+
+  const playBtn = el('button', 'voice-play-btn');
+  playBtn.type = 'button';
+  playBtn.setAttribute('aria-label', 'Play voice message');
+  playBtn.innerHTML = iconHtml('play');
+
+  const track = el('div', 'voice-track');
+  const wave = el('div', 'wave');
+  const rawBars = Array.isArray(m.media.waveform) && m.media.waveform.length ? m.media.waveform : null;
+  const barCount = 30;
+  const bars = [];
+  for (let i = 0; i < barCount; i++) {
+    const b = el('span');
+    let h = 30;
+    if (rawBars) {
+      const val = rawBars[Math.floor((i / barCount) * rawBars.length)] || 0;
+      h = Math.max(15, Math.min(100, val));
+    } else {
+      h = 20 + ((i * 37 + 13) % 70);
+    }
+    b.style.height = h + '%';
+    wave.appendChild(b);
+    bars.push(b);
+  }
+
+  const metaRow = el('div', 'voice-meta');
+  const durEl = el('span', '', fmtDuration(m.media.seconds || 0));
+  metaRow.appendChild(durEl);
+  track.append(wave, metaRow);
+  player.append(playBtn, track);
+
+  const updateProgress = () => {
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (m.media.seconds || 0);
+    const ratio = dur > 0 ? Math.min(1, audio.currentTime / dur) : 0;
+    const lit = Math.round(ratio * bars.length);
+    bars.forEach((b, idx) => b.classList.toggle('played', idx < lit));
+    durEl.textContent = audio.paused && audio.currentTime === 0 ? fmtDuration(dur) : fmtDuration(audio.currentTime);
+  };
+
+  playBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (audio.paused) {
+      if (activeAudio && activeAudio !== audio) activeAudio.pause();
+      activeAudio = audio;
+      audio.play().catch(() => toast('Unable to play audio'));
+    } else {
+      audio.pause();
+    }
+  });
+
+  audio.addEventListener('play', () => { playBtn.innerHTML = iconHtml('pause'); });
+  audio.addEventListener('pause', () => { playBtn.innerHTML = iconHtml('play'); updateProgress(); });
+  audio.addEventListener('ended', () => { audio.currentTime = 0; playBtn.innerHTML = iconHtml('play'); updateProgress(); });
+  audio.addEventListener('timeupdate', updateProgress);
+  audio.addEventListener('loadedmetadata', updateProgress);
+
+  wave.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const rect = wave.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const seek = () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        audio.currentTime = ratio * audio.duration;
+        updateProgress();
+      }
+    };
+    if (audio.readyState >= 1) seek();
+    else { audio.addEventListener('loadedmetadata', seek, { once: true }); audio.load(); }
+  });
+
+  return player;
+}
+
+/* ── Polls ──────────────────────────────────────────────────────────────── */
+function renderPoll(m) {
+  const box = el('div', 'poll-box');
+  box.appendChild(el('div', 'poll-q', m.poll.question || 'Poll'));
+  const totalVoters = m.poll.totalVoters || 0;
+  for (const opt of m.poll.options || []) {
+    const btn = el('button', 'poll-opt' + (opt.mine ? ' mine' : ''));
+    btn.type = 'button';
+    const pct = totalVoters > 0 ? Math.round(((opt.votes || 0) / totalVoters) * 100) : 0;
+    const bar = el('div', 'poll-bar');
+    bar.style.width = pct + '%';
+    btn.append(bar, el('span', '', opt.name), el('span', '', String(opt.votes || 0)));
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const mine = (m.poll.options || []).filter((o) => o.mine).map((o) => o.name);
+      let next;
+      if (m.poll.multi) {
+        next = mine.includes(opt.name) ? mine.filter((x) => x !== opt.name) : [...mine, opt.name];
+      } else {
+        next = mine.includes(opt.name) ? [] : [opt.name];
+      }
+      try {
+        await postJson('/api/pollvote', { jid: state.currentJid, pollId: m.id, selected: next });
+        loadMessages(true);
+      } catch (err) {
+        toast(err.message || 'Vote failed');
+      }
+    });
+    box.appendChild(btn);
+  }
+  const meta = `${totalVoters} vote${totalVoters === 1 ? '' : 's'}${m.poll.multi ? ' · multiple choices' : ''}`;
+  box.appendChild(el('div', 'poll-meta', meta));
+  return box;
+}
+
+/* ── Swipe-to-Reply & Long-Press / Context Menu ─────────────────────────── */
+function attachSwipeReply(row, bubble, m) {
+  if (m.pending || m.deleted || m.history) return;
+  const THRESHOLD = 56;
+  const ind = el('span', 'swipe-reply-ind');
+  ind.innerHTML = iconHtml('reply');
+  row.appendChild(ind);
+
+  let x0 = null, y0 = null, dx = 0, locked = false;
+  row.addEventListener('touchstart', (ev) => {
+    if (isInteractiveTarget(ev.target)) { x0 = null; return; }
+    const t = ev.touches[0];
+    x0 = t.clientX; y0 = t.clientY; dx = 0; locked = false;
+  }, { passive: true });
+
+  row.addEventListener('touchmove', (ev) => {
+    if (x0 == null) return;
+    const t = ev.touches[0];
+    const mx = t.clientX - x0;
+    const my = t.clientY - y0;
+    if (!locked) {
+      if (Math.abs(my) > 12 && Math.abs(my) > Math.abs(mx)) { x0 = null; return; }
+      if (mx > 12) locked = true; else return;
+    }
+    dx = Math.max(0, Math.min(mx, 80));
+    bubble.style.transform = `translateX(${dx}px)`;
+    const p = Math.min(1, dx / THRESHOLD);
+    ind.style.opacity = String(p);
+    ind.style.transform = `translateY(-50%) scale(${0.7 + 0.3 * p})`;
+  }, { passive: true });
+
+  const end = () => {
+    const fire = dx >= THRESHOLD;
+    x0 = null; dx = 0; locked = false;
+    bubble.style.transition = 'transform 0.14s ease';
+    bubble.style.transform = '';
+    ind.style.opacity = '0';
+    setTimeout(() => { bubble.style.transition = ''; }, 150);
+    if (fire) callbacks.onReply(m);
+  };
+  row.addEventListener('touchend', end);
+  row.addEventListener('touchcancel', end);
+}
+
+function attachLongPress(row, bubble, m) {
+  if (m.pending) return;
+  let timer = null, sx = 0, sy = 0;
+
+  bubble.addEventListener('contextmenu', (ev) => {
+    if (isInteractiveTarget(ev.target)) return;
+    ev.preventDefault();
+    openMessageContext(m, bubble);
+  });
+
+  bubble.addEventListener('touchstart', (ev) => {
+    if (isInteractiveTarget(ev.target)) return;
+    const t = ev.touches[0];
+    sx = t.clientX; sy = t.clientY;
+    timer = setTimeout(() => {
+      timer = null;
+      openMessageContext(m, bubble);
+    }, 440);
+  }, { passive: true });
+
+  bubble.addEventListener('touchmove', (ev) => {
+    if (!timer) return;
+    const t = ev.touches[0];
+    if (Math.hypot(t.clientX - sx, t.clientY - sy) > 10) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }, { passive: true });
+
+  const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  bubble.addEventListener('touchend', cancel);
+  bubble.addEventListener('touchcancel', cancel);
+}
+
+const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+const EXTRA_REACTIONS = ['🔥', '👏', '🎉', '💯', '🤔', '😍', '🤝', '⚡', '👌', '😅'];
+
+export function closeMenus() {
+  const rx = $('rx-bar');
+  const menu = $('msg-menu');
+  if (rx) rx.hidden = true;
+  if (menu) menu.hidden = true;
+}
+
+function openMessageContext(m, bubble) {
+  closeMenus();
+  const rect = bubble.getBoundingClientRect();
+
+  // 1. Reaction pill bar (if message is active & not deleted)
+  if (!m.deleted && !state.readOnly && state.connected) {
+    const rxBar = $('rx-bar');
+    rxBar.textContent = '';
+    const fill = (emojis, expanded) => {
+      rxBar.textContent = '';
+      for (const emo of emojis) {
+        const b = el('button', '', emo);
+        b.type = 'button';
+        b.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          closeMenus();
+          try {
+            await postJson('/api/react', { jid: state.currentJid, msgId: m.id, emoji: emo });
+            loadMessages(true);
+          } catch (err) { toast(err.message || 'Reaction failed'); }
+        });
+        rxBar.appendChild(b);
+      }
+      if (!expanded) {
+        const more = el('button', 'rx-more', '+');
+        more.type = 'button';
+        more.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          fill([...QUICK_REACTIONS, ...EXTRA_REACTIONS], true);
+        });
+        rxBar.appendChild(more);
+      }
+    };
+    fill(QUICK_REACTIONS, false);
+    rxBar.hidden = false;
+    const rw = rxBar.offsetWidth || 260;
+    const left = Math.max(8, Math.min(window.innerWidth - rw - 8, rect.left + (rect.width - rw) / 2));
+    const top = Math.max(12, rect.top - 52);
+    rxBar.style.left = left + 'px';
+    rxBar.style.top = top + 'px';
+  }
+
+  // 2. Context action menu
+  const menu = $('msg-menu');
+  menu.textContent = '';
+  const addItem = (ico, label, fn, danger = false) => {
+    const btn = el('button', danger ? 'danger' : '');
+    btn.type = 'button';
+    const ic = el('span', 'menu-ico');
+    ic.innerHTML = iconHtml(ico);
+    btn.append(ic, el('span', '', label));
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      closeMenus();
+      fn();
+    });
+    menu.appendChild(btn);
+  };
+
+  if (!m.deleted && !m.history && !state.readOnly) {
+    addItem('reply', 'Reply', () => callbacks.onReply(m));
+  }
+  if (m.text && !m.deleted) {
+    addItem('copy', 'Copy', () => {
+      navigator.clipboard?.writeText(m.text).then(() => toast('Copied to clipboard')).catch(() => toast('Copy unavailable'));
+    });
+  }
+  if (!m.deleted && !m.history) {
+    addItem('forward', 'Forward', () => callbacks.onForward(m));
+  }
+  const canEdit = m.fromMe && !m.deleted && !m.media && !m.poll && !m.history && m.ts && (Date.now() - m.ts < MY_EDIT_MS);
+  if (canEdit) {
+    addItem('edit', 'Edit', () => callbacks.onEdit(m));
+  }
+  if (!m.deleted && !m.history) {
+    const isStarred = state.starred.has(m.id);
+    addItem('star', isStarred ? 'Unstar' : 'Star', async () => {
+      try {
+        await postJson('/api/star', { jid: state.currentJid, msgId: m.id, star: !isStarred });
+        if (isStarred) state.starred.delete(m.id); else state.starred.add(m.id);
+        saveLocalSet('june_starred', state.starred);
+        toast(isStarred ? 'Message unstarred' : 'Message starred');
+      } catch (err) { toast(err.message || 'Star failed'); }
+    });
+  }
+  addItem('info', 'Message info', () => callbacks.onInfo(m));
+  const canDelete = m.fromMe && !m.deleted && !m.history && m.ts && (Date.now() - m.ts < MY_DELETE_MS);
+  if (canDelete) {
+    addItem('trash', 'Delete for everyone', async () => {
+      try {
+        await postJson('/api/delete', { jid: state.currentJid, msgId: m.id });
+        toast('Message deleted');
+        loadMessages(true);
+      } catch (err) { toast(err.message || 'Delete failed'); }
+    }, true);
+  }
+
+  menu.hidden = false;
+  const mw = menu.offsetWidth || 200;
+  const mh = menu.offsetHeight || 220;
+  const left = Math.max(8, Math.min(window.innerWidth - mw - 8, m.fromMe ? rect.right - mw : rect.left));
+  const top = rect.bottom + mh + 12 < window.innerHeight ? rect.bottom + 6 : Math.max(66, rect.top - mh - 6);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+}
+
+function bindGlobalDismiss() {
+  document.addEventListener('click', (ev) => {
+    if (!ev.target.closest('#rx-bar, #msg-menu, .bubble-hover-btn')) closeMenus();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      closeMenus();
+      closeLightbox();
+    }
+  });
+}
+
+/* ── Scroll-to-Bottom Button & Infinite Scroll Up ───────────────────────── */
+function updateScrollBottomBtn() {
+  const box = $('messages');
+  const btn = $('scroll-bottom-btn');
+  const badge = $('scroll-bottom-badge');
+  if (!box || !btn) return;
+  const far = box.scrollHeight - box.scrollTop - box.clientHeight > 180;
+  btn.hidden = !far;
+  if (!far) unreadBelowCount = 0;
+  if (badge) {
+    badge.hidden = unreadBelowCount <= 0;
+    if (unreadBelowCount > 0) badge.textContent = String(unreadBelowCount);
+  }
+}
+
+function bindScrollBehavior() {
+  const box = $('messages');
+  const btn = $('scroll-bottom-btn');
+  if (!box) return;
+  box.addEventListener('scroll', () => {
+    updateScrollBottomBtn();
+    if (box.scrollTop < 60 && state.hasMore) loadOlder();
+  }, { passive: true });
+
+  btn?.addEventListener('click', () => {
+    box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+    unreadBelowCount = 0;
+    updateScrollBottomBtn();
+  });
+}
+
+/* ── Jump to Message & In-Chat Search ───────────────────────────────────── */
+export async function jumpToMessage(id) {
+  if (!id) return;
+  const findRow = () => $('messages')?.querySelector(`[data-msg-id="${CSS.escape(String(id))}"]`);
+  let row = findRow();
+  let tries = 0;
+  while (!row && state.hasMore && tries < 6) {
+    const ok = await loadOlder();
+    if (!ok) break;
+    row = findRow();
+    tries++;
+  }
+  if (!row) {
+    toast('Message not loaded in recent history');
+    return;
+  }
+  row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  row.classList.add('flash');
+  setTimeout(() => row.classList.remove('flash'), 1600);
+}
+
+let inSearchTimer = null;
+function bindInChatSearch() {
+  const btn = $('head-search');
+  const bar = $('in-search');
+  const input = $('in-search-input');
+  const closeBtn = $('in-search-close');
+  const resBox = $('in-search-results');
+
+  btn?.addEventListener('click', () => {
+    bar.hidden = !bar.hidden;
+    if (!bar.hidden) { input.value = ''; resBox.textContent = ''; input.focus(); }
+  });
+  closeBtn?.addEventListener('click', () => { bar.hidden = true; });
+  input?.addEventListener('input', () => {
+    clearTimeout(inSearchTimer);
+    const q = input.value.trim();
+    if (!q) { resBox.textContent = ''; return; }
+    inSearchTimer = setTimeout(async () => {
+      try {
+        const r = await api(`/api/search?q=${encodeURIComponent(q)}&jid=${encodeURIComponent(state.currentJid)}&limit=30`);
+        resBox.textContent = '';
+        const list = r.results || [];
+        if (!list.length) { resBox.appendChild(el('div', 'list-empty', 'No matches')); return; }
+        for (const item of list) {
+          const sr = el('div', 'sr-item');
+          sr.append(el('span', 'sr-text', item.text), el('span', 'sr-ts', fmtTime(item.ts)));
+          sr.addEventListener('click', () => { bar.hidden = true; jumpToMessage(item.msgId); });
+          resBox.appendChild(sr);
+        }
+      } catch (_) {}
+    }, 220);
+  });
+}
+
+/* ── Media Lightbox ─────────────────────────────────────────────────────── */
+function openLightbox(kind, src, caption) {
+  const lb = $('lightbox');
+  const stage = $('lb-stage');
+  const dl = $('lb-download');
+  const cap = $('lb-caption');
+  stage.textContent = '';
+  cap.textContent = caption || '';
+  dl.href = src;
+
+  if (kind === 'video') {
+    const v = document.createElement('video');
+    v.src = src; v.controls = true; v.autoplay = true; v.playsInline = true;
+    stage.appendChild(v);
+  } else {
+    const img = document.createElement('img');
+    img.src = src; img.alt = caption || 'Photo';
+    stage.appendChild(img);
+  }
+  lb.hidden = false;
+}
+
+export function closeLightbox() {
+  const lb = $('lightbox');
+  if (!lb || lb.hidden) return;
+  lb.hidden = true;
+  $('lb-stage').textContent = '';
+}
+
+function bindLightbox() {
+  $('lb-close')?.addEventListener('click', closeLightbox);
+  $('lb-stage')?.addEventListener('click', (ev) => {
+    if (ev.target === $('lb-stage')) closeLightbox();
+  });
+}
+
+/* ── Group Admins Modal (when group is admin-only) ──────────────────────── */
+let cachedAdmins = [];
+function bindAdminsModal() {
+  $('admin-only-link')?.addEventListener('click', openAdminsModal);
+  $('admins-close')?.addEventListener('click', () => { $('admins-modal').hidden = true; });
+  $('admins-modal')?.addEventListener('click', (ev) => { if (ev.target === $('admins-modal')) $('admins-modal').hidden = true; });
+  $('admins-search')?.addEventListener('input', (ev) => renderAdminsList(ev.target.value));
+}
+
+async function openAdminsModal() {
+  if (!state.currentJid) return;
+  $('admins-modal').hidden = false;
+  $('admins-search').value = '';
+  $('admins-list').textContent = '';
+  $('admins-list').appendChild(el('div', 'list-empty', 'Loading admins…'));
+  try {
+    const r = await api(`/api/groupmembers?jid=${encodeURIComponent(state.currentJid)}`);
+    cachedAdmins = (r.members || []).filter((m) => m.isAdmin && !m.isMe);
+    renderAdminsList('');
+  } catch (err) {
+    $('admins-list').textContent = '';
+    $('admins-list').appendChild(el('div', 'list-empty', err.message || 'Could not load admins'));
+  }
+}
+
+function renderAdminsList(q) {
+  const box = $('admins-list');
+  box.textContent = '';
+  const ql = String(q || '').trim().toLowerCase();
+  const filtered = cachedAdmins.filter((a) => !ql || (a.name || '').toLowerCase().includes(ql) || (a.number || '').includes(ql));
+  if (!filtered.length) {
+    box.appendChild(el('div', 'list-empty', 'No admins found'));
+    return;
+  }
+  for (const a of filtered) {
+    const btn = el('button', 'pick-row');
+    btn.type = 'button';
+    btn.appendChild(createAvatar(a.jid, a.name || a.number, 'xs'));
+    const col = el('div', 'nc-text');
+    col.appendChild(el('div', 'nc-name', a.name || a.number || a.jid.split('@')[0]));
+    if (a.number) col.appendChild(el('div', 'nc-sub', '+' + a.number));
+    btn.appendChild(col);
+    btn.addEventListener('click', () => {
+      $('admins-modal').hidden = true;
+      callbacks.onOpenChat(a.jid, a.name || a.number, false);
+    });
+    box.appendChild(btn);
+  }
+}

@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>June-X · Web Chat Login</title>
+<script>
+  try {
+    const t = localStorage.getItem('june_web_theme');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (_) {}
+</script>
+<style>
+  :root, [data-theme="dark"] {
+    --bg: #0b141a;
+    --surface: #111b21;
+    --card: #202c33;
+    --input: #2a3942;
+    --text: #e9edef;
+    --muted: #8696a0;
+    --accent: #00a884;
+    --accent-hover: #06cf9c;
+    --border: rgba(134, 150, 160, 0.18);
+    --danger: #f15c6d;
+    --shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+  }
+  [data-theme="light"] {
+    --bg: #efeae2;
+    --surface: #f0f2f5;
+    --card: #ffffff;
+    --input: #f0f2f5;
+    --text: #111b21;
+    --muted: #667781;
+    --accent: #00a884;
+    --accent-hover: #008f72;
+    --border: rgba(17, 27, 33, 0.1);
+    --danger: #ea0038;
+    --shadow: 0 12px 36px rgba(17, 27, 33, 0.12);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100dvh;
+    padding: 20px;
+    position: relative;
+    -webkit-font-smoothing: antialiased;
+  }
+  body::before {
+    content: '';
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    height: 220px;
+    background: var(--accent);
+    opacity: 0.92;
+    z-index: 0;
+  }
+  [data-theme="dark"] body::before {
+    opacity: 0.18;
+  }
+  .card {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    max-width: 390px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: var(--shadow);
+    padding: 32px 28px 28px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+  .logo {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: var(--accent);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .brand-text h1 {
+    font-size: 1.25rem;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+  .brand-text p {
+    font-size: 0.82rem;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .field {
+    position: relative;
+    margin-bottom: 14px;
+  }
+  .field label {
+    display: block;
+    font-size: 0.78rem;
+    color: var(--muted);
+    margin-bottom: 6px;
+    font-weight: 500;
+  }
+  .input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  input {
+    width: 100%;
+    height: 46px;
+    padding: 0 44px 0 14px;
+    background: var(--input);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    color: var(--text);
+    font-size: 16px;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+  input:focus {
+    border-color: var(--accent);
+  }
+  input::placeholder {
+    color: var(--muted);
+  }
+  .toggle-pw {
+    position: absolute;
+    right: 6px;
+    width: 36px;
+    height: 36px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .toggle-pw:hover { color: var(--text); }
+  .submit-btn {
+    width: 100%;
+    height: 46px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, opacity 0.15s ease;
+  }
+  .submit-btn:hover { background: var(--accent-hover); }
+  .submit-btn:disabled { opacity: 0.6; cursor: default; }
+  #err {
+    min-height: 20px;
+    margin-top: 12px;
+    font-size: 0.82rem;
+    color: var(--danger);
+    text-align: center;
+  }
+  .foot {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 0.75rem;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+  <form class="card" id="form" novalidate>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>June-X Web</h1>
+        <p>Sign in with your web password</p>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="pw">Password</label>
+      <div class="input-wrap">
+        <input id="pw" type="password" placeholder="Enter WEB_PASSWORD" autocomplete="current-password" autofocus required>
+        <button type="button" class="toggle-pw" id="toggle-pw" aria-label="Show password">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <button class="submit-btn" id="submit-btn" type="submit">Continue to Chats</button>
+    <div id="err" role="alert"></div>
+
+    <div class="foot">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+      </svg>
+      <span>Private owner session · June-X Ultra</span>
+    </div>
+  </form>
+
+<script>
+const pwEl = document.getElementById('pw');
+const btnEl = document.getElementById('submit-btn');
+const errEl = document.getElementById('err');
+
+document.getElementById('toggle-pw').addEventListener('click', () => {
+  const show = pwEl.type === 'password';
+  pwEl.type = show ? 'text' : 'password';
+  pwEl.focus();
+});
+
+document.getElementById('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const password = pwEl.value;
+  if (!password) { errEl.textContent = 'Enter your web password'; pwEl.focus(); return; }
+  errEl.textContent = '';
+  btnEl.disabled = true;
+  btnEl.textContent = 'Signing in…';
+  try {
+    const r = await fetch('/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    if (r.ok) {
+      window.location.replace('/chat');
+      return;
+    }
+    errEl.textContent = 'Incorrect password. Try again.';
+    pwEl.select();
+  } catch (_) {
+    errEl.textContent = 'Unable to reach server. Check your connection.';
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = 'Continue to Chats';
+  }
+});
+</script>
+</body>
+</html>

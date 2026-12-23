@@ -49,7 +49,9 @@ const { decryptEdit } = require('./msgSecret');
 const { proto: waProto } = require('@whiskeysockets/baileys');
 const { createWebChatStore } = require('./webChatStore');
 
-const PAGE_PATH = path.join(__dirname, 'webChatPage.html');
+const PUBLIC_DIR = path.join(__dirname, 'webchat', 'public');
+const PAGE_PATH = path.join(PUBLIC_DIR, 'index.html');
+const LOGIN_PATH = path.join(PUBLIC_DIR, 'login.html');
 const SESSION_COOKIE = 'june_web_session';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;   // 12 h
 const MAX_SESSIONS = 100;
@@ -317,7 +319,30 @@ function attachChatUI(app, deps) {
     const chatStore = deps.chatStore || createWebChatStore({
         dbPath: path.join(__dirname, '..', 'database', 'webchat.db'),
         phonebookPath: path.join(__dirname, '..', 'database', 'webchat-phonebook.json'),
+        log,
     });
+
+    // Real-time Server-Sent Events hub so browsers receive instant updates
+    // without heavy polling loops.
+    const sseClients = new Set();
+    const MAX_SSE_CLIENTS = 50;
+    function emitEvent(type, payload = {}) {
+        if (!sseClients.size) return;
+        const chunk = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
+        for (const res of [...sseClients]) {
+            try {
+                res.write(chunk);
+            } catch (_) {
+                sseClients.delete(res);
+            }
+        }
+    }
+    const sseHeartbeat = setInterval(() => {
+        for (const res of [...sseClients]) {
+            try { res.write(': ping\n\n'); } catch (_) { sseClients.delete(res); }
+        }
+    }, 25 * 1000);
+    sseHeartbeat.unref?.();
 
     // LID ↔ PN identity map. WhatsApp is moving DMs to LID addressing, so one
     // person can appear as both 234…@s.whatsapp.net and 711…@lid. The bot
@@ -430,10 +455,24 @@ function attachChatUI(app, deps) {
 
     function serveChatPage(req, res) {
         fs.readFile(PAGE_PATH, 'utf8', (err, html) => {
-            if (err) return res.status(500).send('webChatPage.html is missing');
+            if (err) return res.status(500).send('Web Chat page is missing');
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
             res.send(html);
         });
+    }
+
+    function serveLoginPage(req, res) {
+        if (fs.existsSync(LOGIN_PATH)) {
+            fs.readFile(LOGIN_PATH, 'utf8', (err, html) => {
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.setHeader('Cache-Control', 'no-cache');
+                res.send(err ? LOGIN_PAGE : html);
+            });
+            return;
+        }
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(LOGIN_PAGE);
     }
 
     // Group subjects are fetched in the background so /api/chats never blocks.
@@ -471,6 +510,7 @@ function attachChatUI(app, deps) {
             if (String(id).endsWith('@g.us')) {
                 presenceMap.set(id, { presence: anyComposing ? 'composing' : 'paused', ts: Date.now() });
             }
+            emitEvent('presence', { jid: canonicalChat(id) });
         } catch (_) {}
     }
 
@@ -549,6 +589,7 @@ function attachChatUI(app, deps) {
                     const r = update.reaction;
                     applyReactionUpdate(chatJid, msgId, r.text || '', reactionSender(r.key || key));
                 }
+                emitEvent('message', { jid: chatJid });
             }
         } catch (_) {}
     }
@@ -564,12 +605,14 @@ function attachChatUI(app, deps) {
                 linkKey(reactedTo);
                 linkKey(reaction?.key);
                 // Same canonical chat address as the message rows (a contact may be addressed by LID).
+                const chatJid = canonicalChat(reactedTo.remoteJid);
                 applyReactionUpdate(
-                    canonicalChat(reactedTo.remoteJid),
+                    chatJid,
                     String(reactedTo.id),
                     typeof reaction.text === 'string' ? reaction.text : '',
                     reactionSender(reaction.key)
                 );
+                emitEvent('message', { jid: chatJid });
             }
         } catch (_) {}
     }
@@ -584,7 +627,9 @@ function attachChatUI(app, deps) {
                 const status = (type === 'read' || type === 'read-self' || type === 'played')
                     ? STATUS.READ
                     : STATUS.DELIVERY_ACK;
-                chatStore.setMsgMeta(canonicalChat(key.remoteJid), String(key.id), { status });
+                const chatJid = canonicalChat(key.remoteJid);
+                chatStore.setMsgMeta(chatJid, String(key.id), { status });
+                emitEvent('message', { jid: chatJid });
             }
         } catch (_) {}
     }
@@ -762,12 +807,18 @@ function attachChatUI(app, deps) {
         return chatStore.phonebookName(canon) || notifyNames.get(canon) || lastMsg?.pushName || null;
     }
 
+    /* ── static UI assets (lightweight CSS/JS modules, cacheable) ─────────── */
+    if (fs.existsSync(PUBLIC_DIR)) {
+        app.use('/webchat-assets', express.static(PUBLIC_DIR, {
+            etag: true,
+            maxAge: '1h',
+            index: false,
+        }));
+    }
+
     /* ── public: login ────────────────────────────────────────────────────── */
 
-    app.get('/login', (req, res) => {
-        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.send(LOGIN_PAGE);
-    });
+    app.get('/login', serveLoginPage);
 
     app.post('/login', jsonParser, async (req, res) => {
         await delay(400); // blunt brute-force attempts
@@ -784,9 +835,24 @@ function attachChatUI(app, deps) {
         res.json({ ok: true });
     });
 
-    /* ── authed: page & API ───────────────────────────────────────────────── */
+    /* ── authed: page, SSE stream & API ───────────────────────────────────── */
 
     app.get('/chat', requireAuth, serveChatPage);
+
+    app.get('/api/events', requireAuth, (req, res) => {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        res.write('retry: 3000\n\n');
+        if (sseClients.size >= MAX_SSE_CLIENTS) {
+            const oldest = sseClients.values().next().value;
+            if (oldest) { try { oldest.end(); } catch (_) {} sseClients.delete(oldest); }
+        }
+        sseClients.add(res);
+        req.on('close', () => { sseClients.delete(res); });
+    });
 
     app.get('/api/status', requireAuth, (req, res) => {
         const sock = getSock();
@@ -1287,6 +1353,7 @@ function attachChatUI(app, deps) {
         try { store?.storeMessage?.(jid, sent); } catch (_) {}
         try { chatStore.logMessage(sent); } catch (_) {}
         try { chatStore.setMsgMeta(canonicalChat(jid), sent?.key?.id, { status: STATUS.PENDING }); } catch (_) {}
+        emitEvent('message', { jid: canonicalChat(jid) });
     }
 
     // Voice note: browser recording → OGG/Opus + duration + 64-bar waveform.
@@ -1861,6 +1928,7 @@ function attachChatUI(app, deps) {
             }
             // Counts only (no chat IDs) so the log shows whether WhatsApp sends archive flags.
             console.log(`[webchat] ${source || 'chats'} event: ${items.length} chats, ${flagged} with archive flag, ${archived} archived`);
+            if (items.length) emitEvent('chats', { count: items.length });
         } catch (_) {}
     }
 
@@ -1889,6 +1957,7 @@ function attachChatUI(app, deps) {
             if (finalOutcome) chatStore.recordCall(call.id, callChat, dir, finalOutcome, video, ts, true);
             else if (call.status === 'offer' || call.status === 'ringing') chatStore.recordCall(call.id, callChat, dir, 'ringing', video, ts, false);
             else if (call.status === 'terminate') chatStore.recordCall(call.id, callChat, dir, 'ended', video, ts, false);
+            emitEvent('calls', { jid: callChat });
 
             if (call.status !== 'timeout' && call.status !== 'reject') return;
             logMessage({
@@ -1906,9 +1975,9 @@ function attachChatUI(app, deps) {
             linkKey(msg?.key);
             const inner = unwrapMessage(msg?.message || {});
             rememberSecret(msg, inner);
-            if (inner.protocolMessage) { handleProtocol(inner, msg); return; }
-            if (secretEditOf(inner)) { handleSecretEdit(msg, secretEditOf(inner)); return; }
-            if (inner.pollUpdateMessage) { handlePollVote(msg, inner.pollUpdateMessage); return; }
+            if (inner.protocolMessage) { handleProtocol(inner, msg); emitEvent('message', { jid: canonicalChat(msg?.key?.remoteJid) }); return; }
+            if (secretEditOf(inner)) { handleSecretEdit(msg, secretEditOf(inner)); emitEvent('message', { jid: canonicalChat(msg?.key?.remoteJid) }); return; }
+            if (inner.pollUpdateMessage) { handlePollVote(msg, inner.pollUpdateMessage); emitEvent('message', { jid: canonicalChat(msg?.key?.remoteJid) }); return; }
             // Some reactions arrive as ordinary messages. Apply them like messages.reaction
             // (applying the same reaction twice is harmless: one reaction per person).
             if (inner.reactionMessage) {
@@ -1931,6 +2000,8 @@ function attachChatUI(app, deps) {
                 chatStore.logMessage(msg);
             }
             if (canon && msg.key.id) rememberPollCreation(canon, msg, inner);
+            if (msg?.key?.remoteJid === 'status@broadcast') emitEvent('updates', {});
+            else if (canon) emitEvent('message', { jid: canon });
         } catch (_) {}
     }
 
@@ -2180,7 +2251,11 @@ function attachChatUI(app, deps) {
 
     /* ── read receipts, reactions, edits etc. stay below ─────────────── */
 
-    return { logMessage, logCall, handleChats, handlePresenceUpdate, handleMessageUpdate, handleReactions, handleReceiptUpdate, handleLidMapping, handleMessagesDelete, handleContacts, handleHistorySync };
+    function flush() {
+        try { chatStore.flush?.(); } catch (_) {}
+    }
+
+    return { logMessage, logCall, handleChats, handlePresenceUpdate, handleMessageUpdate, handleReactions, handleReceiptUpdate, handleLidMapping, handleMessagesDelete, handleContacts, handleHistorySync, flush };
 }
 
 module.exports = { attachChatUI };

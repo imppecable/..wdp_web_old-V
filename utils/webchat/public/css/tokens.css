@@ -1,0 +1,151 @@
+/* Official WhatsApp-inspired Design Tokens (Dark default + Light theme) */
+
+:root,
+[data-theme="dark"] {
+  --bg-app: #0b141a;
+  --bg-rail: #202c33;
+  --bg-sidebar: #111b21;
+  --bg-header: #202c33;
+  --bg-hover: #202c33;
+  --bg-active: #2a3942;
+  --bg-input: #202c33;
+  --bg-composer: #202c33;
+  --bg-composer-pill: #2a3942;
+  --bg-elevated: #233138;
+  --bg-bubble-me: #005c4b;
+  --bg-bubble-them: #202c33;
+  --bg-quote-me: rgba(0, 0, 0, 0.22);
+  --bg-quote-them: rgba(0, 0, 0, 0.22);
+  --bg-date-pill: #182229;
+  --bg-e2e: #182229;
+  --text-e2e: #ffd279;
+
+  --accent: #00a884;
+  --accent-hover: #06cf9c;
+  --accent-soft: rgba(0, 168, 132, 0.16);
+  --accent-text: #00a884;
+
+  --text-primary: #e9edef;
+  --text-secondary: #8696a0;
+  --text-meta-me: rgba(233, 237, 239, 0.65);
+  --text-meta-them: rgba(233, 237, 239, 0.56);
+  --badge-text: #111b21;
+
+  --tick: rgba(233, 237, 239, 0.6);
+  --tick-read: #53bdeb;
+  --danger: #f15c6d;
+  --warning: #f5a623;
+
+  --border: rgba(134, 150, 160, 0.15);
+  --border-strong: rgba(134, 150, 160, 0.26);
+  --shadow-bubble: 0 1px 0.5px rgba(0, 0, 0, 0.22);
+  --shadow-menu: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --scrim: rgba(11, 20, 26, 0.72);
+  --doodle-opacity: 0.055;
+  --scrollbar: rgba(134, 150, 160, 0.28);
+}
+
+[data-theme="light"] {
+  --bg-app: #efeae2;
+  --bg-rail: #f0f2f5;
+  --bg-sidebar: #ffffff;
+  --bg-header: #f0f2f5;
+  --bg-hover: #f5f6f6;
+  --bg-active: #f0f2f5;
+  --bg-input: #f0f2f5;
+  --bg-composer: #f0f2f5;
+  --bg-composer-pill: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-bubble-me: #d9fdd3;
+  --bg-bubble-them: #ffffff;
+  --bg-quote-me: rgba(17, 27, 33, 0.06);
+  --bg-quote-them: rgba(17, 27, 33, 0.05);
+  --bg-date-pill: #ffffff;
+  --bg-e2e: #ffeecd;
+  --text-e2e: #54656f;
+
+  --accent: #00a884;
+  --accent-hover: #008f72;
+  --accent-soft: rgba(0, 168, 132, 0.12);
+  --accent-text: #008069;
+
+  --text-primary: #111b21;
+  --text-secondary: #667781;
+  --text-meta-me: rgba(17, 27, 33, 0.55);
+  --text-meta-them: rgba(17, 27, 33, 0.5);
+  --badge-text: #ffffff;
+
+  --tick: #667781;
+  --tick-read: #53bdeb;
+  --danger: #ea0038;
+  --warning: #d97706;
+
+  --border: rgba(17, 27, 33, 0.09);
+  --border-strong: rgba(17, 27, 33, 0.18);
+  --shadow-bubble: 0 1px 0.5px rgba(17, 27, 33, 0.13);
+  --shadow-menu: 0 8px 28px rgba(17, 27, 33, 0.18);
+  --scrim: rgba(17, 27, 33, 0.5);
+  --doodle-opacity: 0.075;
+  --scrollbar: rgba(17, 27, 33, 0.22);
+}
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --header-h: 60px;
+  --rail-w: 64px;
+  --mobile-nav-h: 58px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-top: env(safe-area-inset-top, 0px);
+}
+
+*, *::before, *::after {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html, body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button, input, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+/* Subtle custom scrollbars — thin and unobtrusive */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 6px;
+}

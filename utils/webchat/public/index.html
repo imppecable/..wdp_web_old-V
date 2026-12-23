@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#111b21">
+<title>June-X · Web Chat</title>
+<script>
+  try {
+    const t = localStorage.getItem('june_web_theme');
+    if (t === 'light' || t === 'dark') {
+      document.documentElement.setAttribute('data-theme', t);
+      const m = document.querySelector('meta[name="theme-color"]');
+      if (m) m.content = t === 'light' ? '#f0f2f5' : '#111b21';
+    }
+  } catch (_) {}
+</script>
+<link rel="stylesheet" href="/webchat-assets/css/tokens.css">
+<link rel="stylesheet" href="/webchat-assets/css/layout.css">
+<link rel="stylesheet" href="/webchat-assets/css/components.css">
+</head>
+<body>
+<div id="app">
+  <!-- Desktop slim left rail / Mobile fixed bottom navigation -->
+  <nav id="nav-rail" aria-label="Primary navigation">
+    <div class="rail-group rail-main">
+      <button id="tab-chats" class="rail-btn active" type="button" data-tab="chats" title="Chats" aria-label="Chats">
+        <span class="rail-ico" data-icon="chats"></span>
+        <span class="rail-badge" id="chats-badge" hidden></span>
+        <span class="rail-label">Chats</span>
+      </button>
+      <button id="tab-updates" class="rail-btn" type="button" data-tab="updates" title="Updates" aria-label="Updates">
+        <span class="rail-ico" data-icon="updates"></span>
+        <span class="rail-badge" id="updates-badge" hidden></span>
+        <span class="rail-label">Updates</span>
+      </button>
+      <button id="tab-calls" class="rail-btn" type="button" data-tab="calls" title="Calls" aria-label="Calls">
+        <span class="rail-ico" data-icon="calls"></span>
+        <span class="rail-label">Calls</span>
+      </button>
+    </div>
+
+    <div class="rail-group rail-bottom">
+      <button id="theme-toggle" class="rail-btn" type="button" title="Toggle theme" aria-label="Toggle dark or light theme">
+        <span class="rail-ico" id="theme-icon" data-icon="sun"></span>
+      </button>
+      <div class="rail-conn" id="rail-conn" title="Connection status">
+        <span class="conn-dot" id="conn-dot"></span>
+      </div>
+      <button id="logout" class="rail-btn" type="button" title="Sign out" aria-label="Sign out">
+        <span class="rail-ico" data-icon="logout"></span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Sidebar: Chats / Updates / Calls -->
+  <aside id="sidebar" aria-label="Conversations">
+    <header class="side-header">
+      <div class="side-title-wrap">
+        <h1 id="side-title">Chats</h1>
+        <span class="side-status" id="conn-text">connecting…</span>
+      </div>
+      <div class="side-actions">
+        <button id="status-camera" class="icon-btn" type="button" title="Post status" aria-label="Post status" data-icon="camera"></button>
+        <button id="new-chat-open" class="icon-btn accent-ico" type="button" title="New chat" aria-label="New chat" data-icon="newChat"></button>
+        <button id="mobile-theme-btn" class="icon-btn mobile-only" type="button" title="Toggle theme" aria-label="Toggle theme" data-icon="sun"></button>
+        <button id="mobile-logout-btn" class="icon-btn mobile-only" type="button" title="Sign out" aria-label="Sign out" data-icon="logout"></button>
+      </div>
+    </header>
+
+    <div id="chats-pane" class="side-pane">
+      <div class="search-box">
+        <div class="search-pill">
+          <span class="search-ico" data-icon="search"></span>
+          <input id="search" type="search" placeholder="Search or start new chat" autocomplete="off" spellcheck="false">
+          <button id="search-clear" class="search-clear" type="button" aria-label="Clear search" hidden data-icon="close"></button>
+        </div>
+      </div>
+
+      <div class="filter-chips" id="filter-chips" role="tablist" aria-label="Chat filters">
+        <button class="chip active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
+        <button class="chip" type="button" data-filter="unread" role="tab" aria-selected="false">Unread</button>
+        <button class="chip" type="button" data-filter="groups" role="tab" aria-selected="false">Groups</button>
+      </div>
+
+      <div id="chat-list" class="pane-scroll" role="list"></div>
+    </div>
+
+    <div id="updates-list" class="side-pane pane-scroll" hidden></div>
+    <div id="calls-list" class="side-pane pane-scroll" hidden></div>
+  </aside>
+
+  <!-- Main Chat Canvas -->
+  <main id="main">
+    <!-- Empty state (desktop when no chat selected) -->
+    <section id="empty-state" aria-label="Welcome">
+      <div class="empty-card">
+        <div class="empty-logo" aria-hidden="true" data-icon="brand"></div>
+        <h2>June-X Web</h2>
+        <p>Send and receive WhatsApp messages directly from your browser with instant sync and full media support.</p>
+        <div class="empty-foot">
+          <span data-icon="lock"></span>
+          <span>End-to-end encrypted via your linked WhatsApp account</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Active Chat View -->
+    <section id="chat-view" hidden>
+      <header id="chat-head">
+        <button id="back-btn" class="icon-btn back-btn" type="button" title="Back to chats" aria-label="Back to chats" data-icon="back"></button>
+        <div class="head-avatar-wrap" id="head-avatar"></div>
+        <div class="head-info" id="head-info">
+          <div class="head-title" id="chat-title"></div>
+          <div class="head-sub" id="chat-presence"></div>
+        </div>
+        <div class="head-actions">
+          <button id="head-poll" class="icon-btn" type="button" title="Create poll" aria-label="Create poll" disabled data-icon="poll"></button>
+          <button id="head-search" class="icon-btn" type="button" title="Search messages" aria-label="Search messages" disabled data-icon="search"></button>
+        </div>
+      </header>
+
+      <div id="notice" class="notice-banner" hidden></div>
+
+      <div id="in-search" class="in-search-bar" hidden>
+        <div class="in-search-top">
+          <span class="search-ico" data-icon="search"></span>
+          <input id="in-search-input" type="search" placeholder="Search in conversation…" autocomplete="off">
+          <button id="in-search-close" class="icon-btn sm" type="button" aria-label="Close search" data-icon="close"></button>
+        </div>
+        <div id="in-search-results" class="in-search-results"></div>
+      </div>
+
+      <div class="messages-wrap">
+        <div id="history-pill" class="history-pill" hidden><span></span></div>
+        <div id="messages" class="messages-scroll" role="log" aria-live="polite"></div>
+        <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" aria-label="Scroll to bottom" hidden>
+          <span data-icon="chevronDown"></span>
+          <span id="scroll-bottom-badge" class="scroll-badge" hidden></span>
+        </button>
+      </div>
+
+      <!-- Popovers anchored above composer -->
+      <div id="mention-list" class="popover-panel" hidden></div>
+      <div id="emoji-panel" class="popover-panel emoji-panel" hidden></div>
+
+      <!-- Reply / Edit banner -->
+      <div id="reply-bar" class="reply-bar" hidden>
+        <div class="reply-accent"></div>
+        <div class="reply-body">
+          <div class="reply-name" id="reply-name"></div>
+          <div class="reply-text" id="reply-text"></div>
+        </div>
+        <button id="reply-cancel" class="icon-btn sm" type="button" aria-label="Cancel" data-icon="close"></button>
+      </div>
+
+      <!-- Voice recording bar -->
+      <div id="rec-bar" class="rec-bar" hidden>
+        <button id="rec-cancel" class="icon-btn danger-ico" type="button" title="Discard recording" aria-label="Discard recording" data-icon="trash"></button>
+        <div class="rec-status">
+          <span class="rec-dot"></span>
+          <span id="rec-time">0:00</span>
+          <span class="rec-hint">Recording voice note…</span>
+        </div>
+        <button id="rec-send" class="send-circle" type="button" title="Send voice note" aria-label="Send voice note" data-icon="send"></button>
+      </div>
+
+      <!-- Message composer -->
+      <form id="send-form" class="composer" novalidate>
+        <div class="composer-pill">
+          <button id="emoji-btn" class="icon-btn comp-btn" type="button" title="Emoji" aria-label="Emoji" disabled data-icon="emoji"></button>
+          <button id="attach-btn" class="icon-btn comp-btn" type="button" title="Attach file" aria-label="Attach file" disabled data-icon="attach"></button>
+          <input id="attach-input" type="file" hidden>
+          <textarea id="send-text" rows="1" placeholder="Type a message" maxlength="4000" disabled></textarea>
+        </div>
+        <button id="mic-btn" class="send-circle mic-mode" type="button" title="Voice note" aria-label="Record voice note" disabled data-icon="mic"></button>
+        <button id="send-btn" class="send-circle" type="submit" title="Send" aria-label="Send message" hidden disabled data-icon="send"></button>
+      </form>
+
+      <div id="admin-only-bar" class="admin-only-bar" hidden>
+        Only <button id="admin-only-link" type="button">admins</button> can send messages to this group
+      </div>
+      <div id="readonly-bar" class="admin-only-bar" hidden>
+        This channel is read-only
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Floating reaction picker & context menu -->
+<div id="rx-bar" class="rx-bar" hidden></div>
+<div id="msg-menu" class="msg-menu" hidden></div>
+
+<!-- Media Lightbox -->
+<div id="lightbox" class="lightbox" hidden>
+  <div class="lb-top">
+    <span id="lb-caption" class="lb-caption"></span>
+    <div class="lb-actions">
+      <a id="lb-download" class="icon-btn lb-btn" download title="Download" aria-label="Download" data-icon="download"></a>
+      <button id="lb-close" class="icon-btn lb-btn" type="button" title="Close" aria-label="Close" data-icon="close"></button>
+    </div>
+  </div>
+  <div id="lb-stage" class="lb-stage"></div>
+</div>
+
+<!-- Status Story Viewer -->
+<div id="status-viewer" hidden>
+  <div id="sv-progress"></div>
+  <div class="sv-head">
+    <button id="sv-close" class="icon-btn lb-btn" type="button" aria-label="Close" data-icon="back"></button>
+    <img id="sv-avatar" class="sv-av" alt="">
+    <div class="sv-who">
+      <div id="sv-name"></div>
+      <div id="sv-time"></div>
+    </div>
+  </div>
+  <div id="sv-stage"><div id="sv-content"></div></div>
+  <div id="sv-caption"></div>
+  <div class="sv-tap sv-prev"></div>
+  <div class="sv-tap sv-next"></div>
+</div>
+
+<!-- New Chat Sheet -->
+<div id="new-chat-dialog" class="sheet-overlay" hidden>
+  <div class="sheet-card" role="dialog" aria-modal="true" aria-label="New chat">
+    <div class="sheet-head">
+      <h2>New chat</h2>
+      <button id="new-chat-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <div class="search-box">
+      <div class="search-pill">
+        <span class="search-ico" data-icon="search"></span>
+        <input id="new-chat-input" placeholder="Search name or phone number" maxlength="40" autocomplete="off">
+      </div>
+    </div>
+    <div id="nc-body" class="sheet-scroll"></div>
+    <div id="nc-index" class="nc-index" aria-label="Jump to letter"></div>
+  </div>
+</div>
+
+<!-- Status Share / Camera Picker Sheet -->
+<div id="cam-dialog" class="sheet-overlay" hidden>
+  <div class="sheet-card" role="dialog" aria-modal="true" aria-label="Status">
+    <div class="sheet-head">
+      <h2>Status</h2>
+      <button id="cam-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <div class="search-box">
+      <div class="search-pill">
+        <span class="search-ico" data-icon="search"></span>
+        <input id="cam-search" placeholder="Search contacts" autocomplete="off">
+      </div>
+    </div>
+    <div id="cam-body" class="sheet-scroll"></div>
+    <div id="share-bar" class="share-bar" hidden>
+      <span id="share-count"></span>
+      <button id="share-send" class="send-circle" type="button" aria-label="Send" data-icon="send"></button>
+    </div>
+  </div>
+</div>
+
+<!-- Camera Capture Overlay -->
+<div id="cap-capture" class="cap-overlay" hidden>
+  <video id="cap-video" class="cap-video" autoplay playsinline muted></video>
+  <div class="cap-top">
+    <button id="cap-close" class="cap-btn" type="button" aria-label="Close camera" data-icon="close"></button>
+    <button id="cap-flash" class="cap-btn" type="button" aria-label="Flash">⚡</button>
+  </div>
+  <div class="cap-bottom">
+    <div class="cap-row">
+      <button id="cap-gallery" class="cap-btn" type="button" aria-label="Gallery" data-icon="attach"></button>
+      <button id="cap-shutter" class="cap-shutter" type="button" aria-label="Capture"></button>
+      <div class="cap-right-btns">
+        <button id="cap-zoom" class="cap-btn" type="button" aria-label="Zoom">1×</button>
+        <button id="cap-flip" class="cap-btn" type="button" aria-label="Switch camera">⟲</button>
+      </div>
+    </div>
+    <div class="cap-modes">
+      <button id="mode-video" type="button">VIDEO</button>
+      <button id="mode-photo" class="on" type="button">PHOTO</button>
+    </div>
+  </div>
+</div>
+
+<!-- Camera Preview Overlay -->
+<div id="cap-preview" class="cap-overlay" hidden>
+  <div class="cap-top">
+    <button id="cap-retake" class="cap-btn" type="button" aria-label="Retake" data-icon="close"></button>
+    <div class="cap-tools">
+      <button type="button" data-edit-tool="crop">Crop</button>
+      <button type="button" data-edit-tool="draw">Draw</button>
+      <button type="button" data-edit-tool="text">Text</button>
+      <button type="button" data-edit-tool="emoji">Emoji</button>
+    </div>
+  </div>
+  <div class="cap-media" id="cap-media"></div>
+  <div class="cap-caption-row">
+    <input id="cap-caption" placeholder="Add a caption…" maxlength="300" autocomplete="off">
+    <button id="cap-send" class="send-circle" type="button" aria-label="Send" data-icon="send"></button>
+  </div>
+</div>
+
+<!-- Camera Photo Editor Overlay -->
+<div id="cap-edit" class="cap-overlay" hidden>
+  <div class="cap-top">
+    <button id="edit-cancel" class="cap-btn" type="button" aria-label="Cancel edit" data-icon="close"></button>
+    <div class="cap-tools"><button id="edit-undo" type="button">Undo</button></div>
+    <button id="cap-done" class="cap-btn cap-done-btn" type="button" aria-label="Done">✓</button>
+  </div>
+  <div class="edit-stage" id="edit-stage"><canvas id="edit-canvas"></canvas></div>
+  <div class="edit-panel" id="edit-panel"></div>
+  <div class="edit-tabs">
+    <button type="button" data-tool="crop">CROP</button>
+    <button type="button" data-tool="draw">DRAW</button>
+    <button type="button" data-tool="text">TEXT</button>
+    <button type="button" data-tool="emoji">EMOJI</button>
+  </div>
+</div>
+
+<input type="file" id="cap-file-camera" accept="image/*,video/*" capture="environment" hidden>
+<input type="file" id="cap-file-gallery" accept="image/*,video/*" hidden>
+
+<!-- Group Admins Modal -->
+<div id="admins-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Message admin</h3>
+      <button id="admins-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <input id="admins-search" class="modal-input" placeholder="Search admins…" autocomplete="off">
+    <div id="admins-list" class="modal-list"></div>
+  </div>
+</div>
+
+<!-- New Poll Modal -->
+<div id="poll-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Create poll</h3>
+      <button id="poll-cancel-x" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <input id="poll-q" class="modal-input" placeholder="Ask a question…" maxlength="255">
+    <div id="poll-opts" class="poll-inputs"></div>
+    <button id="poll-add" class="btn-ghost" type="button">+ Add option</button>
+    <label class="check-row"><input type="checkbox" id="poll-multi"><span>Allow multiple answers</span></label>
+    <div class="modal-actions">
+      <button id="poll-cancel" class="btn-secondary" type="button">Cancel</button>
+      <button id="poll-create" class="btn-primary" type="button">Send poll</button>
+    </div>
+  </div>
+</div>
+
+<!-- Forward Modal -->
+<div id="fwd-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Forward message</h3>
+      <button id="fwd-cancel" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <input id="fwd-search" class="modal-input" placeholder="Search chats…" autocomplete="off">
+    <div id="fwd-list" class="modal-list"></div>
+  </div>
+</div>
+
+<!-- Message Info Modal -->
+<div id="info-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Message info</h3>
+      <button id="info-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <div id="info-body" class="info-body"></div>
+  </div>
+</div>
+
+<!-- Logged Out Full-Screen Overlay -->
+<div id="logged-out" class="modal" hidden>
+  <div class="modal-card lo-card">
+    <div class="lo-icon" data-icon="logout"></div>
+    <h3>WhatsApp Session Logged Out</h3>
+    <p>Update <code>SESSION_ID</code> in your environment or pair a new device in the bot console, then restart.</p>
+    <button id="lo-reload" class="btn-primary" type="button">Reload page</button>
+  </div>
+</div>
+
+<!-- Toast notification -->
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="/webchat-assets/js/app.js"></script>
+</body>
+</html>

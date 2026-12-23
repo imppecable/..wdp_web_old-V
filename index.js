@@ -3393,7 +3393,9 @@ function startKeepAliveServer() {
         const onListening = () => {
             server.removeListener('error', onError);
             const proto = useHttps ? 'https' : 'http';
-            log(`[ WEB ] Chat UI listening on ${proto}://0.0.0.0:${PORT}/chat`, 'cyan');
+            if (webChatHandle) {
+                log(`[ WEB ] Chat UI listening on ${proto}://0.0.0.0:${PORT}/chat`, 'cyan');
+            }
             const selfPingUrl = process.env.APP_URL || `${proto}://localhost:${PORT}/health`;
             const selfPingTimer = setInterval(() => {
                 if (selfPingUrl.startsWith('https://')) {
@@ -3443,6 +3445,7 @@ global.__JUNE_SHUTDOWN = async () => {
         try { stopScheduledCleanups() } catch (_) {}
         try { global.__JUNE_FLUSH_ANTIDELETE?.() } catch (_) {}
         try { global.__JUNE_FLUSH_GROUP_STATS?.() } catch (_) {}
+        try { webChatHandle?.flush?.() } catch (_) {}
         try { flushMessageSecretStore() } catch (_) {}
         try {
             const sock = global.currentSock

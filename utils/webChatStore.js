@@ -15,18 +15,17 @@
 
 const fs = require('fs');
 const path = require('path');
-const Database = require('better-sqlite3');
+const { openWebChatDb } = require('./webchat/sqliteDriver');
 const { messageText, msgTs, digits, unwrapMessage } = require('./webChatText');
 
 const MAX_ROWS = 500000;
 const RETENTION_MS = 365 * 24 * 60 * 60 * 1000; // keep a year of history, like WhatsApp
 
-function createWebChatStore({ dbPath, phonebookPath }) {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    fs.mkdirSync(path.dirname(phonebookPath), { recursive: true });
+function createWebChatStore({ dbPath, phonebookPath, log }) {
+    try { fs.mkdirSync(path.dirname(dbPath), { recursive: true }); } catch (_) {}
+    try { fs.mkdirSync(path.dirname(phonebookPath), { recursive: true }); } catch (_) {}
 
-    const db = new Database(dbPath);
-    db.pragma('journal_mode = WAL');
+    const db = openWebChatDb(dbPath, { log });
     db.exec(`
         CREATE TABLE IF NOT EXISTS webchat_messages (
             chat_jid  TEXT NOT NULL,
@@ -605,7 +604,7 @@ function createWebChatStore({ dbPath, phonebookPath }) {
 
     function flush() {
         savePhonebook();
-        try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {}
+        try { if (typeof db.flush === 'function') db.flush(); else db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (_) {}
     }
 
     function close() {
@@ -614,6 +613,8 @@ function createWebChatStore({ dbPath, phonebookPath }) {
     }
 
     return {
+        get driver() { return db.driver || 'unknown'; },
+        ready: db.ready || Promise.resolve(),
         logMessage,
         search,
         pageBefore,

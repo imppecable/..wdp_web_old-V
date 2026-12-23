@@ -1,0 +1,280 @@
+// Main App Bootstrap: Navigation, Mobile Back Button, VisualViewport, Theme & Real-Time SSE
+
+import { api, postJson, createEventStream } from './api.js';
+import { $, createAvatar, toast } from './dom.js';
+import { hydrateIcons, iconHtml } from './icons.js';
+import { state, getTheme, setTheme, isTouchDevice } from './state.js';
+import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, loadCalls, renderCalls } from './chatList.js';
+import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox } from './messages.js';
+import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
+import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
+
+hydrateIcons(document);
+syncThemeIcons();
+
+/* ── Connection Status ──────────────────────────────────────────────────── */
+async function loadStatus() {
+  try {
+    const s = await api('/api/status');
+    state.botState = s.botState || 'unknown';
+    state.connected = s.botState === 'connected';
+    state.myNumber = s.number || null;
+
+    const loggedOut = s.loggedOut === true || s.botState === 'logged_out';
+    $('logged-out').hidden = !loggedOut;
+
+    const dot = $('conn-dot');
+    const txt = $('conn-text');
+    if (dot) {
+      dot.className = 'conn-dot ' + (loggedOut ? 'offline' : (state.connected ? 'online' : ''));
+    }
+    if (txt) {
+      txt.textContent = loggedOut
+        ? 'Logged out'
+        : state.connected
+          ? (s.number ? '+' + s.number : 'Connected')
+          : String(s.botState || 'connecting…');
+    }
+    updateComposerState();
+  } catch (_) {}
+}
+
+/* ── Open / Close Conversation ──────────────────────────────────────────── */
+function openChat(jid, name, isGroup, jumpMsgId = null) {
+  if (!jid) return;
+  const switching = state.currentJid !== jid;
+  if (switching) {
+    stopTyping();
+    cancelRecording();
+    closePopovers();
+    closeMenus();
+    resetThreadDom();
+
+    state.currentJid = jid;
+    state.currentName = name || jid.split('@')[0];
+    state.currentIsGroup = !!isGroup;
+    state.readOnly = String(jid).endsWith('@newsletter');
+    state.historyGen++;
+    state.groupCanSend = null;
+    state.memory = [];
+    state.history = [];
+    state.hasMore = false;
+    state.olderPromise = null;
+    state.presence = null;
+    state.lastSeen = null;
+    state.mentions.clear();
+    setReply(null);
+    setEditing(null);
+    $('in-search').hidden = true;
+  }
+
+  $('empty-state').hidden = true;
+  $('chat-view').hidden = false;
+  $('app').classList.add('chat-open');
+  $('chat-title').textContent = state.currentName;
+
+  const avWrap = $('head-avatar');
+  avWrap.textContent = '';
+  avWrap.appendChild(createAvatar(jid, state.currentName, 'sm'));
+
+  renderPresence();
+  updateComposerState();
+  highlightActiveChat();
+
+  // Push mobile browser history state so hardware/gesture Back returns to chat list
+  if (isTouchDevice() && history.state?.chat !== jid) {
+    try { history.pushState({ chat: jid }, ''); } catch (_) {}
+  }
+
+  const gen = state.historyGen;
+  loadMessages(true).then(async () => {
+    if (gen !== state.historyGen) return;
+    if (jumpMsgId) {
+      await jumpToMessage(jumpMsgId);
+    } else {
+      autoLoadInitialHistory();
+    }
+    loadChats();
+  });
+
+  // Never auto-focus composer on touch devices (prevents keyboard pop-up when just reading)
+  if (!isTouchDevice() && !state.readOnly) {
+    $('send-text')?.focus();
+  }
+}
+
+function closeChat(fromPopState = false) {
+  if (!state.currentJid) return;
+  state.historyGen++;
+  stopTyping();
+  cancelRecording();
+  closePopovers();
+  closeMenus();
+  resetThreadDom();
+
+  state.currentJid = null;
+  $('app').classList.remove('chat-open');
+  $('chat-view').hidden = true;
+  $('empty-state').hidden = false;
+  $('in-search').hidden = true;
+  highlightActiveChat();
+
+  if (!fromPopState && isTouchDevice() && history.state?.chat) {
+    try { history.back(); } catch (_) {}
+  }
+}
+
+/* ── Tabs (Chats / Updates / Calls) ─────────────────────────────────────── */
+function setTab(tab) {
+  state.tab = tab;
+  const titles = { chats: 'Chats', updates: 'Updates', calls: 'Calls' };
+  $('side-title').textContent = titles[tab] || 'Chats';
+
+  for (const id of ['tab-chats', 'tab-updates', 'tab-calls']) {
+    const btn = $(id);
+    btn?.classList.toggle('active', btn.dataset.tab === tab);
+  }
+  $('chats-pane').hidden = tab !== 'chats';
+  $('updates-list').hidden = tab !== 'updates';
+  $('calls-list').hidden = tab !== 'calls';
+
+  if (tab === 'chats') renderChats();
+  else if (tab === 'updates') { renderUpdates(); loadUpdates(); }
+  else if (tab === 'calls') { renderCalls(); loadCalls(); }
+}
+
+document.querySelectorAll('[data-tab]').forEach((btn) => {
+  btn.addEventListener('click', () => setTab(btn.dataset.tab));
+});
+
+$('back-btn')?.addEventListener('click', () => closeChat(false));
+
+window.addEventListener('popstate', () => {
+  if (!$('lightbox').hidden) { closeLightbox(); return; }
+  if (!$('status-viewer').hidden) { closeStatusViewer(); return; }
+  if (!$('new-chat-dialog').hidden) { closeNewChat(); return; }
+  if (state.currentJid && isTouchDevice()) closeChat(true);
+});
+
+/* ── Theme Toggle (Official WhatsApp Dark / Light) ──────────────────────── */
+function syncThemeIcons() {
+  const ico = getTheme() === 'dark' ? 'sun' : 'moon';
+  const desk = $('theme-icon');
+  const mob = $('mobile-theme-btn');
+  if (desk) desk.innerHTML = iconHtml(ico);
+  if (mob) mob.innerHTML = iconHtml(ico);
+}
+
+function toggleTheme() {
+  setTheme(getTheme() === 'dark' ? 'light' : 'dark');
+  syncThemeIcons();
+}
+
+$('theme-toggle')?.addEventListener('click', toggleTheme);
+$('mobile-theme-btn')?.addEventListener('click', toggleTheme);
+
+/* ── Logout & Reload ────────────────────────────────────────────────────── */
+async function doLogout() {
+  try { await postJson('/api/logout', {}); } catch (_) {}
+  window.location.replace('/login');
+}
+
+$('logout')?.addEventListener('click', doLogout);
+$('mobile-logout-btn')?.addEventListener('click', doLogout);
+$('lo-reload')?.addEventListener('click', () => window.location.reload());
+
+/* ── Mobile Keyboard VisualViewport Stability ───────────────────────────── */
+if (window.visualViewport) {
+  const syncViewport = () => {
+    document.documentElement.style.setProperty('--vvh', `${Math.round(window.visualViewport.height)}px`);
+  };
+  syncViewport();
+  window.visualViewport.addEventListener('resize', syncViewport);
+}
+
+/* ── Wire Submodules ────────────────────────────────────────────────────── */
+initChatList({
+  onOpenChat: openChat,
+  onOpenStatus: openStatusViewer,
+});
+
+initMessages({
+  onReply: setReply,
+  onEdit: setEditing,
+  onForward: openForwardModal,
+  onInfo: openInfoModal,
+  onComposerUpdate: updateComposerState,
+  onOpenChat: openChat,
+});
+
+initComposer({
+  onAfterSend: () => { loadMessages(true); loadChats(); },
+  onRenderMessages: renderMessages,
+});
+
+initModals({
+  onOpenChat: openChat,
+  onStatusPosted: () => { loadUpdates(); loadChats(); },
+});
+
+/* ── Real-Time SSE Event Stream + Light Safety-Net Fallback ─────────────── */
+let msgDebounce = null;
+let chatDebounce = null;
+
+function scheduleMessagesRefresh() {
+  if (!state.currentJid) return;
+  clearTimeout(msgDebounce);
+  msgDebounce = setTimeout(() => loadMessages(), 80);
+}
+
+function scheduleChatsRefresh() {
+  clearTimeout(chatDebounce);
+  chatDebounce = setTimeout(() => loadChats(), 160);
+}
+
+const sse = createEventStream({
+  onConnection: (open) => { state.sseConnected = open; },
+  message: (payload) => {
+    scheduleChatsRefresh();
+    if (!state.currentJid || !payload?.jid || payload.jid === state.currentJid) {
+      scheduleMessagesRefresh();
+    }
+  },
+  chats: () => scheduleChatsRefresh(),
+  presence: (payload) => {
+    if (state.currentJid && (!payload?.jid || payload.jid === state.currentJid)) {
+      scheduleMessagesRefresh();
+    }
+  },
+  calls: () => { if (state.tab === 'calls') loadCalls(); },
+  updates: () => loadUpdates(),
+  status: () => loadStatus(),
+});
+sse.connect();
+
+// Adaptive background sync: quiet when SSE is healthy, fast if SSE drops
+setInterval(() => {
+  if (document.hidden) return;
+  loadStatus();
+  loadChats();
+  if (state.tab === 'updates') loadUpdates();
+  if (state.tab === 'calls') loadCalls();
+}, 15000);
+
+setInterval(() => {
+  if (document.hidden || !state.currentJid) return;
+  if (!state.sseConnected || state.pending.length > 0) loadMessages();
+}, 2500);
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    loadStatus();
+    loadChats();
+    if (state.currentJid) loadMessages();
+  }
+});
+
+// Initial boot
+loadStatus();
+loadChats(true);
+loadUpdates();
