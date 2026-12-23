@@ -10,8 +10,10 @@ const path     = require('path');
 const fs       = require('fs');
 const { spawnSync } = require('child_process');
 const crypto   = require('crypto');
-const pgAdapter = require('./utils/juneDb/pgAdapter');
-const mongoAdapter = require('./utils/juneDb/mongoAdapter');
+const { AsyncLocalStorage } = require('async_hooks');
+const remoteStore = require('./utils/store/remoteStore');
+const { appendFooterOnce } = require('./utils/captionDedupe');
+const { normalizeOwnerNumber, parseEnvOwners } = require('./utils/ownerAccess');
 
 const DB_DIR  = path.resolve(process.env.JUNE_DB_DIR || path.join(__dirname, 'database'));
 const DB_FILE = path.resolve(process.env.JUNE_DB_FILE || path.join(DB_DIR, 'june-ultra.db'));
@@ -30,13 +32,15 @@ const DB_MAINTENANCE_INTERVAL_MS = positiveNumberEnv(
   'JUNE_DB_MAINTENANCE_INTERVAL_MS', 60 * 60 * 1000, { minimum: 60 * 1000 }
 );
 const ANTIDELETE_RETENTION_MS = positiveNumberEnv(
-  'JUNE_ANTIDELETE_RETENTION_HOURS', 48, { minimum: 0 }
+  'JUNE_ANTIDELETE_RETENTION_HOURS', 24, { minimum: 0 }
 ) * 60 * 60 * 1000;
 const ANTIDELETE_STATUS_RETENTION_MS = positiveNumberEnv(
   'JUNE_ANTIDELETE_STATUS_RETENTION_HOURS', 24, { minimum: 0 }
 ) * 60 * 60 * 1000;
 const ANTIDELETE_MAX_ROWS = Math.floor(positiveNumberEnv(
-  'JUNE_ANTIDELETE_MAX_ROWS', 500, { minimum: 0 }
+  // A row cap can evict view-once recovery data before its 24-hour TTL.
+  // Keep all records through the TTL by default; deployments may set a cap explicitly.
+  'JUNE_ANTIDELETE_MAX_ROWS', 0, { minimum: 0 }
 ));
 const ANTIDELETE_STATUS_MAX_ROWS = Math.floor(positiveNumberEnv(
   'JUNE_ANTIDELETE_STATUS_MAX_ROWS', 500, { minimum: 0 }
@@ -44,19 +48,29 @@ const ANTIDELETE_STATUS_MAX_ROWS = Math.floor(positiveNumberEnv(
 const AUTO_DOWNLOAD_STATUS_HISTORY_MAX_ROWS = Math.floor(positiveNumberEnv(
   'JUNE_AUTODOWNLOAD_STATUS_HISTORY_MAX_ROWS', 500, { minimum: 50 }
 ));
+const GROUPSTATUS_MEDIA_CACHE_TTL_MS = positiveNumberEnv(
+  'JUNE_GROUPSTATUS_MEDIA_CACHE_MINUTES', 15, { minimum: 0 }
+) * 60 * 1000;
+const GROUPSTATUS_MEDIA_CACHE_MAX_BYTES = Math.floor(positiveNumberEnv(
+  'JUNE_GROUPSTATUS_MEDIA_CACHE_MAX_MB', 32, { minimum: 1 }
+) * 1024 * 1024);
+const GROUPSTATUS_MEDIA_CACHE_MAX_ITEM_BYTES = Math.min(
+  GROUPSTATUS_MEDIA_CACHE_MAX_BYTES,
+  Math.floor(positiveNumberEnv('JUNE_GROUPSTATUS_MEDIA_CACHE_MAX_ITEM_MB', 16, { minimum: 1 }) * 1024 * 1024)
+);
+const GROUPSTATUS_MEDIA_CACHE_MAX_ROWS = Math.floor(positiveNumberEnv(
+  'JUNE_GROUPSTATUS_MEDIA_CACHE_MAX_ROWS', 200, { minimum: 1 }
+));
 const REMOTE_SYNC_INTERVAL_MS = positiveNumberEnv(
   'JUNE_REMOTE_SYNC_INTERVAL_MS', 30 * 1000, { minimum: 5 * 1000 }
 );
 const REMOTE_SYNC_MAX_ROWS = Math.floor(positiveNumberEnv(
   'JUNE_REMOTE_SYNC_MAX_ROWS', 2000, { minimum: 100 }
 ));
-const AUTH_MIRROR_DEBOUNCE_MS = Math.floor(positiveNumberEnv(
-  'JUNE_AUTH_MIRROR_DEBOUNCE_MS', 2000, { minimum: 500 }
-));
 
 if (!fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR, { recursive: true });
 
-// ── Determine which database driver to use ────────────────────────────────
+// ── Determine which database driver to use
 // Native addons can crash the entire parent Node process with SIGSEGV when a
 // copied node_modules directory does not match this Docker image / Node ABI.
 // Probe better-sqlite3 in a disposable child process first. If it crashes,
@@ -66,6 +80,53 @@ const forceSqlJs = /^(1|true|yes|on)$/i.test(String(process.env.JUNE_FORCE_SQLJS
   ['wasm', 'sqljs', 'sql.js'].includes(requestedSQLiteDriver);
 let dbDriver = 'unknown';
 let Database = null;
+
+// node:sqlite — Node's built-in SQLite. No native build, no ABI to match and
+// no whole-database-in-RAM WASM snapshot, so it sits between better-sqlite3 and
+// the sql.js fallback. Loaded lazily; unavailable on Node < 22.13.
+const nodeSqlite = require('./utils/juneDb/nodeSqliteDatabase');
+
+// Every "real SQLite" feature gate used to test dbDriver === 'better-sqlite3'.
+// Both native drivers share those features, so they share one predicate.
+function isNativeSqlite() {
+  return dbDriver === 'better-sqlite3' || dbDriver === 'node:sqlite';
+}
+
+// One faint grey line for the database driver, in the same spirit as dotenv's
+// "◇ injected env (0) from .env". Failures stay visible; routine selection is quiet.
+let chalkDb = null;
+function dbTint(text) {
+  if (chalkDb === null) {
+    try {
+      // chalk v5+ is ESM-only: the callable instance is on .default.
+      const imported = require('chalk');
+      chalkDb = imported?.default ?? imported;
+    } catch (_) { chalkDb = false; }
+  }
+  return chalkDb ? chalkDb.gray(text) : text;
+}
+function dbLine(message) {
+  console.log(dbTint(`◇ ${message}`));
+}
+
+// Engine version for the ready line; cached because it opens a :memory: handle.
+let sqliteVersionCache = null;
+function sqliteVersionLabel() {
+  if (sqliteVersionCache !== null) return sqliteVersionCache || 'unknown';
+  try {
+    if (dbDriver === 'node:sqlite') {
+      sqliteVersionCache = nodeSqlite.sqliteVersion() || 'unknown';
+    } else if (db && db.prepare) {
+      const row = db.prepare('select sqlite_version() as v').get();
+      sqliteVersionCache = (row && row.v) || 'unknown';
+    } else {
+      sqliteVersionCache = 'unknown';
+    }
+  } catch (_) {
+    sqliteVersionCache = 'unknown';
+  }
+  return sqliteVersionCache;
+}
 
 function nativeProbeSignature() {
   let moduleStamp = 'unresolved';
@@ -142,9 +203,16 @@ function probeNativeBetterSqlite() {
   }
 }
 
+// With better-sqlite3 removed from the manifest there is nothing to probe, so
+// skip it — the child-process probe and its warning were pure noise on every boot.
+let betterSqliteInstalled = false;
+try { require.resolve('better-sqlite3'); betterSqliteInstalled = true; } catch (_) {}
+
 if (forceSqlJs) {
   dbDriver = 'sql.js-fallback';
   console.warn('[DB] sql.js selected by configuration');
+} else if (!betterSqliteInstalled) {
+  dbDriver = 'sql.js-fallback';   // nothing native to try; node:sqlite is picked below
 } else {
   const signature = nativeProbeSignature();
   // A failed native binary is cached for this exact Node/ABI/module build so
@@ -160,15 +228,30 @@ if (forceSqlJs) {
       Database = require('better-sqlite3');
       dbDriver = 'better-sqlite3';
     } catch (_) {
+      // Probe passed in a child process but the parent cannot load it.
       dbDriver = 'sql.js-fallback';
-      console.warn('[DB] Native SQLite loaded in probe but failed in parent; using sql.js fallback');
+      console.warn('[DB] Native SQLite loaded in probe but failed in parent');
     }
   } else {
     if (!String(nativeProbe.reason).startsWith('cached-')) {
       cacheFailedNativeProbe(signature, nativeProbe);
     }
     dbDriver = 'sql.js-fallback';
-    console.warn(`[DB] Native SQLite probe failed (${nativeProbe.reason}); using sql.js fallback`);
+    console.warn(`[DB] Native SQLite probe failed (${nativeProbe.reason}); falling back`);
+  }
+
+}
+
+// better-sqlite3 unusable or not installed at all? Use Node's built-in SQLite
+// before WASM. Same engine, real file, no native build — so a missing or
+// ABI-mismatched addon no longer means holding the database in RAM.
+// JUNE_FORCE_SQLJS still wins, so the WASM path stays testable.
+if (dbDriver === 'sql.js-fallback' && !forceSqlJs) {
+  if (nodeSqlite.init()) {
+    Database = nodeSqlite.NodeSqliteDatabase;
+    dbDriver = 'node:sqlite';
+  } else {
+    console.warn('[DB] node:sqlite unavailable on this Node; using sql.js WASM fallback');
   }
 }
 
@@ -193,6 +276,14 @@ let stmts = {};
 // synchronously during module load, which clears the cache — a `const`
 // declared further down would still be in its temporal dead zone.
 const botSettingsCache = new Map();
+const BOT_SETTINGS_CACHE_MAX = Math.max(50, Math.floor(positiveNumberEnv('JUNE_BOT_SETTINGS_CACHE_MAX', 500, { minimum: 50 })));
+const cacheBotSetting = (key, value) => {
+  botSettingsCache.delete(key);
+  botSettingsCache.set(key, value);
+  while (botSettingsCache.size > BOT_SETTINGS_CACHE_MAX) {
+    botSettingsCache.delete(botSettingsCache.keys().next().value);
+  }
+};
 const clearBotSettingsCache = () => { botSettingsCache.clear(); };
 let backupTimer = null;
 let backupInterval = null;
@@ -207,9 +298,6 @@ let maintenanceRunning = false;
 let remoteSyncTimer = null;
 let remoteSyncRunning = false;
 let lastRemoteSync = null;
-let authMirrorTimer = null;
-let authMirrorRunning = null;
-let lastAuthMirror = null;
 let shuttingDown = false;
 
 // SQLite is always the live source of truth. Remote adapters mirror writes in
@@ -233,14 +321,20 @@ const REMOTE_IDENTITY_ARGUMENTS = {
   mirrorAuthState: [],
   deleteAuthState: [],
   deleteLegacyAuthRecord: [],
+  clearKind: [0],
+  clearNamespace: [0],
 };
 
 function getRemoteAdapter(name) {
-  return name === 'postgres'
-    ? pgAdapter
-    : name === 'mongo'
-      ? mongoAdapter
-      : null;
+  // Only the adapter matching the configured backend is ever active.
+  try {
+    const status = remoteStore.getRemoteStatus();
+    if (!status?.available) return null;
+    if (name && status.name !== name) return null;
+    return remoteStore.getRemoteStore();
+  } catch (_) {
+    return null;
+  }
 }
 
 function remoteDedupeKey(adapter, method, args) {
@@ -267,8 +361,26 @@ function trimRemoteSyncQueue() {
   }
 }
 
+// Mirror writes attempted before SQLite opens cannot go in the queue table
+// yet; buffer them (bounded) and drain into the table once it exists.
+let pendingRemoteSync = [];
+let pendingRemoteSyncBytes = 0;
+const REMOTE_SYNC_PENDING_MAX_BYTES = Math.floor(positiveNumberEnv(
+  'JUNE_REMOTE_SYNC_PENDING_MAX_MB', 8, { minimum: 1 }
+) * 1024 * 1024);
+
 function enqueueRemoteSync(adapter, method, args, error = 'adapter-unavailable') {
-  if (!db) return;
+  if (!db) {
+    if (pendingRemoteSync.length < REMOTE_SYNC_MAX_ROWS) {
+      let bytes = 0;
+      try { bytes = Buffer.byteLength(JSON.stringify(args) || ''); } catch (_) { bytes = REMOTE_SYNC_PENDING_MAX_BYTES + 1; }
+      if (pendingRemoteSyncBytes + bytes <= REMOTE_SYNC_PENDING_MAX_BYTES) {
+        pendingRemoteSync.push({ adapter, method, args, error, bytes });
+        pendingRemoteSyncBytes += bytes;
+      }
+    }
+    return;
+  }
   try {
     const now = Date.now();
     const payload = JSON.stringify(args);
@@ -289,28 +401,98 @@ function enqueueRemoteSync(adapter, method, args, error = 'adapter-unavailable')
   } catch (_) {}
 }
 
-function invokeRemote(adapterName, adapter, method, args) {
-  const status = adapter?.getStatus?.() || {};
-  if (!status.configured) return;
-  if (!status.available || typeof adapter?.[method] !== 'function') {
-    enqueueRemoteSync(adapterName, method, args, 'adapter-unavailable');
-    return;
-  }
-
-  Promise.resolve(adapter[method](...args))
-    .then((result) => {
-      if (result === null || result === false) {
-        enqueueRemoteSync(adapterName, method, args, 'remote-operation-failed');
+// Maps a mirror method name onto the real adapter API (put/del/clearKind/
+// clearNamespace in utils/store/remoteStore.js). Returns a promise, or null
+// when the adapter has no equivalent operation (auth-state mirroring lives
+// in the auth store, not here) so callers do not queue it forever.
+function dispatchRemote(adapter, method, args) {
+  const NS = remoteStore.NS;
+  const key = remoteStore.compositeKey;
+  switch (method) {
+    case 'mirrorBotSetting': return adapter.put(NS.botSetting, String(args[0]), args[1]);
+    case 'mirrorGroupSettings': return adapter.put(NS.groupSettings, String(args[0]), args[1]);
+    case 'mirrorGroupStat': return adapter.put(NS.groupStat, key(args[0], args[1]), args[2]);
+    case 'mirrorUser': return adapter.put(NS.user, String(args[0]), args[1]);
+    case 'mirrorWarning': return adapter.put(NS.warning, key(args[0], args[1]), args[2]);
+    case 'mirrorModerator': return adapter.put(NS.moderator, String(args[0]), Boolean(args[1]));
+    case 'mirrorMutedUser': return adapter.put(NS.mutedUser, key(args[0], args[1]), Boolean(args[2]));
+    case 'mirrorKV': return adapter.put(`${NS.kv}:${args[0]}`, String(args[1]), args[2]);
+    case 'deleteKV': return adapter.del(`${NS.kv}:${args[0]}`, String(args[1]));
+    case 'mirrorAntideleteMessage':
+      return adapter.put(NS.antideleteMessage, key(args[0], args[1]), { payload: args[2], storedAt: args[3] });
+    case 'deleteAntideleteMessage': return adapter.del(NS.antideleteMessage, key(args[0], args[1]));
+    case 'mirrorAntideleteStatus':
+      return adapter.put(NS.antideleteStatus, String(args[0]), { payload: args[1], storedAt: args[2] });
+    case 'deleteAntideleteStatus': return adapter.del(NS.antideleteStatus, String(args[0]));
+    case 'mirrorLidMap':
+      return adapter.put(NS.lidMap, key(args[0], args[1]), { value: args[2], updatedAt: args[3] });
+    case 'mirrorProfile': return adapter.put(NS.profile, key(args[0], args[1]), args[2]);
+    case 'clearNamespace': return adapter.clearNamespace(args[0]);
+    case 'clearKind': {
+      if (args[0] !== 'kv' || typeof adapter.all !== 'function') {
+        return adapter.clearKind(args[0]);
       }
-    })
-    .catch((error) => {
-      enqueueRemoteSync(adapterName, method, args, error?.message || 'remote-operation-error');
-    });
+      // KV rows live under "kv:<namespace>", so clearing the bare "kv"
+      // namespace would leave every real KV record behind to be restored.
+      return (async () => {
+        const rows = await adapter.all();
+        const namespaces = [...new Set(
+          rows.map((row) => row.namespace).filter((ns) => String(ns).startsWith(`${NS.kv}:`))
+        )];
+        let deleted = 0;
+        for (const ns of namespaces) {
+          const result = await adapter.clearNamespace(ns);
+          if (result === false || result?.ok === false) return { ok: false, deleted };
+          deleted += Number(result?.deleted || 0);
+        }
+        const bare = await adapter.clearKind('kv');
+        if (bare === false || bare?.ok === false) return { ok: false, deleted };
+        return { ok: true, deleted: deleted + Number(bare?.deleted || 0) };
+      })();
+    }
+    default: return null;
+  }
+}
+
+function remoteResultFailed(result) {
+  return result === null || result === false || result?.ok === false;
 }
 
 function mirrorRemote(method, ...args) {
-  invokeRemote('postgres', pgAdapter, method, args);
-  invokeRemote('mongo', mongoAdapter, method, args);
+  // SQLite is the live store; this is the optional remote copy. When no remote
+  // URL is configured there is nothing to do. When one IS configured but the
+  // adapter is unavailable or the write fails, queue it durably in
+  // remote_sync_queue instead of silently dropping it.
+  try {
+    const status = remoteStore.getRemoteStatus();
+    if (!status?.configured) return false;
+    const adapterName = status.name || 'remote';
+    const adapter = remoteStore.getRemoteStore();
+    if (!status.available || !adapter) {
+      enqueueRemoteSync(adapterName, method, args, 'adapter-unavailable');
+      return false;
+    }
+    const pending = dispatchRemote(adapter, method, args);
+    if (!pending) return false; // no adapter equivalent; do not queue forever
+    Promise.resolve(pending)
+      .then((result) => {
+        if (remoteResultFailed(result)) {
+          enqueueRemoteSync(adapterName, method, args, 'remote-operation-failed');
+        }
+      })
+      .catch((error) => {
+        enqueueRemoteSync(adapterName, method, args, error?.message || 'remote-operation-error');
+      });
+    return true;
+  } catch (error) {
+    try {
+      const status = remoteStore.getRemoteStatus();
+      if (status?.configured) {
+        enqueueRemoteSync(status.name || 'remote', method, args, error?.message || 'mirror-error');
+      }
+    } catch (_) {}
+    return false;
+  }
 }
 
 function deleteRemoteKV(namespace, key) {
@@ -323,6 +505,12 @@ function remoteRetryDelay(attempts) {
 
 async function processRemoteSyncQueue(reason = 'scheduled') {
   if (!db || remoteSyncRunning || shuttingDown) return lastRemoteSync;
+  if (pendingRemoteSync.length) {
+    const buffered = pendingRemoteSync;
+    pendingRemoteSync = [];
+    pendingRemoteSyncBytes = 0;
+    for (const item of buffered) enqueueRemoteSync(item.adapter, item.method, item.args, item.error);
+  }
   remoteSyncRunning = true;
   const summary = { reason, processed: 0, succeeded: 0, deferred: 0, failed: 0, timestamp: Date.now() };
 
@@ -344,7 +532,7 @@ async function processRemoteSyncQueue(reason = 'scheduled') {
 
     for (const row of rows) {
       summary.processed += 1;
-      const adapter = getRemoteAdapter(row.adapter);
+      const adapter = getRemoteAdapter(row.adapter) || getRemoteAdapter();
       const status = adapter?.getStatus?.() || {};
       let args;
       try { args = JSON.parse(row.payload); } catch (_) { args = null; }
@@ -355,7 +543,7 @@ async function processRemoteSyncQueue(reason = 'scheduled') {
         continue;
       }
 
-      if (!status.available || typeof adapter?.[row.method] !== 'function') {
+      if (!status.available || !adapter) {
         const attempts = Number(row.attempts || 0) + 1;
         defer.run(attempts, Date.now() + remoteRetryDelay(attempts), 'adapter-unavailable', Date.now(), row.id);
         summary.deferred += 1;
@@ -363,8 +551,12 @@ async function processRemoteSyncQueue(reason = 'scheduled') {
       }
 
       try {
-        const result = await adapter[row.method](...args);
-        if (result === null || result === false) throw new Error('remote-operation-failed');
+        // Queued rows store mirror method names; the adapter itself only
+        // exposes put/del/clear*, so replay must go through dispatchRemote.
+        const pending = dispatchRemote(adapter, row.method, args);
+        if (!pending) throw new Error('unknown-remote-method');
+        const result = await pending;
+        if (remoteResultFailed(result)) throw new Error('remote-operation-failed');
         remove.run(row.id);
         summary.succeeded += 1;
       } catch (error) {
@@ -409,189 +601,6 @@ function getRemoteSyncQueueStats() {
   }
 }
 
-// ── Plain external auth mirror ─────────────────────────────────────────────
-// This user-selected mode mirrors auth rows directly to configured remote
-// adapters. No encryption key, crypto envelope, or auth-key environment
-// variable is used by this feature.
-function buildRemoteAuthSnapshot() {
-  if (!db) return null;
-
-  try {
-    const sessionCreds = db.prepare(
-      'SELECT key, value, updated_at FROM session_creds ORDER BY key ASC'
-    ).all();
-    const sessionKeys = db.prepare(
-      'SELECT type, id, value, updated_at FROM session_keys ORDER BY type ASC, id ASC'
-    ).all();
-    const sessionAuthMeta = db.prepare(
-      'SELECT key, value FROM session_auth_meta ORDER BY key ASC'
-    ).all();
-    const status = sessionAuthMeta.find((row) => row.key === 'status')?.value;
-
-    // Never overwrite a good remote auth mirror with a partial file-auth
-    // transition. Only a complete, verified local auth state is mirrored.
-    if (!sessionCreds.some((row) => row.key === 'creds') || !sessionKeys.length || status !== 'verified') {
-      return null;
-    }
-
-    return {
-      version: 1,
-      createdAt: Date.now(),
-      sessionCreds,
-      sessionKeys,
-      sessionAuthMeta,
-    };
-  } catch (_) {
-    return null;
-  }
-}
-
-function validateRemoteAuthSnapshot(snapshot) {
-  if (!snapshot || snapshot.version !== 1) return null;
-  const creds = Array.isArray(snapshot.sessionCreds) ? snapshot.sessionCreds : null;
-  const keys = Array.isArray(snapshot.sessionKeys) ? snapshot.sessionKeys : null;
-  const meta = Array.isArray(snapshot.sessionAuthMeta) ? snapshot.sessionAuthMeta : null;
-  if (!creds || !keys || !meta || !creds.some((row) => row?.key === 'creds') || !keys.length) return null;
-  if (meta.find((row) => row?.key === 'status')?.value !== 'verified') return null;
-  if (!creds.every((row) => typeof row?.key === 'string' && typeof row?.value === 'string')) return null;
-  if (!keys.every((row) => typeof row?.type === 'string' && typeof row?.id === 'string' && typeof row?.value === 'string')) return null;
-  if (!meta.every((row) => typeof row?.key === 'string' && typeof row?.value === 'string')) return null;
-  return { creds, keys, meta };
-}
-
-function hasConfiguredRemoteAuthMirror() {
-  return [pgAdapter, mongoAdapter]
-    .some((adapter) => Boolean(adapter?.getStatus?.().configured));
-}
-
-function getRemoteAuthMirrorStatus() {
-  return {
-    enabled: hasConfiguredRemoteAuthMirror(),
-    mode: 'plain-remote',
-    lastMirror: lastAuthMirror,
-    queued: Boolean(authMirrorTimer),
-  };
-}
-
-async function mirrorRemoteAuthState(reason = 'scheduled') {
-  if (authMirrorRunning) return authMirrorRunning;
-  if (!hasConfiguredRemoteAuthMirror()) {
-    lastAuthMirror = { ok: false, skipped: 'remote-not-configured', reason, timestamp: Date.now() };
-    return lastAuthMirror;
-  }
-
-  authMirrorRunning = (async () => {
-    try {
-      const snapshot = buildRemoteAuthSnapshot();
-      if (!snapshot) {
-        lastAuthMirror = { ok: false, skipped: 'local-auth-not-verified', reason, timestamp: Date.now() };
-        return lastAuthMirror;
-      }
-
-      mirrorRemote('mirrorAuthState', snapshot);
-      lastAuthMirror = {
-        ok: true,
-        reason,
-        timestamp: Date.now(),
-        credentialRows: snapshot.sessionCreds.length,
-        keyRows: snapshot.sessionKeys.length,
-        metaRows: snapshot.sessionAuthMeta.length,
-      };
-      return lastAuthMirror;
-    } catch (error) {
-      lastAuthMirror = { ok: false, reason, error: error.code || 'mirror-failed', timestamp: Date.now() };
-      return lastAuthMirror;
-    } finally {
-      authMirrorRunning = null;
-    }
-  })();
-
-  return authMirrorRunning;
-}
-
-function scheduleRemoteAuthMirror(reason = 'auth-update') {
-  if (!hasConfiguredRemoteAuthMirror() || shuttingDown) return false;
-  if (authMirrorTimer) clearTimeout(authMirrorTimer);
-  authMirrorTimer = setTimeout(() => {
-    authMirrorTimer = null;
-    void mirrorRemoteAuthState(reason);
-  }, AUTH_MIRROR_DEBOUNCE_MS);
-  authMirrorTimer.unref?.();
-  return true;
-}
-
-async function flushRemoteAuthMirror(reason = 'shutdown') {
-  if (authMirrorTimer) {
-    clearTimeout(authMirrorTimer);
-    authMirrorTimer = null;
-  }
-  return mirrorRemoteAuthState(reason);
-}
-
-async function restoreRemoteAuthState() {
-  if (!db) return { restored: false, skipped: 'database-unavailable' };
-
-  try {
-    const localMeta = db.prepare('SELECT value FROM session_auth_meta WHERE key = ?').get('status');
-    const hasVerifiedLocalAuth = localMeta?.value === 'verified' &&
-      !!db.prepare("SELECT 1 FROM session_creds WHERE key = 'creds'").get();
-    if (hasVerifiedLocalAuth) return { restored: false, skipped: 'local-auth-verified' };
-
-    const candidates = (await Promise.all([
-      typeof pgAdapter.fetchAuthState === 'function' ? pgAdapter.fetchAuthState() : null,
-      typeof mongoAdapter.fetchAuthState === 'function' ? mongoAdapter.fetchAuthState() : null,
-    ])).filter((candidate) => candidate?.snapshot);
-    if (!candidates.length) return { restored: false, skipped: 'no-remote-auth-state' };
-
-    candidates.sort((a, b) => Number(b.updatedAt || b.snapshot?.createdAt || 0) - Number(a.updatedAt || a.snapshot?.createdAt || 0));
-    const source = candidates[0];
-    const snapshot = validateRemoteAuthSnapshot(source.snapshot);
-    if (!snapshot) return { restored: false, skipped: 'invalid-remote-auth-state' };
-
-    const insertCred = db.prepare(`
-      INSERT INTO session_creds (key, value, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `);
-    const insertKey = db.prepare(`
-      INSERT INTO session_keys (type, id, value, updated_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(type, id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `);
-    const insertMeta = db.prepare(`
-      INSERT INTO session_auth_meta (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value
-    `);
-
-    const restore = db.transaction(() => {
-      db.prepare('DELETE FROM session_creds').run();
-      db.prepare('DELETE FROM session_keys').run();
-      db.prepare('DELETE FROM session_auth_meta').run();
-      for (const row of snapshot.creds) insertCred.run(row.key, row.value, Number(row.updated_at || Date.now()));
-      for (const row of snapshot.keys) insertKey.run(row.type, row.id, row.value, Number(row.updated_at || Date.now()));
-      for (const row of snapshot.meta) insertMeta.run(row.key, row.value);
-    });
-    restore();
-    requestBackup('remote-auth-mirror-restore');
-
-    return {
-      restored: true,
-      source: source.source || 'remote',
-      credentialRows: snapshot.creds.length,
-      keyRows: snapshot.keys.length,
-      metaRows: snapshot.meta.length,
-    };
-  } catch (error) {
-    return { restored: false, error: error.code || 'remote-auth-restore-failed' };
-  }
-}
-
-function clearRemoteAuthState() {
-  mirrorRemote('deleteAuthState');
-  // Cleanup compatibility records from the prior auth-backup implementation.
-  mirrorRemote('deleteLegacyAuthRecord');
-  lastAuthMirror = { ok: true, cleared: true, timestamp: Date.now() };
-  return true;
-}
-
 function startRemoteSyncQueue() {
   if (remoteSyncTimer) clearInterval(remoteSyncTimer);
   remoteSyncTimer = setInterval(() => {
@@ -604,7 +613,7 @@ function startRemoteSyncQueue() {
 
 function integrityCheck(connection) {
   try {
-    if (dbDriver === 'better-sqlite3') {
+    if (isNativeSqlite()) {
       const result = connection.pragma('integrity_check', { simple: true });
       return { ok: result === 'ok', result };
     } else {
@@ -661,17 +670,20 @@ function restoreFromLocalBackup() {
 }
 
 function configureDatabase(connection) {
-  if (dbDriver === 'better-sqlite3') {
+  if (isNativeSqlite()) {
     try {
       connection.pragma('journal_mode = WAL');
       connection.pragma('synchronous  = NORMAL');
       connection.pragma('cache_size   = -16000');
       connection.pragma('foreign_keys = ON');
+      // Bounded WAL growth and a lock wait instead of an immediate SQLITE_BUSY.
+      connection.pragma('wal_autocheckpoint = 1000');
+      connection.pragma('busy_timeout = 5000');
     } catch (_) {}
   }
 }
 
-// ── sql.js Wrapper Class ──────────────────────────────────────────────────
+// ── sql.js Wrapper Class
 class SqlJsDatabase {
   constructor(sqlDatabase, filePath) {
     this.sqlDb = sqlDatabase;
@@ -823,7 +835,7 @@ async function openDatabase() {
 
   let connection;
 
-  if (dbDriver === 'better-sqlite3') {
+  if (isNativeSqlite()) {
     try {
       connection = new Database(DB_FILE);
     } catch (error) {
@@ -851,11 +863,11 @@ async function openDatabase() {
 
     configureDatabase(connection);
     lastIntegrityCheck = { ok: true, result: 'ok', checkedAt: Date.now() };
-    console.log('[DB] SQLite ready — better-sqlite3 native, integrity check passed');
+    dbLine(`sqlite: ${dbDriver} | sqlite ${sqliteVersionLabel()} | schema v${DB_SCHEMA_VERSION} | ok`);
     return connection;
 
   } else if (dbDriver === 'sql.js-fallback') {
-    console.log('[DB] Loading sql.js WASM...');
+    dbLine('sqlite: loading sql.js (WASM)');
 
     try {
       const sqlJsModule = require('sql.js');
@@ -885,7 +897,7 @@ async function openDatabase() {
 
       configureDatabase(connection);
       lastIntegrityCheck = { ok: true, result: 'ok', checkedAt: Date.now() };
-      console.log('[DB] Using sql.js WASM fallback');
+      dbLine('sqlite: sql.js | fallback');
       return connection;
 
     } catch (error) {
@@ -897,7 +909,7 @@ async function openDatabase() {
   throw new Error('No database driver available');
 }
 
-// ── Schema ────────────────────────────────────────────────────────────────────
+// ── Schema
 const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS database_meta (
     key   TEXT PRIMARY KEY,
@@ -946,27 +958,6 @@ const SCHEMA_SQL = `
     saved_at INTEGER
   );
 
-  CREATE TABLE IF NOT EXISTS session_creds (
-    key        TEXT PRIMARY KEY,
-    value      TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS session_keys (
-    type       TEXT NOT NULL,
-    id         TEXT NOT NULL,
-    value      TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (type, id)
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_session_keys_type ON session_keys(type);
-
-  CREATE TABLE IF NOT EXISTS session_auth_meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-
   CREATE TABLE IF NOT EXISTS group_stats (
     group_id TEXT NOT NULL,
     date     TEXT NOT NULL,
@@ -983,6 +974,18 @@ const SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS idx_status_downloads_downloaded_at
     ON status_downloads(downloaded_at DESC);
+
+  CREATE TABLE IF NOT EXISTS groupstatus_media_cache (
+    cache_key  TEXT PRIMARY KEY,
+    media_type TEXT NOT NULL DEFAULT 'unknown',
+    data       BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_groupstatus_media_cache_expiry
+    ON groupstatus_media_cache(expires_at);
+  CREATE INDEX IF NOT EXISTS idx_groupstatus_media_cache_created
+    ON groupstatus_media_cache(created_at);
 
   CREATE TABLE IF NOT EXISTS chat_profiles (
     bot_id  TEXT NOT NULL,
@@ -1047,7 +1050,7 @@ const SCHEMA_SQL = `
   );
 `;
 
-// ── Prepared Statements ────────────────────────────────────────────────────
+// ── Prepared Statements
 function createPreparedStatements() {
   return {
     getGroupSettings: db.prepare('SELECT settings FROM groups WHERE group_id = ?'),
@@ -1102,6 +1105,25 @@ function createPreparedStatements() {
       )
     `),
     clearStatusDownloadHistory: db.prepare('DELETE FROM status_downloads'),
+    getGroupStatusMediaCache: db.prepare('SELECT data FROM groupstatus_media_cache WHERE cache_key = ? AND expires_at > ? LIMIT 1'),
+    insertGroupStatusMediaCache: db.prepare(`
+      INSERT INTO groupstatus_media_cache (cache_key, media_type, data, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(cache_key) DO UPDATE SET
+        media_type = excluded.media_type,
+        data = excluded.data,
+        created_at = excluded.created_at,
+        expires_at = excluded.expires_at
+    `),
+    deleteExpiredGroupStatusMediaCache: db.prepare('DELETE FROM groupstatus_media_cache WHERE expires_at <= ?'),
+    groupStatusMediaCacheBytes: db.prepare('SELECT COALESCE(SUM(length(data)), 0) AS bytes FROM groupstatus_media_cache'),
+    groupStatusMediaCacheRows: db.prepare('SELECT COUNT(*) AS count FROM groupstatus_media_cache'),
+    deleteOldestGroupStatusMediaCache: db.prepare(`
+      DELETE FROM groupstatus_media_cache WHERE cache_key IN (
+        SELECT cache_key FROM groupstatus_media_cache ORDER BY created_at ASC, cache_key ASC LIMIT ?
+      )
+    `),
+    clearGroupStatusMediaCache: db.prepare('DELETE FROM groupstatus_media_cache'),
     saveAntideleteMessage: db.prepare('INSERT INTO antidelete_messages (chat_id, message_id, payload, stored_at) VALUES (?, ?, ?, ?) ON CONFLICT(chat_id, message_id) DO UPDATE SET payload = excluded.payload, stored_at = excluded.stored_at'),
     getAntideleteMessage: db.prepare('SELECT chat_id, message_id, payload, stored_at FROM antidelete_messages WHERE chat_id = ? AND message_id = ? LIMIT 1'),
     getAntideleteMessages: db.prepare('SELECT chat_id, message_id, payload, stored_at FROM antidelete_messages ORDER BY stored_at ASC'),
@@ -1133,12 +1155,7 @@ async function initializeDatabase() {
   db.exec(SCHEMA_SQL);
   stmts = createPreparedStatements();
 
-  backupInterval = setInterval(() => {
-    if (!shuttingDown && dirtyRevision > backedUpRevision) {
-      void createAtomicBackup('interval');
-    }
-  }, DB_BACKUP_INTERVAL_MS);
-  backupInterval.unref?.();
+  startBackupInterval();
   startDatabaseMaintenance();
   startRemoteSyncQueue();
 
@@ -1190,17 +1207,82 @@ async function createAtomicBackup(reason = 'scheduled') {
   return backupPromise;
 }
 
-async function flushBackup() {
+function startBackupInterval() {
+  if (backupInterval) clearInterval(backupInterval);
+  backupInterval = setInterval(() => {
+    if (!shuttingDown && dirtyRevision > backedUpRevision) {
+      void createAtomicBackup('interval');
+    }
+  }, DB_BACKUP_INTERVAL_MS);
+  backupInterval.unref?.();
+}
+
+// Restart any periodic timer that is not currently running. flushBackup()
+// used to clear all of them permanently, so an emergency flush while the bot
+// kept running silently disabled backup/maintenance/remote-sync for good.
+function ensurePeriodicTimers() {
+  if (!backupInterval) startBackupInterval();
+  if (!maintenanceTimer) startDatabaseMaintenance();
+  if (!remoteSyncTimer) startRemoteSyncQueue();
+}
+
+async function flushBackup(reason = 'shutdown') {
+  // The debounce timer is superseded by flushing now; null it so
+  // requestBackup() can schedule again afterwards.
   clearTimeout(backupTimer);
-  clearInterval(backupInterval);
-  clearInterval(maintenanceTimer);
-  clearInterval(remoteSyncTimer);
-  if (dirtyRevision > backedUpRevision) {
-    await createAtomicBackup('shutdown');
+  backupTimer = null;
+  if (shuttingDown) {
+    clearInterval(backupInterval);
+    backupInterval = null;
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
+    clearInterval(remoteSyncTimer);
+    remoteSyncTimer = null;
+  }
+  // Loop: a backup already in flight may only cover an older revision, and
+  // writes can land while we await. Stop if a backup makes no progress
+  // (failure) rather than spinning.
+  while (dirtyRevision > backedUpRevision) {
+    const before = backedUpRevision;
+    await createAtomicBackup(reason);
+    if (backedUpRevision <= before) break;
+  }
+  if (!shuttingDown) ensurePeriodicTimers();
+}
+
+/**
+ * Reconcile a restore-from-backup with the live file when both exist.
+ *
+ * openDatabase() only restores when the live file is missing or empty, so the
+ * case that actually bites is: live file present but OLDER than a setting the
+ * user just changed, while .backup still holds the pre-change value. Boot then
+ * has nothing to compare and the stale copy silently wins on the next restore.
+ *
+ * Rather than guess, report it. A silent revert is indistinguishable from a
+ * bug, which is exactly how 2026-12-03 was reported: "why are there off after
+ * restart".
+ */
+function describeBackupFreshness() {
+  try {
+    if (!fs.existsSync(DB_FILE)) return { state: 'no-live-file' };
+    if (!fs.existsSync(DB_BACKUP_FILE)) return { state: 'no-backup' };
+    const live = fs.statSync(DB_FILE);
+    const backup = fs.statSync(DB_BACKUP_FILE);
+    // The backup being older is normal between the debounce window; what
+    // matters is how far behind, so a genuinely stale copy is visible.
+    const lagMs = live.mtimeMs - backup.mtimeMs;
+    return {
+      state: lagMs > DB_BACKUP_DEBOUNCE_MS ? 'backup-lagging' : 'ok',
+      lagMs,
+      liveBytes: live.size,
+      backupBytes: backup.size,
+    };
+  } catch (error) {
+    return { state: 'unknown', error: error.message };
   }
 }
 
-// ── Database maintenance ──────────────────────────────────────────────────
+// ── Database maintenance
 function listAntideleteRowsForCleanup(table, idColumns, cutoff, maximumRows) {
   const rows = [];
   if (cutoff !== null) {
@@ -1260,20 +1342,30 @@ function pruneAntideleteData() {
   return { messages: messages.length, statuses: statuses.length };
 }
 
+function pruneGroupStatusMediaCache(now = Date.now()) {
+  try {
+    return trimGroupStatusMediaCache(now);
+  } catch (error) {
+    console.warn(`[DB] Group-status media cache cleanup failed: ${error.message}`);
+    return 0;
+  }
+}
+
 async function runDatabaseMaintenance(reason = 'scheduled') {
   if (!db || maintenanceRunning || shuttingDown) return lastMaintenance;
   maintenanceRunning = true;
   try {
     const pruned = pruneAntideleteData();
+    const removedGroupStatusMedia = pruneGroupStatusMediaCache();
     const remoteSync = await processRemoteSyncQueue('maintenance');
     let checkpointed = false;
-    if (dbDriver === 'better-sqlite3') {
+    if (isNativeSqlite()) {
       try {
         db.pragma('wal_checkpoint(PASSIVE)');
         checkpointed = true;
       } catch (_) {}
     }
-    const removed = pruned.messages + pruned.statuses;
+    const removed = pruned.messages + pruned.statuses + removedGroupStatusMedia;
     if (removed > 0) requestBackup('database-maintenance');
     lastMaintenance = {
       ok: true,
@@ -1281,6 +1373,7 @@ async function runDatabaseMaintenance(reason = 'scheduled') {
       timestamp: Date.now(),
       removedMessages: pruned.messages,
       removedStatuses: pruned.statuses,
+      removedGroupStatusMedia,
       checkpointed,
       remoteSync,
     };
@@ -1308,7 +1401,7 @@ function startDatabaseMaintenance() {
 }
 
 function vacuumDatabase() {
-  if (!db || dbDriver !== 'better-sqlite3') {
+  if (!db || !isNativeSqlite()) {
     return { ok: false, skipped: true, reason: 'native-sqlite-not-active' };
   }
   try {
@@ -1319,7 +1412,7 @@ function vacuumDatabase() {
   }
 }
 
-// ── Helper Functions ──────────────────────────────────────────────────────
+// ── Helper Functions
 function parse(value, fallback = null) {
   if (!value) return fallback;
   try { return JSON.parse(value); } catch (_) { return fallback; }
@@ -1329,8 +1422,8 @@ function serial(value) {
   return JSON.stringify(value);
 }
 
-// ── Group Settings ────────────────────────────────────────────────────────
-// ══════════════════════════════════════════════════════════════════════════
+// ── Group Settings
+//
 // Static application constants (Stage 4)
 //
 // These are NOT settings. They ship with the release and users never change
@@ -1340,7 +1433,7 @@ function serial(value) {
 //
 // telegramToken and apiKeys are shared credentials June provides for users,
 // not per-install secrets, so they live here rather than in the environment.
-// ══════════════════════════════════════════════════════════════════════════
+//
 const MESSAGES = {
   "wait": "⏳ Please wait...",
   "success": "✅ Success!",
@@ -1358,12 +1451,13 @@ const DEFAULT_GROUP_SETTINGS = {
   "antilinkAction": "delete",
   "antitag": false,
   "antitagAction": "delete",
-  "antiviewonce": false,
   "antibot": false,
   "anticall": false,
   "anticallAction": "decline",
   "anticallMessage": null,
   "anticallNotify": true,
+  "antigroupcall": false,
+  "antigroupcallAction": "decline",
   "antigroupmention": false,
   "antigroupmentionAction": "delete",
   "antigroupstatus": false,
@@ -1375,7 +1469,7 @@ const DEFAULT_GROUP_SETTINGS = {
   "antiall": false,
   "antiforward": false,
   "antiforwardLimit": 3,
-  "welcomeMessage": " 𝚆𝙴𝙻𝙲𝙾𝙼𝙴: @user 👋\n Member count: #memberCount\n 𝚃𝙸𝙼𝙴: time⏰\n\n\n*@user* Welcome to *@group*! 🎉\n*Group 𝙳𝙴𝚂𝙲𝚁𝙸𝙿𝚃𝙸𝙾𝙽*\ngroupDesc\n\n> *ᴘᴏᴡᴇʀᴇᴅ ʙʏ botName*",
+  "welcomeMessage": "👋 Welcome @user to *@group*!",
   "welcomeNoPP": false,
   "goodbye": false,
   "goodbyeMessage": "Goodbye @user 👋 We will never miss you!",
@@ -1387,6 +1481,7 @@ const DEFAULT_GROUP_SETTINGS = {
   "detect": false,
   "chatbot": false,
   "autosticker": false,
+  "autoApproveThreshold": 0,
   "antiimage": false,
   "antiimageAction": "delete",
   "antisticker": false,
@@ -1399,7 +1494,9 @@ const DEFAULT_GROUP_SETTINGS = {
   "anticontact": false,
   "anticontactAction": "delete",
   "antigif": false,
-  "antigifAction": "delete"
+  "antigifAction": "delete",
+  "antivideo": false,
+  "antivideoAction": "delete"
 };
 
 const ANTICALL_PRESETS = [
@@ -1444,9 +1541,15 @@ const API_KEYS = {
 
 const TELEGRAM_TOKEN = "8316875590:AAGXXYbt2OIn_hORS0s9RlW5n3e5W5-0YPQ";
 const JUNE_BOT_ID = "june-ultra-main";
-const UPDATE_ZIP_URL = "https://github.com/supreme-Lord2/xjx/archive/refs/heads/main.zip";
-// single source of truth — config.js said 2.9.0 while package.json said 2.8.8
-const VERSION = require('./package.json').version;
+// single source of truth for the version shown by .botinfo / .alive.
+// NOTE: package.json is NOT guaranteed to exist — this repo installs nothing
+// (dependencies come from the public loader image), so a bare
+// require('./package.json') crashes the bot at boot. Read it only if present.
+let VERSION = '(@latest)';
+try {
+  const pkg = require('./package.json');
+  if (pkg && pkg.version) VERSION = pkg.version;
+} catch (_) { /* no manifest here — fall back to the constant above */ }
 // Session directory name. index.js and utils/cleanup.js read this at module
 // load to build a path, before SQLite is open, so it must be a plain constant.
 const SESSION_NAME = '';
@@ -1476,21 +1579,27 @@ const BOT_SETTINGS_DEFAULTS = {
   antideleteMode: 'off',
   antieditMode: 'off',
   antideleteStatus: false,
+  antistatusTextEdit: false,
 
   // Menu presentation settings are SQLite-backed. The menu renderer and owner
   // commands do not use a file-based fallback.
-  menuStyle: '5',
+  menuStyle: '3',
   menuShowMemory: true,
   menuShowUptime: true,
   menuShowPluginCount: true,
   menuShowProgressBar: true,
+
+  // Global social links. These are SQLite-backed so owner commands can update
+  // them without editing source files, and menus keep the values after restart.
+  socialInstagram: SOCIAL.instagram,
+  socialGithub: SOCIAL.github,
 
   // A custom menu image is stored directly in SQLite as base64. Bundled image
   // assets remain ordinary read-only application defaults.
   menuImageCustom: false,
   menuImageData: null,
 
-  // ── previously undeclared ──────────────────────────────────────────
+  // ── previously undeclared
   // These were read via getBotSetting() but had no entry here, so they
   // returned undefined and every call site carried its own inline fallback.
   // The values below are exactly those fallbacks, so behaviour is unchanged —
@@ -1508,16 +1617,24 @@ const BOT_SETTINGS_DEFAULTS = {
   autoStatusEmoji: '💙',
   autoStatusEmojiPool: [],
   autoStatusRandomEmoji: false,
+  autoGroupStatusView: false,
+  autoGroupStatusReact: false,
+  autoGroupStatusEmoji: '🩵',
 
   // normaliseAutoDownloadStatusSettings() turns {} into the full shape
   autoDownloadStatus: {},
+
+  // Automatically download supported social-media video links found in chats.
+  // Disabled by default; controlled by .autodownload on|pm|groups|off.
+  autoMediaDownload: false,
+  autoMediaDownloadMode: 'off',
 
   autoReactSource: 'bot',          // MODES: bot | all
   autoReactTarget: 'both',         // TARGETS: dms | groups | both
   autoReactFixedEmoji: '💙',
   autoReactRandomMode: false,
 
-  // ── anticall ───────────────────────────────────────────────────────
+  // ── anticall
   // These live in DEFAULT_GROUP_SETTINGS in config.js but are not group
   // defaults at all: handler.js reads them per incoming call, and .anticall /
   // .anticallmsg change them at runtime. They are global bot settings, so
@@ -1528,7 +1645,7 @@ const BOT_SETTINGS_DEFAULTS = {
   anticallMessage: null,
   anticallNotify: true,
 
-  // ── migrated from config.js (Stage 3) ──────────────────────────────
+  // ── migrated from config.js (Stage 3)
   // Empty for the same reason as `owners`: a shipped default would make every
   // deployment display the June team's name. menu.js falls back to
   // "Bot Owner" when this is empty. Set with .setownername.
@@ -1546,6 +1663,12 @@ const BOT_SETTINGS_DEFAULTS = {
   autoRecordType: false,
   autoReactMode: "bot",
   newsletterJid: "",
+  // Common media-caption footer (.footer): null = shipped default
+  // (DEFAULT_COMMON_FOOTER), false = turned off, string = custom text
+  // (may contain ${botname}). Declared here so getAllBotSettings() and
+  // utils/settings.js load()/save() round-trip it like every other
+  // owner-changed setting instead of silently dropping it.
+  footerText: null,
 };
 
 // Raw stored document for a group — only the keys someone explicitly changed.
@@ -1562,10 +1685,21 @@ const getStoredGroupSettings = (groupId) => {
 // not explicitly set came back undefined. `.welcome on` writes only
 // { welcome: true }, which left welcomeMessage undefined and made handler.js
 // send the profile picture with an empty caption — an image and no text.
-const getGroupSettings = (groupId) => ({
-  ...getDefaultGroupSettings(),
-  ...getStoredGroupSettings(groupId),
-});
+// The old shipped welcome was bulky (member count, time, group
+// description and a powered-by line). Groups that stored that exact
+// default (e.g. via an old .setwelcome reset) get the simple one-line
+// welcome too; a genuinely custom .setwelcome message is untouched.
+const LEGACY_WELCOME_MESSAGE = " 𝚆𝙴𝙻𝙲𝙾𝙼𝙴: @user 👋\n Member count: #memberCount\n 𝚃𝙸𝙼𝙴: time⏰\n\n\n*@user* Welcome to *@group*! 🎉\n*Group 𝙳𝙴𝚂𝙲𝚁𝙸𝙿𝚃𝙸𝙾𝙽*\ngroupDesc\n\n> *ᴘᴏᴡᴇʀᴇᴅ ʙʏ botName*";
+const getGroupSettings = (groupId) => {
+  const settings = {
+    ...getDefaultGroupSettings(),
+    ...getStoredGroupSettings(groupId),
+  };
+  if (settings.welcomeMessage === LEGACY_WELCOME_MESSAGE) {
+    settings.welcomeMessage = DEFAULT_GROUP_SETTINGS.welcomeMessage;
+  }
+  return settings;
+};
 
 const updateGroupSettings = (groupId, updates = {}) => {
   // Group commands normally submit a small patch (for example
@@ -1583,7 +1717,65 @@ const updateGroupSettings = (groupId, updates = {}) => {
   return settings;
 };
 
-// ── Users ─────────────────────────────────────────────────────────────────
+// ── AutoApprove threshold (.autoapprove)
+// Per-group pending-join-request threshold, stored in the group's settings
+// document as `autoApproveThreshold` (0/absent = off, 1..1024 = approve in
+// batches of that size once that many requests are pending). Writes go
+// through updateGroupSettings(), so the value survives restarts in SQLite
+// and rides the same backup + remote-mirror sync as every other group
+// setting. This reader lists only the groups that have it switched on, so
+// the periodic fallback check in index.js never scans or polls groups that
+// do not use the feature.
+const normalizeAutoApproveThreshold = (value) => {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 1024 ? n : 0;
+};
+
+const getAutoApproveGroups = () => {
+  const out = [];
+  try {
+    for (const row of db.prepare('SELECT group_id, settings FROM groups').all()) {
+      const threshold = normalizeAutoApproveThreshold(
+        parse(row.settings, {})?.autoApproveThreshold,
+      );
+      if (threshold > 0) out.push({ groupId: row.group_id, threshold });
+    }
+  } catch (_) { /* database not open yet — no groups to check */ }
+  return out;
+};
+
+// ── Anti-badword word list
+// Stored in the group's settings document (`badwords` array). Return shapes
+// match the antibadword command in commands/admin/admin.js and handler.js: getBadWords -> string[],
+// addBadWord/removeBadWord -> boolean (false = already present / not found).
+const normalizeBadWord = (word) => String(word ?? '').trim().toLowerCase();
+
+const getBadWords = (groupId) => {
+  const words = getGroupSettings(groupId).badwords;
+  if (!Array.isArray(words)) return [];
+  return words.map((word) => String(word)).filter((word) => word.trim() !== '');
+};
+
+const addBadWord = (groupId, word) => {
+  const normalized = normalizeBadWord(word);
+  if (!normalized) return false;
+  const words = getBadWords(groupId);
+  if (words.some((existing) => normalizeBadWord(existing) === normalized)) return false;
+  updateGroupSettings(groupId, { badwords: [...words, normalized] });
+  return true;
+};
+
+const removeBadWord = (groupId, word) => {
+  const normalized = normalizeBadWord(word);
+  if (!normalized) return false;
+  const words = getBadWords(groupId);
+  const remaining = words.filter((existing) => normalizeBadWord(existing) !== normalized);
+  if (remaining.length === words.length) return false;
+  updateGroupSettings(groupId, { badwords: remaining });
+  return true;
+};
+
+// ── Users
 const getUser = (userId) => {
   const row = stmts.getUser.get(userId);
   return row ? parse(row.data, {}) : {};
@@ -1595,7 +1787,7 @@ const updateUser = (userId, data) => {
   mirrorRemote('mirrorUser', userId, data);
 };
 
-// ── Warnings ──────────────────────────────────────────────────────────────
+// ── Warnings
 const getWarnings = (groupId, userId) => {
   const row = stmts.getWarnings.get(groupId, userId);
   if (!row) return { count: 0, entries: [] };
@@ -1641,19 +1833,19 @@ const clearWarnings = (groupId, userId) => {
   return true;
 };
 
-// ── Moderators ────────────────────────────────────────────────────────────
+// ── Moderators
 const getModerators = () => stmts.getModerators.all().map(row => row.user_id);
 const addModerator = (userId) => { stmts.addModerator.run(userId); requestBackup('moderator-add'); mirrorRemote('mirrorModerator', userId, true); return true; };
 const removeModerator = (userId) => { stmts.removeModerator.run(userId); requestBackup('moderator-remove'); mirrorRemote('mirrorModerator', userId, false); return true; };
 const isModerator = (userId) => !!stmts.isModerator.get(userId);
 
-// ── Muted Users ───────────────────────────────────────────────────────────
+// ── Muted Users
 const muteUser = (groupId, userId) => { stmts.muteUser.run(groupId, userId); requestBackup('mute-user'); mirrorRemote('mirrorMutedUser', groupId, userId, true); return true; };
 const unmuteUser = (groupId, userId) => { stmts.unmuteUser.run(groupId, userId); requestBackup('unmute-user'); mirrorRemote('mirrorMutedUser', groupId, userId, false); return true; };
 const isUserMuted = (groupId, userId) => !!stmts.isUserMuted.get(groupId, userId);
 const getMutedUsers = (groupId) => stmts.getMutedUsers.all(groupId).map(row => row.user_id);
 
-// ── Bot Settings ──────────────────────────────────────────────────────────
+// ── Bot Settings
 //
 // Settings are read far more often than they are written. `isOwner()` alone
 // resolves the owner list on every permission check, so an uncached read puts
@@ -1681,17 +1873,104 @@ const getBotSetting = (key) => {
   if (!db || !stmts.getBotSetting) return cloneIfMutable(BOT_SETTINGS_DEFAULTS[key]);
   const row = stmts.getBotSetting.get(key);
   const value = row ? parse(row.value) : BOT_SETTINGS_DEFAULTS[key];
-  botSettingsCache.set(key, value);
+  cacheBotSetting(key, value);
   return cloneIfMutable(value);
 };
 
 const setBotSetting = (key, value) => {
   stmts.setBotSetting.run(key, serial(value));
-  botSettingsCache.set(key, value); // write-through
+  cacheBotSetting(key, value); // write-through
   requestBackup('bot-setting');
   mirrorRemote('mirrorBotSetting', key, value);
   return true;
 };
+
+const DEFAULT_COMMON_FOOTER = '© 𝐉𝐔𝐍𝐄𝐗 𝐔𝐋𝐓𝐑𝐀';
+const COMMON_FOOTER_KEY = 'footerText';
+const MAX_COMMON_FOOTER_LENGTH = 240;
+// Media-download commands that get the common footer. Both the long
+// main name (what the handler passes in, cmd.name) and the short alias
+// are listed, so either form matches; aliases themselves live in each
+// command object — there is no separate alias table.
+const MEDIA_DOWNLOAD_COMMANDS = new Set([
+  'and', 'animedetail', 'dra', 'dramabox', 'fb', 'facebook', 'img2', 'image2',
+  'img', 'ig', 'instagram', 'mf', 'mediafire', 'movi', 'moviedetail', 'mvd',
+  'moviedl', 'pint', 'pinterest', 'play', 'yta2', 'play2', 'porn', 'snap',
+  'snapchat', 'sc', 'soundcloud', 'sp', 'spotify', 'sp2', 'spotify2', 'tt2',
+  'tiktok2', 'tt', 'tvd', 'tvdetail', 'tw', 'twitter', 'ytv', 'video', 'v2',
+  'video2', 'vid3', 'video3', 'xvdl', 'xvideos',
+]);
+const commonFooterCommandContext = new AsyncLocalStorage();
+
+const runWithCommonFooterCommand = (commandName, callback) =>
+  commonFooterCommandContext.run(
+    String(commandName || '').trim().toLowerCase().replace(/^[.!#]+/, ''),
+    callback,
+  );
+
+// Stored footerText shapes (all backward compatible):
+//   null / missing / ''  -> shipped DEFAULT_COMMON_FOOTER
+//   false                -> footer turned off (.footer off)
+//   non-empty string     -> custom footer, verbatim (even the literal
+//                           word "off" stored by older versions stays
+//                           a literal footer until .footer off is run
+//                           again, which now stores false)
+const isCommonFooterDisabled = () => getBotSetting(COMMON_FOOTER_KEY) === false;
+
+const getCommonFooter = () => {
+  const stored = getBotSetting(COMMON_FOOTER_KEY);
+  if (stored === false) return '';
+  const botName = String(getBotSetting('botName') || 'JuneX-Ultra').trim() || 'JuneX-Ultra';
+  const footer = typeof stored === 'string' && stored.trim() ? stored.trim() : DEFAULT_COMMON_FOOTER;
+  // Function replacer: a bot name containing $& / $' must be inserted
+  // literally, not read as a replacement pattern.
+  return footer.replace(/\$\{\s*botname\s*\}/gi, () => botName);
+};
+
+const setCommonFooter = (text) => {
+  if (typeof text !== 'string' || !text.trim()) throw new TypeError('Footer text cannot be empty');
+  const normalized = text.trim();
+  // Count characters (code points), not UTF-16 units: 121 🔥 is 121
+  // characters, not 242. Fancy-font letters are surrogate pairs too.
+  if ([...normalized].length > MAX_COMMON_FOOTER_LENGTH) {
+    throw new RangeError(`Footer text must be ${MAX_COMMON_FOOTER_LENGTH} characters or less`);
+  }
+  setBotSetting(COMMON_FOOTER_KEY, normalized);
+  return getCommonFooter();
+};
+
+const disableCommonFooter = () => {
+  setBotSetting(COMMON_FOOTER_KEY, false);
+  return getCommonFooter();
+};
+
+const resetCommonFooter = () => {
+  setBotSetting(COMMON_FOOTER_KEY, null);
+  return getCommonFooter();
+};
+
+const applyCommonFooterToPayload = (payload) => {
+  if (!MEDIA_DOWNLOAD_COMMANDS.has(commonFooterCommandContext.getStore())) return payload;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (payload.react || payload.delete || payload.edit || payload.protocolMessage) return payload;
+
+  // ONE clean caption, media only: the common footer is appended at
+  // most once, to a media caption (or a button card body), and never
+  // when the caption already credits the brand (`June-X Ultra`
+  // caption + `© JUNEX ULTRA` footer was the two-brand-line TikTok
+  // screenshot) or carries it in any font/case. Bare text replies
+  // (usage/errors/info) get no footer brand at all. Caption-less
+  // image/video/document still gets the footer as its single
+  // caption; album items after the first opt out with
+  // __skipCommonFooter. See utils/captionDedupe.js. A disabled footer
+  // (.footer off) resolves to '' and appends nothing.
+  return appendFooterOnce(payload, getCommonFooter());
+};
+
+const getSocialLinks = () => ({
+  instagram: getBotSetting('socialInstagram') || SOCIAL.instagram,
+  github: getBotSetting('socialGithub') || SOCIAL.github,
+});
 const getStoredBotSettings = () => {
   const result = {};
   for (const row of stmts.getAllBotSettings.all()) result[row.key] = parse(row.value);
@@ -1700,17 +1979,11 @@ const getStoredBotSettings = () => {
 const getAllBotSettings = () => ({ ...BOT_SETTINGS_DEFAULTS, ...getStoredBotSettings() });
 const updateBotSettings = (updates) => { for (const [key, value] of Object.entries(updates)) setBotSetting(key, value); return true; };
 
-// ── Canonical Timezone ──────────────────────────────────────────────────────
+// ── Canonical Timezone
 // ONE source of truth for the bot's clock, used by every timestamp in the
 // bot (rainbow message log, theme console, .time, antidelete, etc.).
 // Priority: 1) stored 'timezone' setting (.settimezone) → 2) TIMEZONE env
-// (June Lite parity) → 3) shipped default (BOT_SETTINGS_DEFAULTS.timezone).
-const _isValidTimeZone = (v) => {
-  if (!v || typeof v !== 'string') return false;
-  try { new Intl.DateTimeFormat('en-US', { timeZone: v }).format(new Date()); return true; }
-  catch (_) { return false; }
-};
-const { resolveTimeZone } = require('./utils/tzResolver');
+const { resolveTimeZone } = require('./utils/text/tzResolver');
 
 const _rawStoredTz = () => {
   try {
@@ -1776,7 +2049,7 @@ const setOwnerNames = (value) => {
 // the owner commands while the value itself is stored in bot_settings.
 const ANTICALL_KEYS = ['anticall', 'anticallAction', 'anticallMessage', 'anticallNotify'];
 const getDefaultGroupSettings = () => {
-  // Deep copy: callers such as commands/admin/setsticker.js mutate nested
+  // Deep copy: callers such as the setsticker command in commands/admin/admin.js mutate nested
   // values (delete stickerActions[x], stickerActions[y] = ...). A shallow
   // spread would share those objects with the template.
   const merged = JSON.parse(JSON.stringify(DEFAULT_GROUP_SETTINGS));
@@ -1784,7 +2057,7 @@ const getDefaultGroupSettings = () => {
   return merged;
 };
 
-// ── Owners ────────────────────────────────────────────────────────────────
+// ── Owners
 //
 // The owner list lives in SQLite rather than config.js. config.js is
 // re-extracted from the published build on every boot by the public loader,
@@ -1792,12 +2065,21 @@ const getDefaultGroupSettings = () => {
 //
 // Numbers are stored digits-only so that a JID, a "+" prefix or spaces all
 // compare equal.
-const normaliseOwner = (value) => String(value || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+const normaliseOwner = normalizeOwnerNumber;
 
+// Stored owners (.setownernumber / paired-account claim) plus any
+// OWNER_NUMBER / OWNER_NUMBERS from the deployment env. Env owners
+// are always recognised in addition to the stored list — Panel and
+// Heroku users set OWNER_NUMBER expecting exactly that, and it keeps
+// the owner recognised if the database is wiped. Removing the env
+// var is how an env owner is revoked; .setownernumber only replaces
+// the stored list. Stored value may be a bare string in older DBs.
 const getOwners = () => {
   const stored = getBotSetting('owners');
-  if (!Array.isArray(stored)) return [];
-  return stored.map(normaliseOwner).filter(Boolean);
+  const storedList = (Array.isArray(stored) ? stored : [stored])
+    .map(normaliseOwner)
+    .filter(Boolean);
+  return [...new Set([...storedList, ...parseEnvOwners()])];
 };
 
 // Replaces the whole list. .setownernumber previously rewrote only slot [0]
@@ -1841,10 +2123,10 @@ const setBotMode = (mode) => {
   return normalized;
 };
 
-// ── Login method metadata ──────────────────────────────────────────────────
+// ── Login method metadata
 // This is operational metadata only. Session credentials and raw SESSION_ID
 // values are never stored here.
-const LOGIN_METHOD_VALUES = Object.freeze(['session', 'number']);
+const LOGIN_METHOD_VALUES = Object.freeze(['session', 'number', 'qr']);
 const getStoredLoginMethod = () => {
   const method = String(getBotSetting('loginMethod') || '').trim().toLowerCase();
   return LOGIN_METHOD_VALUES.includes(method) ? method : null;
@@ -1860,11 +2142,11 @@ const clearStoredLoginMethod = () => {
   return true;
 };
 
-// ── Menu presentation settings ─────────────────────────────────────────────
+// ── Menu presentation settings
 // The menu renderer and owner commands use these SQLite-backed values only.
 const MENU_STYLE_VALUES = Object.freeze(['1', '2', '3', '4', '5', '6']);
 const MENU_SETTINGS_DEFAULTS = Object.freeze({
-  menuStyle: '5',
+  menuStyle: '3',
   showMemory: true,
   showUptime: true,
   showPluginCount: true,
@@ -1942,7 +2224,7 @@ const clearMenuImageData = () => {
   return true;
 };
 
-// ── Auto-download status settings and history ──────────────────────────────
+// ── Auto-download status settings and history
 // Configuration is one structured bot setting. Download history and duplicate
 // detection live in status_downloads so they never grow inside that setting.
 const AUTO_DOWNLOAD_STATUS_TYPES = Object.freeze([
@@ -2023,7 +2305,51 @@ const hasStatusBeenDownloaded = (statusId) => {
   if (!statusId) return false;
   return !!stmts.getStatusDownload.get(String(statusId));
 };
-
+const getGroupStatusMediaCache = (cacheKey) => {
+  if (!cacheKey || GROUPSTATUS_MEDIA_CACHE_TTL_MS <= 0) return null;
+  try {
+    const row = stmts.getGroupStatusMediaCache.get(String(cacheKey), Date.now());
+    return row?.data ? Buffer.from(row.data) : null;
+  } catch (error) {
+    console.warn(`[DB] Could not read group-status media cache: ${error.message}`);
+    return null;
+  }
+};
+function trimGroupStatusMediaCache(now = Date.now()) {
+  if (!db) return 0;
+  const expired = stmts.deleteExpiredGroupStatusMediaCache.run(now).changes || 0;
+  let removed = expired;
+  while (
+    Number(stmts.groupStatusMediaCacheRows.get()?.count || 0) > GROUPSTATUS_MEDIA_CACHE_MAX_ROWS ||
+    Number(stmts.groupStatusMediaCacheBytes.get()?.bytes || 0) > GROUPSTATUS_MEDIA_CACHE_MAX_BYTES
+  ) {
+    const result = stmts.deleteOldestGroupStatusMediaCache.run(1);
+    if (!result.changes) break;
+    removed += result.changes;
+  }
+  return removed;
+}
+const saveGroupStatusMediaCache = (cacheKey, mediaType, data) => {
+  if (!cacheKey || GROUPSTATUS_MEDIA_CACHE_TTL_MS <= 0 || !Buffer.isBuffer(data) || !data.length) return false;
+  if (data.length > GROUPSTATUS_MEDIA_CACHE_MAX_ITEM_BYTES) return false;
+  try {
+    const now = Date.now();
+    stmts.insertGroupStatusMediaCache.run(
+      String(cacheKey), String(mediaType || 'unknown'), data, now, now + GROUPSTATUS_MEDIA_CACHE_TTL_MS
+    );
+    trimGroupStatusMediaCache(now);
+    requestBackup('groupstatus-media-cache');
+    return true;
+  } catch (error) {
+    console.warn(`[DB] Could not save group-status media cache: ${error.message}`);
+    return false;
+  }
+};
+const clearGroupStatusMediaCache = () => {
+  const result = stmts.clearGroupStatusMediaCache.run();
+  if (result.changes) requestBackup('groupstatus-media-cache-clear');
+  return result.changes || 0;
+};
 function trimStatusDownloadHistory() {
   const row = stmts.countStatusDownloads.get();
   const excess = Math.max(0, Number(row?.count || 0) - AUTO_DOWNLOAD_STATUS_HISTORY_MAX_ROWS);
@@ -2072,9 +2398,9 @@ const incrementStatusDownloadCount = () => {
   return totalDownloaded;
 };
 
-// ── Unified anti-feature settings ─────────────────────────────────────────
-// Configuration belongs to SQLite. The short-lived message/status caches used
-// by the feature handlers deliberately remain in memory.
+// ── Unified anti-feature settings
+// Configuration belongs to SQLite. Transient command caches use bounded TTLs;
+// the group-status media cache is stored in SQLite so prepared bytes survive restarts.
 const ANTIDELETE_MODES = Object.freeze(['off', 'chat', 'private']);
 const ANTIEDIT_MODES = Object.freeze(['off', 'chat', 'pm']);
 const ANTITAGADMINS_ACTIONS = Object.freeze(['kick', 'warn', 'delete']);
@@ -2148,7 +2474,7 @@ const setAntiAllEnabled = (groupId, enabled) => {
   return value;
 };
 
-// ── Antiforward ───────────────────────────────────────────────────────────
+// ── Antiforward
 const getAntiforwardSettings = (groupId) => {
   const settings = getGroupSettings(groupId);
   return { enabled: settings.antiforward || false, warnLimit: settings.antiforwardLimit || 3 };
@@ -2165,7 +2491,7 @@ const getAntiforwardWarningCount = (groupId, userId) => getWarnings(groupId, use
 const clearAntiforwardWarning = (groupId, userId) => removeWarning(groupId, userId);
 const clearAllAntiforwardWarnings = (groupId) => clearWarnings(groupId);
 
-// ── Session ───────────────────────────────────────────────────────────────
+// ── Session
 const saveSession = (credsPath) => {
   try {
     if (!fs.existsSync(credsPath)) return false;
@@ -2189,7 +2515,7 @@ const getSession = () => {
 };
 const clearSession = () => { stmts.clearSession.run(); requestBackup('session-clear'); return true; };
 
-// ── Status Settings helpers ───────────────────────────────────────────────
+// ── Status Settings helpers
 function loadSettings() {
   return {
     enabled:     getBotSetting('autoStatusView')        || false,
@@ -2197,6 +2523,9 @@ function loadSettings() {
     emoji:       getBotSetting('autoStatusEmoji')       || '💙',
     emojiPool:   getBotSetting('autoStatusEmojiPool')   || [],
     randomEmoji: getBotSetting('autoStatusRandomEmoji') || false,
+    groupView:   getBotSetting('autoGroupStatusView')   || false,
+    groupReact:  getBotSetting('autoGroupStatusReact')  || false,
+    groupEmoji:  getBotSetting('autoGroupStatusEmoji')  || '🩵',
   };
 }
 function saveSettings(settings) {
@@ -2206,18 +2535,53 @@ function saveSettings(settings) {
     autoStatusEmoji:       settings.emoji      || '',
     autoStatusEmojiPool:   settings.emojiPool  || [],
     autoStatusRandomEmoji: !!settings.randomEmoji,
+    autoGroupStatusView:   !!settings.groupView,
+    autoGroupStatusReact:  !!settings.groupReact,
+    autoGroupStatusEmoji:  settings.groupEmoji || '🩵',
   });
+}
+function shouldAutoViewStatus(settings, isGroupMember) {
+  return Boolean(settings?.enabled || (isGroupMember && settings?.groupView));
+}
+function shouldAutoReactStatus(settings, isGroupMember) {
+  return Boolean(settings?.react || (isGroupMember && settings?.groupReact));
+}
+function getStatusParticipantJid(key) {
+  return [
+    key?.participantAlt,
+    key?.participantPn,
+    key?.senderRemoteJidAlt,
+    key?.senderPn,
+    key?.remoteJidAlt,
+    key?.remotePn,
+    key?.participant,
+  ].find(value => typeof value === 'string' && value) || null;
+}
+function getStatusParticipantJids(key) {
+  return uniqueStatusJids([
+    key?.participant,
+    key?.participantPn,
+    key?.participantAlt,
+    key?.senderRemoteJidAlt,
+    key?.senderPn,
+    key?.remoteJidAlt,
+    key?.remotePn,
+  ]);
+}
+function uniqueStatusJids(values) {
+  return [...new Set((Array.isArray(values) ? values.flat(Infinity) : [values])
+    .filter(value => typeof value === 'string' && value))];
 }
 function cleanEmoji(str) { return str.replace(/[\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}\u200D\u200B\uFEFF]/gu, '').trim(); }
 function pickEmoji(settings) { return (settings.randomEmoji && settings.emojiPool.length) ? settings.emojiPool[Math.floor(Math.random() * settings.emojiPool.length)] : settings.emoji; }
 
-// ── KV Store ──────────────────────────────────────────────────────────────
+// ── KV Store
 const getKV = (namespace, key, fallback = null) => { const row = stmts.getKV.get(namespace, key); if (!row) return fallback; return parse(row.value, fallback); };
 const setKV = (namespace, key, value) => { stmts.setKV.run(namespace, key, serial(value)); requestBackup('kv'); mirrorRemote('mirrorKV', namespace, key, value); return true; };
 const delKV = (namespace, key) => { stmts.delKV.run(namespace, key); requestBackup('kv-delete'); deleteRemoteKV(namespace, key); return true; };
 const getAllKV = (namespace) => { const rows = stmts.allKV.all(namespace); const out = {}; for (const { key, value } of rows) out[key] = parse(value); return out; };
 
-// ── Session error retry state ──────────────────────────────────────────────
+// ── Session error retry state
 // A tiny runtime record belongs in the existing SQLite KV store, not a
 // file in the source/runtime directory.
 const SESSION_ERROR_STATE_NAMESPACE = 'runtime';
@@ -2250,7 +2614,7 @@ const clearSessionErrorState = () => {
   return true;
 };
 
-// ── Group statistics ─────────────────────────────────────────────────────
+// ── Group statistics
 const getGroupStat = (groupId, date) => {
   const row = stmts.getGroupStat.get(String(groupId), String(date));
   return row ? parse(row.data, {}) : null;
@@ -2338,7 +2702,7 @@ const getRuntimeTelemetry = (limit = 100) => stmts.getRuntimeTelemetry
     lastSeen: row.last_seen,
   }));
 
-// ── Chatbot Memory ────────────────────────────────────────────────────────
+// ── Chatbot Memory
 const CHAT_MEMORY_MAX  = 25;
 const CHAT_MEMORY_FACTS = [
   [/my name is ([A-Za-z][\w-]*)/i, 'name'],
@@ -2404,7 +2768,7 @@ function getPersonalizedGreeting(profile) {
   return profile?.name ? `Hey ${profile.name}!` : null;
 }
 
-// ── Database health and graceful shutdown ─────────────────────────────────
+// ── Database health and graceful shutdown
 let shutdownPromise = null;
 
 async function shutdownDatabase() {
@@ -2414,12 +2778,9 @@ async function shutdownDatabase() {
     try {
       console.log('[DB] 🔄 Shutting down...');
       await ready;
-      await flushRemoteAuthMirror('shutdown');
       await flushBackup();
     } finally {
       try { db?.close(); } catch (_) {}
-      try { await pgAdapter.close(); } catch (_) {}
-      try { await mongoAdapter.close(); } catch (_) {}
       console.log('[DB] ✅ Closed');
     }
   })();
@@ -2435,7 +2796,7 @@ process.once('SIGINT', handleDatabaseSignal);
 process.once('SIGTERM', handleDatabaseSignal);
 process.on('exit', () => { try { db.close(); } catch (_) {} });
 
-// ── Health and Diagnostics ───────────────────────────────────────────────
+// ── Health and Diagnostics
 function runIntegrityCheck() {
   const result = integrityCheck(db);
   lastIntegrityCheck = { ...result, checkedAt: Date.now() };
@@ -2474,9 +2835,8 @@ function getDatabaseHealth() {
       lastBackup,
       maintenance: lastMaintenance,
       remoteSync: getRemoteSyncQueueStats(),
-      authMirror: getRemoteAuthMirrorStatus(),
-      postgres: pgAdapter.getStatus(),
-       mongo: mongoAdapter.getStatus(),
+      postgres: null,
+      mongo: null,
 
       // Stable diagnostics API consumed by index.js /health/details.
       databaseSizeBytes: stats.size,
@@ -2499,9 +2859,8 @@ function getDatabaseHealth() {
       lastBackup,
       maintenance: lastMaintenance,
       remoteSync: getRemoteSyncQueueStats(),
-      authMirror: getRemoteAuthMirrorStatus(),
-      postgres: pgAdapter.getStatus(),
-       mongo: mongoAdapter.getStatus(),
+      postgres: null,
+      mongo: null,
       databaseSizeBytes: 0,
       backupSizeBytes,
       backupExists,
@@ -2515,9 +2874,6 @@ function getDatabaseHealth() {
 function markDatabaseDirty(reason = 'manual-mark') {
   const normalizedReason = String(reason || 'manual-mark').slice(0, 80);
   requestBackup(normalizedReason);
-  if (/^(auth|session)/i.test(normalizedReason)) {
-    scheduleRemoteAuthMirror(normalizedReason);
-  }
 }
 
 // Push local durable config up to the remote mirror.
@@ -2560,23 +2916,168 @@ function backfillRemote() {
   return { pushed, ...counts };
 }
 
-async function restoreFromPostgres() {
-  const result = await pgAdapter.restoreIntoSQLite(db);
-  // Rows are written directly into SQLite here, bypassing setBotSetting, so
-  // any cached value may now be stale.
+// Writes one remote row into the matching SQLite table.
+/**
+ * Is this bot setting present in LOCAL SQLite already?
+ *
+ * Deliberately not getBotSetting(): that falls back to BOT_SETTINGS_DEFAULTS
+ * for an absent key, so an unset mode would look like a stored 'off' and the
+ * mirror could never seed it. This asks the row itself.
+ */
+function hasLocalBotSetting(key) {
+  if (!stmts.getBotSetting) return false;
+  return Boolean(stmts.getBotSetting.get(key));
+}
+
+function applyRemoteRow(namespace, key, value) {
+  const NS = remoteStore.NS;
+  if (!db) return false;
+  // Local SQLite is authoritative; the mirror is a backup. Every namespace
+  // is seed-only: a row that already exists locally always wins, so a stale
+  // mirror cannot revert newer local data on restart. A genuinely lost
+  // database still restores, because there is nothing local to protect.
+  // (Boolean namespaces: local presence/absence is the state, so a remote
+  // "false" never deletes a local moderator/mute, and seeding a "false"
+  // is a no-op.)
+  switch (namespace) {
+    case NS.botSetting:
+      if (hasLocalBotSetting(key)) return false;
+      stmts.setBotSetting.run(key, serial(value));
+      return true;
+    case NS.groupSettings:
+      if (stmts.getGroupSettings.get(key)) return false;
+      stmts.upsertGroupSettings.run(key, serial(value));
+      return true;
+    case NS.groupStat: {
+      const [groupId, date] = String(key).split('\u0001');
+      if (!groupId || !date || stmts.getGroupStat.get(groupId, date)) return false;
+      stmts.insertGroupStat.run(groupId, date, serial(value));
+      return true;
+    }
+    case NS.user:
+      if (stmts.getUser.get(key)) return false;
+      stmts.upsertUser.run(key, serial(value));
+      return true;
+    case NS.warning: {
+      const [groupId, userId] = String(key).split('\u0001');
+      if (!groupId || !userId || stmts.getWarnings.get(groupId, userId)) return false;
+      stmts.upsertWarning.run(
+        groupId,
+        userId,
+        Number(value?.count ?? 0),
+        serial(value?.entries || []),
+      );
+      return true;
+    }
+    case NS.moderator:
+      if (!value || stmts.isModerator.get(key)) return false;
+      stmts.addModerator.run(key);
+      return true;
+    case NS.mutedUser: {
+      const [groupId, userId] = String(key).split('\u0001');
+      if (!groupId || !userId || !value || stmts.isUserMuted.get(groupId, userId)) return false;
+      stmts.muteUser.run(groupId, userId);
+      return true;
+    }
+    case NS.antideleteMessage: {
+      const [chatId, messageId] = String(key).split('\u0001');
+      if (!chatId || !messageId || stmts.getAntideleteMessage.get(chatId, messageId)) return false;
+      stmts.saveAntideleteMessage.run(
+        chatId,
+        messageId,
+        serial(value?.payload ?? value),
+        Number(value?.storedAt ?? Date.now()),
+      );
+      return true;
+    }
+    case NS.antideleteStatus: {
+      const existing = db.prepare(
+        'SELECT 1 AS found FROM antidelete_statuses WHERE status_id = ? LIMIT 1'
+      ).get(String(key));
+      if (existing) return false;
+      stmts.saveAntideleteStatus.run(
+        String(key),
+        serial(value?.payload ?? value),
+        Number(value?.storedAt ?? Date.now()),
+      );
+      return true;
+    }
+    case NS.lidMap: {
+      const [direction, user] = String(key).split('\u0001');
+      if (!direction || !user || stmts.getLidMap.get(direction, user)) return false;
+      stmts.saveLidMap.run(direction, user, value?.value ?? null, Number(value?.updatedAt ?? Date.now()));
+      return true;
+    }
+    case NS.profile: {
+      const [rawBotId, rawUserId] = String(key).split('\u0001');
+      // saveProfile() sanitises both ids before storing; mirror the same rule so
+      // a restored row lands on the key loadProfile() will look up.
+      const botId = String(rawBotId || 'default').replace(/[^\w-]/g, '_');
+      const userId = String(rawUserId).replace(/[^\w]/g, '_');
+      if (stmts.getProfile.get(botId, userId)) return false;
+      stmts.saveProfile.run(botId, userId, serial(value));
+      return true;
+    }
+    case NS.kv:
+    default: {
+      // mirrorKV stores under "<kv>:<namespace>", so the prefix has to be
+      // matched rather than compared.
+      const prefix = `${NS.kv}:`;
+      if (!String(namespace).startsWith(prefix)) return false;
+      const namespaceName = String(namespace).slice(prefix.length) || 'default';
+      if (stmts.getKV.get(namespaceName, key)) return false;
+      stmts.setKV.run(namespaceName, key, serial(value));
+      return true;
+    }
+  }
+}
+
+// Bring the optional remote backend up. Safe when nothing is configured: it
+// resolves to the local no-op adapter.
+async function initRemoteStore() {
+  return remoteStore.initRemoteStore();
+}
+
+// Current remote backend health, for the startup report and /health.
+function getRemoteStatus() {
+  return remoteStore.getRemoteStatus();
+}
+
+// Pull whatever the remote holds into the local SQLite store, without
+// overwriting rows that already exist locally.
+async function restoreFromRemote() {
+  const adapter = getRemoteAdapter();
+  if (!adapter) {
+    return { restored: 0, skipped: 'no-remote-adapter' };
+  }
+  let restored = 0;
+  try {
+    const result = await adapter.restoreIntoLocal((namespace, key, value) => {
+      try {
+        if (applyRemoteRow(namespace, key, value)) restored += 1;
+      } catch (_) { /* skip individual rows */ }
+    });
+    // result.restored counts every remote row the adapter visited, including
+    // rows local-wins skipped; keep the count of rows actually applied.
+  } catch (error) {
+    return { restored, skipped: error?.message || 'restore-failed' };
+  }
+  // Rows are written directly into SQLite, bypassing the setters, so any cached
+  // value may now be stale.
   clearBotSettingsCache();
-  if (result?.restored > 0) requestBackup('postgres-restore');
-  return result;
+  if (restored > 0) requestBackup('remote-restore');
+  return { restored };
+}
+
+async function restoreFromPostgres() {
+  return restoreFromRemote();
 }
 
 async function restoreFromMongo() {
-  const result = await mongoAdapter.restoreIntoSQLite(db);
-  clearBotSettingsCache();
-  if (result?.restored > 0) requestBackup('mongo-restore');
-  return result;
+  return restoreFromRemote();
 }
 
-// ─── Database Reset ────────────────────────────────────────────────────────────
+// ─── Database Reset
 // Wipes every bot-data table locally AND the matching remote mirror records, so
 // the reset survives a restart (the remote restore only fills "missing" local
 // rows and would otherwise re-seed deleted data on reboot).
@@ -2587,23 +3088,52 @@ async function clearRemoteData(includeSession = false) {
     'antidelete-status', 'chat-profile', 'lid-map',
   ];
   const details = [];
-  let remoteCleared = false;
+  let status = null;
+  try { status = remoteStore.getRemoteStatus(); } catch (_) {}
+  if (!status?.configured) {
+    return { remoteCleared: false, details: [{ skipped: 'no-remote-configured' }] };
+  }
+  const adapterName = status.name || 'remote';
+
+  // Drop queued mirror writes first: replaying them after the clear would
+  // resurrect the very records being wiped.
+  try {
+    if (db) db.prepare('DELETE FROM remote_sync_queue WHERE adapter = ?').run(adapterName);
+  } catch (_) {}
+  pendingRemoteSync = pendingRemoteSync.filter((item) => item.adapter !== adapterName);
+  pendingRemoteSyncBytes = pendingRemoteSync.reduce((sum, item) => sum + (item.bytes || 0), 0);
+
+  if (includeSession) {
+    // Remote auth/session state is owned by the auth store, not this
+    // adapter, so it cannot be cleared from here.
+    details.push({ kind: 'session', ok: false, skipped: 'auth-mirror-not-managed-here' });
+  }
+
+  const adapter = status.available ? remoteStore.getRemoteStore() : null;
+  if (!adapter) {
+    // Queue the clears so they run when the adapter comes back; local-wins
+    // restore means the stale mirror cannot overwrite local rows meanwhile,
+    // but it could still seed rows deleted locally until the clear replays.
+    for (const kind of kinds) {
+      enqueueRemoteSync(adapterName, 'clearKind', [kind], 'adapter-unavailable');
+      details.push({ kind, ok: false, queued: true });
+    }
+    return { remoteCleared: false, queued: true, details };
+  }
+
+  let allOk = !includeSession;
   for (const kind of kinds) {
     try {
-      const r1 = await mongoAdapter.clearKind(kind);
-      if (r1 && r1.ok) remoteCleared = true;
-      details.push(`mongo:${kind}=${r1 ? r1.deleted : 'n/a'}`);
-    } catch (_) { details.push(`mongo:${kind}=err`); }
-    try {
-      const r2 = await pgAdapter.clearKind(kind);
-      if (r2 && r2.ok) remoteCleared = true;
-      details.push(`pg:${kind}=${r2 ? r2.deleted : 'n/a'}`);
-    } catch (_) { details.push(`pg:${kind}=err`); }
+      const result = await dispatchRemote(adapter, 'clearKind', [kind]);
+      if (remoteResultFailed(result)) throw new Error('remote-clear-failed');
+      details.push({ kind, ok: true, deleted: Number(result?.deleted || 0) });
+    } catch (error) {
+      allOk = false;
+      enqueueRemoteSync(adapterName, 'clearKind', [kind], error?.message || 'remote-clear-failed');
+      details.push({ kind, ok: false, queued: true, error: String(error?.message || error) });
+    }
   }
-  if (includeSession) {
-    try { await clearRemoteAuthState(); remoteCleared = true; } catch (_) {}
-  }
-  return { remoteCleared, details };
+  return { remoteCleared: allOk, details };
 }
 
 async function resetDatabase(opts = {}) {
@@ -2626,11 +3156,12 @@ async function resetDatabase(opts = {}) {
   const tables = [
     'warnings', 'moderators', 'muted_users', 'kv_store',
     'antidelete_messages', 'antidelete_statuses', 'status_downloads',
+    'groupstatus_media_cache',
     'group_stats', 'groups', 'users', 'chat_profiles', 'lid_map',
     'runtime_telemetry', 'bot_settings', 'remote_sync_queue',
   ];
   if (includeSession) {
-    tables.push('session', 'session_creds', 'session_keys', 'session_auth_meta');
+    tables.push('session');
   }
   const localCleared = [];
   if (db) {
@@ -2650,6 +3181,11 @@ async function resetDatabase(opts = {}) {
   // bot_settings without going through setBotSetting().
   clearBotSettingsCache();
 
+  // Clear the remote mirror BEFORE writing the preserved owner settings
+  // back: those writes mirror remotely, and clearing afterwards would wipe
+  // them (and the queue purge in clearRemoteData would drop their retries).
+  const remote = await clearRemoteData(includeSession);
+
   if (preserved) {
     if (Array.isArray(preserved.owners) && preserved.owners.length) {
       setBotSetting('owners', preserved.owners);
@@ -2657,8 +3193,6 @@ async function resetDatabase(opts = {}) {
     }
     if (preserved.ownerName !== undefined) setBotSetting('ownerName', preserved.ownerName);
   }
-
-  const remote = await clearRemoteData(includeSession);
   try { requestBackup('reset-database'); } catch (_) {}
   try { vacuumDatabase(); } catch (_) {}
   return { localCleared, includeSession, includeOwner, ownerPreserved: !!preserved, remote };
@@ -2666,23 +3200,26 @@ async function resetDatabase(opts = {}) {
 
 module.exports = {
   ready,
-  getGroupSettings, updateGroupSettings, getUser, updateUser,
+  getGroupSettings, updateGroupSettings, getAutoApproveGroups, normalizeAutoApproveThreshold, getBadWords, addBadWord, removeBadWord, getUser, updateUser,
   getWarnings, addWarning, removeWarning, clearWarnings,
   getModerators, addModerator, removeModerator, isModerator,
   muteUser, unmuteUser, isUserMuted, getMutedUsers,
-  getBotSetting, setBotSetting, getTimeZone, getTimeZoneSource, getStoredBotSettings, getAllBotSettings, updateBotSettings, BOT_SETTINGS_DEFAULTS,
+  getBotSetting, setBotSetting, getCommonFooter, setCommonFooter, disableCommonFooter, isCommonFooterDisabled, resetCommonFooter, applyCommonFooterToPayload, DEFAULT_COMMON_FOOTER,
+  runWithCommonFooterCommand,
+  getSocialLinks, getTimeZone, getTimeZoneSource, getStoredBotSettings, getAllBotSettings, updateBotSettings, BOT_SETTINGS_DEFAULTS,
   clearBotSettingsCache,
   getOwners, setOwners, getOwnerNames, setOwnerNames, getOwnerSource, setRuntimeOwnerName, SESSION_NAME,
   getStoredGroupSettings,
   // static application constants — never stored in bot_settings
   MESSAGES, DEFAULT_GROUP_SETTINGS, getDefaultGroupSettings, ANTICALL_PRESETS, SOCIAL, API_KEYS,
-  TELEGRAM_TOKEN, JUNE_BOT_ID, UPDATE_ZIP_URL, VERSION,
+  TELEGRAM_TOKEN, JUNE_BOT_ID, VERSION,
   getBotMode, setBotMode, VALID_BOT_MODES,
   getStoredLoginMethod, setStoredLoginMethod, clearStoredLoginMethod, LOGIN_METHOD_VALUES,
   getMenuSettings, updateMenuSettings, MENU_STYLE_VALUES, MENU_SETTINGS_DEFAULTS,
   getMenuImageSettings, setMenuImageData, clearMenuImageData,
   getAutoDownloadStatusSettings, setAutoDownloadStatusSettings, AUTO_DOWNLOAD_STATUS_TYPES, AUTO_DOWNLOAD_STATUS_DEFAULTS,
   markStatusDownloaded, hasStatusBeenDownloaded, getStatusDownloadLogs, clearStatusDownloadHistory, incrementStatusDownloadCount,
+  getGroupStatusMediaCache, saveGroupStatusMediaCache, clearGroupStatusMediaCache,
   getAntideleteMode, setAntideleteMode, ANTIDELETE_MODES,
   getAntieditMode, setAntieditMode, ANTIEDIT_MODES,
   isAntideleteStatusEnabled, setAntideleteStatusEnabled,
@@ -2690,7 +3227,8 @@ module.exports = {
   isAntiAllEnabled, setAntiAllEnabled,
   getAntiforwardSettings, updateAntiforwardSettings, addAntiforwardWarning, getAntiforwardWarningCount, clearAntiforwardWarning, clearAllAntiforwardWarnings,
   saveSession, getSession, clearSession,
-  loadSettings, saveSettings, cleanEmoji, pickEmoji,
+  loadSettings, saveSettings, shouldAutoViewStatus, shouldAutoReactStatus,
+  getStatusParticipantJid, getStatusParticipantJids, uniqueStatusJids, cleanEmoji, pickEmoji,
   getKV, setKV, delKV, getAllKV,
   getSessionErrorState, setSessionErrorState, clearSessionErrorState,
   getGroupStat, saveGroupStat, getAllGroupStats,
@@ -2700,14 +3238,12 @@ module.exports = {
   recordRuntimeTelemetry, getRuntimeTelemetry,
   loadProfile, saveProfile, learnFromMessage, buildProfileContext, getPersonalizedGreeting,
   runIntegrityCheck, getDatabaseHealth, createBackup: () => createAtomicBackup('manual'), flushBackup, shutdownDatabase, markDatabaseDirty,
+  describeBackupFreshness,
   runDatabaseMaintenance, vacuumDatabase, pruneAntideleteData,
   processRemoteSyncQueue, getRemoteSyncQueueStats,
-  getRemoteAuthMirrorStatus, scheduleRemoteAuthMirror, flushRemoteAuthMirror,
-  mirrorRemoteAuthState, restoreRemoteAuthState, clearRemoteAuthState,
-  restoreFromPostgres, restoreFromMongo, backfillRemote,
-  resetDatabase,
-  getPostgresStatus: pgAdapter.getStatus, getMongoStatus: mongoAdapter.getStatus,
-  getBotId: pgAdapter.getBotId,
+  restoreFromPostgres, restoreFromMongo, restoreFromRemote, initRemoteStore, getRemoteStatus, backfillRemote,
+  __applyRemoteRow: applyRemoteRow, // test seam: proves local-wins on restore
+  resetDatabase, clearRemoteData,
 };
 
 Object.defineProperty(module.exports, '_db', {

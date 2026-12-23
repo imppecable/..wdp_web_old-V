@@ -1,6 +1,6 @@
 /**
- * Runtime Settings — persists prefix, botName, timezone, menuStyle, fontStyle
- * and other owner-changed config values across bot restarts.
+ * Runtime Settings — persists prefix, botName, timezone, menuStyle, fontStyle,
+ * footerText and other owner-changed config values across bot restarts.
  *
  * Storage: All values are written to SQLite bot_settings through database.js,
  * which survives every restart and session-clear scenario.
@@ -14,7 +14,7 @@
 const db = require('../database');
 
 // Keys that this module manages (subset of BOT_SETTINGS_DEFAULTS)
-const MANAGED_KEYS = ['prefix', 'botName', 'timezone', 'menuStyle', 'fontStyle'];
+const MANAGED_KEYS = ['prefix', 'botName', 'timezone', 'menuStyle', 'fontStyle', 'footerText'];
 
 const DEFAULTS = {
   prefix:    '.',
@@ -22,6 +22,8 @@ const DEFAULTS = {
   timezone:  'Africa/Nairobi',
   menuStyle: '5',
   fontStyle: 'normal',
+  // null = default footer, false = off, string = custom (.footer)
+  footerText: null,
 };
 
 function get(key) {
@@ -46,4 +48,4 @@ function save(data) {
   db.updateBotSettings(data);
 }
 
-module.exports = { get, set, load, save, DEFAULTS };
+module.exports = { get, set, load, save, DEFAULTS, MANAGED_KEYS };

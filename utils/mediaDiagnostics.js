@@ -11,7 +11,14 @@
 
 const { EventEmitter } = require('events');
 const axios = require('axios');
-const { loadCommands } = require('./commandLoader');
+const { loadCommands, resolveCommandName } = require('./commands/commandLoader');
+
+// Fixture/step tables below are keyed by command names/aliases
+// for readability; resolve keys to the long main names through the
+// aliases in the command objects (no separate alias table).
+const resolvedKeys = (table) => Object.freeze(Object.fromEntries(
+  Object.entries(table).map(([name, value]) => [resolveCommandName(name), value]),
+));
 
 const DEFAULT_TIMEOUT_MS = Math.max(15_000, Math.min(180_000, Number(process.env.JUNE_DGNS_MEDIA_TIMEOUT_MS) || 90_000));
 const CHAT_JID = 'media-diagnostic@s.whatsapp.net';
@@ -21,7 +28,7 @@ const YOUTUBE_URL = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
 // Fixtures are intentionally separate from command implementations. URL-based
 // services change frequently, so a deployment owner can replace a stale public
 // fixture through its panel without changing bot code.
-const MEDIA_FIXTURES = Object.freeze({
+const MEDIA_FIXTURES = resolvedKeys({
   facebook:  () => process.env.JUNE_DGNS_FACEBOOK_URL || 'https://www.facebook.com/watch/?v=10153231379946729',
   igs:       () => process.env.JUNE_DGNS_INSTAGRAM_URL || 'https://www.instagram.com/reel/Cx6p9q5P7qI/',
   igsc:      () => process.env.JUNE_DGNS_INSTAGRAM_URL || 'https://www.instagram.com/reel/Cx6p9q5P7qI/',
@@ -48,7 +55,7 @@ const MEDIA_FIXTURES = Object.freeze({
   xvideos:   () => process.env.JUNE_DGNS_XVIDEOS_INPUT || '',
 });
 
-const INTERACTIVE_STEPS = Object.freeze({
+const INTERACTIVE_STEPS = resolvedKeys({
   spotify: ['number'],
   spotify2: ['sptrack_', 'spfmt_'],
   soundcloud: ['scfmt_'], // direct SoundCloud URL fixture skips track search
@@ -192,7 +199,7 @@ function selectionMessage(id, text) {
 async function runInteractiveSteps(name, socket, deadline) {
   // Twitter may first show an item selector (multi-media tweets) and then a
   // format selector, or go straight to a format selector for a single item.
-  if (name === 'twitter') {
+  if (name === resolveCommandName('twitter')) {
     let sentIndex = 0;
     const first = await waitFor(() => {
       const strings = socket.sent.slice(sentIndex).flatMap(entry => collectStrings(entry.content));

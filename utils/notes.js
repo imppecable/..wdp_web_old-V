@@ -50,19 +50,66 @@ const state = {
 
 function db() {
     if (state.db) return state.db;
-    return require(path.join(global.__CORE__ || process.cwd(), 'database'));
+    // Relative to this file (the bot root), never process.cwd() or a
+    // global another entry point may not have set yet: on Panel the
+    // process can start from a different directory, and the old
+    // cwd-based require then failed with "Cannot find module
+    // '<cwd>/database'", so every .addnote errored instead of saving.
+    return require(path.join(__dirname, '..', 'database'));
+}
+
+/**
+ * Wait until the database has finished opening. Its prepared statements
+ * do not exist until `ready` resolves, so a KV read/write before then
+ * threw "Cannot read properties of undefined (reading 'get')" and the
+ * note was lost. Commands await this before touching notes storage.
+ */
+async function ready() {
+    const database = db();
+    if (database && database.ready) await database.ready;
+    return true;
 }
 
 function mediaDir() {
     return process.env.JUNE_NOTES_DIR
         ? path.resolve(process.env.JUNE_NOTES_DIR)
-        : path.join(process.cwd(), 'data', 'notes');
+        : path.join(__dirname, '..', 'data', 'notes');
 }
 
 // ─── Identity + notes CRUD ───────────────────────────────────────────────────
 
-function getUserId(m) {
-    const jid = (m && m.key && (m.key.participant || m.key.remoteJid)) || '';
+/**
+ * The notes owner is the SENDER, keyed by phone number whenever WhatsApp
+ * (or the handler, via `extra`) reveals it — never the chat JID.
+ *
+ * The old participant||remoteJid key scattered one person's notes:
+ * the owner sending .addnote from the paired account (fromMe) in a DM
+ * saved under the OTHER person's number (so .mynotes in self-chat was
+ * empty and that person could read the note), and a LID-addressed group
+ * participant saved under the LID while their DM used the phone number.
+ * The handler already resolves the sender (extra.sender is the paired
+ * account for fromMe; extra.ownerJid is the LID-resolved sender), and
+ * the key's *Alt/*Pn fields carry the phone JID beside a LID.
+ */
+function getUserId(m, extra) {
+    const key = (m && m.key) || {};
+    const isPhoneJid = (jid) =>
+        typeof jid === 'string' && /@(s\.whatsapp\.net|c\.us|hosted)$/.test(jid);
+    const candidates = key.fromMe
+        // Paired account: only the handler knows the self JID; the key's
+        // remoteJid/remoteJidAlt name the chat partner, not the sender.
+        ? [extra && extra.ownerJid, extra && extra.sender, key.participant, key.remoteJid]
+        : [
+            extra && extra.ownerJid,
+            key.participantAlt, key.participantPn,
+            key.remoteJidAlt, key.remotePn,
+            extra && extra.sender,
+            key.participant,
+            // A group JID is the chat, never a person.
+            String(key.remoteJid || '').endsWith('@g.us') ? null : key.remoteJid,
+        ];
+    const phone = candidates.find(isPhoneJid);
+    const jid = phone || candidates.find((c) => typeof c === 'string' && c) || '';
     return String(jid).split(':')[0].split('@')[0];
 }
 
@@ -296,6 +343,7 @@ function cancelReminder(reminderId) {
 }
 
 async function scanReminders() {
+    await ready();
     const now = Date.now();
     const list = loadReminders();
     const due = list.filter((r) => r.dueAt <= now);
@@ -307,14 +355,22 @@ async function scanReminders() {
             const note = notes.find((n) => n.id === r.noteId);
             const text = note ? noteText(note) : r.text;
             const label = note && note.type && note.type !== 'text' ? KIND_META[note.type].label : null;
-            let message = `⏰ *Note reminder*\n\n${noteIcon(note || r)} ${text || '(empty note)'}`;
+            const buffer = note && note.type && note.type !== 'text' ? getMedia(r.userId, note) : null;
+            // ONE clean caption: when the attached media will carry the
+            // caption itself, the reminder text must not repeat it —
+            // the user used to get the same caption twice, once as
+            // text and once under the media. Audio/sticker/voice have
+            // no caption slot, so their caption stays in the text.
+            const captionOnMedia = Boolean(
+                buffer && note.caption && ['image', 'video', 'document'].includes(note.type),
+            );
+            let message = captionOnMedia
+                ? `⏰ *Note reminder*`
+                : `⏰ *Note reminder*\n\n${noteIcon(note || r)} ${text || '(empty note)'}`;
             if (label) message += `\n\n_${label} attached below._`;
             if (state.sock) {
                 await state.sock.sendMessage(r.userJid, { text: message });
-                if (note && note.type && note.type !== 'text') {
-                    const buffer = getMedia(r.userId, note);
-                    if (buffer) await sendMediaByKind(state.sock, r.userJid, note, buffer);
-                }
+                if (buffer) await sendMediaByKind(state.sock, r.userJid, note, buffer);
             }
         } catch (_) { /* one failed DM must never stop the others */ }
     }
@@ -329,7 +385,7 @@ function sendMediaByKind(sock, jid, note, buffer) {
         case 'video': return sock.sendMessage(jid, { ...base, video: buffer, mimetype: note.mime, ptv: note.ptv || undefined });
         case 'voice': return sock.sendMessage(jid, { audio: buffer, ptt: true, mimetype: note.mime || 'audio/ogg; codecs=opus' });
         case 'audio': return sock.sendMessage(jid, { audio: buffer, mimetype: note.mime });
-        default: return sock.sendMessage(jid, { document: buffer, mimetype: note.mime, fileName: note.filename || 'note' });
+        default: return sock.sendMessage(jid, { ...base, document: buffer, mimetype: note.mime, fileName: note.filename || 'note' });
     }
 }
 
@@ -342,7 +398,11 @@ function ensureTimer() {
 /** index.js hook (pinger pattern): socket for reminder DMs + start scanner. */
 function onBotConnected(sock) {
     if (sock) state.sock = sock;
-    if (loadReminders().length) ensureTimer();
+    // Reminders live in the KV store, which is not readable until the
+    // database has opened; check once it has instead of throwing here.
+    ready()
+        .then(() => { if (loadReminders().length) ensureTimer(); })
+        .catch(() => {});
     return true;
 }
 
@@ -351,7 +411,7 @@ module.exports = {
     MAX_NOTES, MAX_TEXT, MAX_MEDIA_NOTES, MAX_MEDIA_BYTES, PAGE_SIZE, KIND_META,
     NOTES_NS, MEDIA_NS,
     // identity + notes
-    getUserId, newId, loadNotes, saveNotes,
+    ready, getUserId, newId, loadNotes, saveNotes,
     // media
     saveMediaNote, getMedia, deleteMedia, deleteAllMedia, sendMediaByKind,
     // pure helpers

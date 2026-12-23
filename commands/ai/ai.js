@@ -1,323 +1,1079 @@
-/**
- * AI Commands — powered by ravenn.site (Keith APIs)
- * All commands in a single array export.
- */
+// commands/ai/ai.js — all commands in one clean array; the loader loads it
+// (no export line needed). Long name = main name, short form = alias.
+'use strict';
+
+// Requires
 
 const axios = require('axios');
-const FormData = require('form-data');
-const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+const dns = require('dns').promises;
+const net = require('net');
+const APIs = require('../../utils/ai/api');
 
-const BASE = 'https://apiskeith2-production-3679.up.railway.app';
+// Helpers for ai commands
 
-const react = (sock, msg, emoji) =>
-    sock.sendMessage(msg.key.remoteJid, { react: { text: emoji, key: msg.key } });
-
-const send = (sock, msg, text) =>
-    sock.sendMessage(msg.key.remoteJid, { text }, { quoted: msg });
-
-function cleanResult(result) {
-    if (result == null) return '';
-    if (typeof result === 'string') return result.trim();
-    if (typeof result === 'number' || typeof result === 'boolean') return String(result);
-
-    if (Array.isArray(result)) {
-        return result.map(r => cleanResult(r)).filter(Boolean).join('\n\n');
-    }
-
-    if (typeof result === 'object') {
-        const candidate =
-            result.text ?? result.message ?? result.response ?? result.answer ??
-            result.result ?? result.output ?? result.content ?? result.reply ?? null;
-        if (candidate != null) return cleanResult(candidate);
-        return Object.entries(result)
-            .filter(([, v]) => v != null && typeof v !== 'object')
-            .map(([k, v]) => `${k}: ${v}`)
-            .join('\n') || JSON.stringify(result);
-    }
-
-    return String(result);
-}
-
-async function ravenn(url, params = {}) {
-    const { data } = await axios.get(url, { params, timeout: 60000 });
-    if (!data || !data.status) throw new Error(data?.err || data?.error || 'Service temporarily unavailable');
-    if (data.result && typeof data.result === 'object' && data.result.status === false) {
-        throw new Error(data.result.err || data.result.error || 'API error from upstream');
-    }
-    return data.result;
-}
-
-async function ravennBinary(url, params = {}) {
-    const resp = await axios.get(url, {
-        params,
-        responseType: 'arraybuffer',
-        timeout: 60000,
-    });
-    const raw = Buffer.from(resp.data);
-
-    if (raw.length < 2048) {
-        let json = null;
-        try { json = JSON.parse(raw.toString('utf8')); } catch { }
-        if (json && json.status === false) {
-            throw new Error(json.err || json.error || 'API returned an error instead of an image');
-        }
-    }
-    return raw;
-}
-
-async function uploadToUguu(buffer, filename = 'image.jpg', contentType = 'image/jpeg') {
-    const form = new FormData();
-    form.append('files[]', buffer, { filename, contentType });
-    const { data } = await axios.post('https://uguu.se/upload', form, {
-        headers: form.getHeaders(),
-        timeout: 30000,
-    });
-    const fileEntry = Array.isArray(data) ? data[0]
-        : Array.isArray(data?.files) ? data.files[0]
-        : null;
-    const url = fileEntry?.url;
-    if (!url) throw new Error('Failed to upload file to Uguu');
-    return url;
-}
-
-function getContextInfo(msg) {
-    const m = msg.message || {};
-    return (
-        m.extendedTextMessage?.contextInfo ||
-        m.imageMessage?.contextInfo ||
-        m.videoMessage?.contextInfo ||
-        m.audioMessage?.contextInfo ||
-        m.documentMessage?.contextInfo ||
-        null
-    );
-}
-
-async function downloadQuoted(sock, msg, ctx, quotedMsg) {
-    const target = {
-        key: { remoteJid: msg.key.remoteJid, id: ctx.stanzaId, participant: ctx.participant },
-        message: quotedMsg,
-    };
-    return downloadMediaMessage(target, 'buffer', {}, {
-        logger: undefined,
-        reuploadRequest: sock.updateMediaMessage,
-    });
-}
-
-async function resolveImageUrl(sock, msg, args) {
-    if (args[0] && /^https?:\/\//i.test(args[0])) {
-        return { url: args[0], remainingArgs: args.slice(1) };
-    }
-    const ctx = getContextInfo(msg);
-    const quotedMsg = ctx?.quotedMessage;
-    const imageMsg = quotedMsg?.imageMessage || quotedMsg?.stickerMessage;
-    if (!imageMsg) return { url: null, remainingArgs: args };
-    const buffer = await downloadQuoted(sock, msg, ctx, quotedMsg);
-    if (!buffer || !buffer.length) throw new Error('Could not download image from the replied message');
-    const url = await uploadToUguu(buffer);
-    return { url, remainingArgs: args };
-}
-
-async function resolveAudioUrl(sock, msg, args) {
-    if (args[0] && /^https?:\/\//i.test(args[0])) {
-        return { url: args[0], remainingArgs: args.slice(1) };
-    }
-    const ctx = getContextInfo(msg);
-    const quotedMsg = ctx?.quotedMessage;
-    const audioMsg = quotedMsg?.audioMessage;
-    if (!audioMsg) return { url: null, remainingArgs: args };
-    const buffer = await downloadQuoted(sock, msg, ctx, quotedMsg);
-    if (!buffer || !buffer.length) throw new Error('Could not download audio from the replied message');
-    const mimetype = audioMsg.mimetype || 'audio/ogg';
-    const ext = mimetype.includes('mpeg') ? 'mp3' : mimetype.includes('mp4') ? 'm4a' : 'ogg';
-    const url = await uploadToUguu(buffer, `audio.${ext}`, mimetype);
-    return { url, remainingArgs: args };
-}
-
-function chatCommand({ name, aliases, emoji, label, description, usage, example, path }) {
-    return {
-        name,
-        aliases,
-        category: 'ai',
-        description,
-        usage,
-        apiUrl: `${BASE}${path}`,
-        async execute(sock, msg, args, extra) {
-            const query = args.join(' ').trim();
-            if (!query) return extra.reply(`❌ Please provide a question\n\nExample: ${example}`);
-            await react(sock, msg, emoji);
-            try {
-                const result = await ravenn(this.apiUrl, { q: query });
-                const text = cleanResult(result);
-                if (!text) throw new Error('Empty response from the AI');
-                await send(sock, msg, `${emoji} *${label}*\n\n${text}`);
-                await react(sock, msg, '✅');
-            } catch (err) {
-                console.error(`[${name}]`, err.message);
-                await react(sock, msg, '❌');
-                extra.reply(`❌ ${label} error: ${err.message}`);
-            }
+function createAiModelExecute(name, path) {
+  return async function execute(sock, msg, args, extra) {
+    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    const quotedText = quoted?.conversation || quoted?.extendedTextMessage?.text || '';
+    const q = args.join(' ').trim() || quotedText;
+    if (!q) return extra.reply(`Usage: .${name} <question>`);
+    try {
+      await extra.react('⏳');
+      const answer = await askApix(path, q, extra);
+      await sock.sendMessage(
+        msg.key.remoteJid,
+        {
+          text: answer,
         },
-    };
+        {
+          quoted: msg,
+        },
+      );
+      await extra.react('✅');
+    } catch (err) {
+      console.error(`[${name}]`, err?.message || 'request failed');
+      await Promise.resolve(extra.react('❌')).catch(() => {});
+      const hint = APIs.junexConfigured && !APIs.junexConfigured()
+        ? '\nOwner: set JUNEX_API_KEY on the bot Panel for Junex AI.'
+        : '';
+      await Promise.resolve(extra.reply(`❌ ${name} is temporarily unavailable. Please try again later.${hint}`)).catch(() => {});
+    }
+  };
 }
 
-module.exports = [
+// Split a long AI reply into WhatsApp-sized parts on paragraph /
+// line / word boundaries (hard split only for one huge token).
+function splitAiReply(text, maxLength = 3500) {
+  const parts = [];
+  let rest = String(text || '').trim();
+  while (rest.length > maxLength) {
+    const window = rest.slice(0, maxLength);
+    let cut = Math.max(window.lastIndexOf('\n\n'), window.lastIndexOf('\n'));
+    if (cut < maxLength * 0.5) cut = window.lastIndexOf(' ');
+    if (cut < maxLength * 0.5) cut = maxLength;
+    parts.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
 
-    chatCommand({
-        name: 'ai',
-        aliases: ['keithai', 'supremeai'],
-        emoji: '⚡',
-        label: 'Keith AI',
-        description: 'Ask Keith AI (custom model) a question',
-        usage: '.ai <question>',
-        example: '.ai How does the internet work?',
-        path: '/keithai',
-    }),
+function cleanResult(r) {
+  if (r == null) return '';
+  if (typeof r === 'string') return r.trim();
+  if (typeof r === 'object') {
+    const v = r.response || r.message || r.text || r.answer || r.content || r.result;
+    if (v) return cleanResult(v);
+    return JSON.stringify(r, null, 2);
+  }
+  return String(r).trim();
+}
 
-    chatCommand({
-        name: 'chatgpt',
-        aliases: ['gpt', 'gpt2', 'gptai'],
-        emoji: '🤖',
-        label: 'ChatGPT',
-        description: 'Ask GPT AI a question',
-        usage: '.chatgpt <question>',
-        example: '.chatgpt What is JavaScript?',
-        path: '/ai/gpt',
-    }),
+async function askApix(path, q, extra) {
+  // Junex Apis primary (apisite.junex.space/api/ai/<model>, env
+  // JUNEX_API_KEY via utils/ai/api.js — the tester works because it
+  // uses your signed-in key; the bot needs JUNEX_API_KEY on its own
+  // Panel). No key / Junex down: apix fallback, then Pollinations.
+  if (typeof APIs.junexConfigured === 'function' && APIs.junexConfigured()
+    && Array.isArray(APIs.JUNEX_CHAT_MODELS) && APIs.JUNEX_CHAT_MODELS.includes(path)) {
+    try {
+      const httpPost = typeof extra?.__junexHttpPost === 'function' ? extra.__junexHttpPost : undefined;
+      return await APIs.junexChat(path, q, {
+        timeoutMs: 60000,
+        ...(httpPost ? { httpPost } : {}),
+      });
+    } catch (err) {
+      console.error(`[junex] ai/${path} primary failed:`, err?.message || err);
+    }
+  }
+  try {
+    const httpGet = typeof extra?.__apixHttpGet === 'function' ? extra.__apixHttpGet : undefined;
+    return await APIs.apixChat(path, q, { ...(httpGet ? { httpGet } : {}) });
+  } catch (err) {
+    console.error(`[apix] ai/${path} failed:`, err?.response?.status || err?.message || err);
+  }
+  return APIs.pollinationsChat(q, 'You are a helpful AI assistant.', {});
+}
 
-    chatCommand({
-        name: 'gpt4o',
-        aliases: ['gpt4', 'chatgpt4', 'gpt4nano', 'gpt41nano'],
-        emoji: '🤖',
-        label: 'GPT-4',
-        description: 'Ask GPT-4 a question',
-        usage: '.gpt4o <question>',
-        example: '.gpt4o How does a black hole form?',
-        path: '/ai/chatgpt4',
-    }),
+// xcasper AI endpoints (grok/cerebras/chatgpt4o/huggingface/
+// letmegpt) are down (connection closed) — try them briefly, then
+// fall back to the working chain: Junex -> apix -> Pollinations,
+// with the command persona in the prompt/system.
+async function askXcasperOrFallback(url, params, persona, query, extra) {
+  try {
+    const response = await axios.get(url, {
+      params,
+      timeout: 10000,
+      maxContentLength: 1024 * 1024,
+      maxBodyLength: 1024 * 1024,
+    });
+    const data = response?.data;
+    const answer = data?.success === true && typeof data.reply === 'string' ? data.reply.trim() : '';
+    if (answer) return answer;
+    throw new Error('empty response');
+  } catch (err) {
+    console.error('[xcasper] failed, using fallback:', err?.response?.status || err?.code || err?.message || err);
+  }
+  const httpGet = typeof extra?.__apixHttpGet === 'function' ? extra.__apixHttpGet : undefined;
+  const out = await APIs.chatAI(query, {
+    model: 'gpt',
+    system: persona,
+    ...(httpGet ? { httpGet } : {}),
+  });
+  const msg = cleanResult(out?.msg ?? out);
+  if (!msg) throw new Error('AI fallback returned an empty response');
+  return msg;
+}
 
-    chatCommand({
-        name: 'claude',
-        aliases: ['claudeai'],
-        emoji: '🧠',
-        label: 'Claude AI',
-        description: 'Ask Claude AI a question',
-        usage: '.claude <question>',
-        example: '.claude Explain recursion',
-        path: '/ai/claudeai',
-    }),
+// Helpers for .crb
 
-    chatCommand({
-        name: 'gemini',
-        aliases: ['geminai'],
-        emoji: '♊',
-        label: 'Google Gemini',
-        description: 'Ask Google Gemini a question',
-        usage: '.gemini <question>',
-        example: '.gemini Explain quantum physics',
-        path: '/ai/gemini',
-    }),
 
-    chatCommand({
-        name: 'mistral',
-        aliases: ['mistralai'],
-        emoji: '🔍',
-        label: 'Mistral AI',
-        description: 'Ask Mistral AI a question',
-        usage: '.mistral <question>',
-        example: '.mistral What is machine learning?',
-        path: '/ai/mistral',
-    }),
+const API_URL = 'https://apiz.xcasper.space/api/ai/cerebras';
 
-    chatCommand({
-        name: 'copilot',
-        aliases: ['microsoftai'],
-        emoji: '🪟',
-        label: 'Microsoft Copilot',
-        description: 'Ask Microsoft Copilot a question',
-        usage: '.copilot <question>',
-        example: '.copilot How are you?',
-        path: '/ai/copilot',
-    }),
+const MAX_QUERY_LENGTH = 2000;
 
-    chatCommand({
-        name: 'metaai',
-        aliases: ['meta', 'metalai'],
-        emoji: '💭',
-        label: 'Meta AI',
-        description: 'Ask Meta AI a question',
-        usage: '.metaai <question>',
-        example: '.metaai Hello, how are you?',
-        path: '/ai/metai',
-    }),
+const MAX_REPLY_LENGTH = 4000;
 
-    chatCommand({
-        name: 'aiLlama',
-        aliases: ['llama', 'llamaai', 'ilama'],
-        emoji: '🦙',
-        label: 'Llama AI',
-        description: 'Ask Llama AI a question',
-        usage: '.llama <question>',
-        example: '.llama What is deep learning?',
-        path: '/ai/ilama',
-    }),
+// Helpers for .gpt4
 
-    chatCommand({
-        name: 'blackbox',
-        aliases: ['bb', 'blackboxai'],
-        emoji: '📦',
-        label: 'Blackbox AI',
-        description: 'Ask Blackbox AI a question',
-        usage: '.blackbox <question>',
-        example: '.blackbox Explain recursion',
-        path: '/ai/blackbox',
-    }),
 
-    chatCommand({
-        name: 'bard',
-        aliases: ['googlebard'],
-        emoji: '✨',
-        label: 'Google Bard',
-        description: 'Ask Google Bard a question',
-        usage: '.bard <question>',
-        example: '.bard Explain black holes',
-        path: '/ai/bard',
-    }),
+const chatgpt4oApiUrl = 'https://apiz.xcasper.space/api/ai/chatgpt4o';
 
-    chatCommand({
-        name: 'perplexity',
-        aliases: ['perplexai'],
-        emoji: '🔎',
-        label: 'Perplexity AI',
-        description: 'Ask Perplexity AI a question',
-        usage: '.perplexity <question>',
-        example: '.perplexity What is quantum computing?',
-        path: '/ai/perplexity',
-    }),
+const chatgpt4oMaxQueryLength = 2000;
 
-    chatCommand({
-        name: 'venice',
-        aliases: ['vai', 'veniceai'],
-        emoji: '🌊',
-        label: 'Venice AI',
-        description: 'Ask Venice AI a question',
-        usage: '.venice <question>',
-        example: '.venice What is life?',
-        path: '/ai/venice',
-    }),
+const chatgpt4oMaxReplyLength = 3500;
 
-    chatCommand({
-        name: 'o3',
-        aliases: ['o3ai', 'openai03'],
-        emoji: '🔵',
-        label: 'O3 AI',
-        description: 'Ask O3 AI a question',
-        usage: '.o3 <question>',
-        example: '.o3 What is consciousness?',
-        path: '/ai/o3',
-    }),
+// Helpers for .grok
 
-    // add remaining commands here
 
+const grokApiUrl = 'https://apiz.xcasper.space/api/ai/grok';
+
+const grokMaxQueryLength = 2000;
+
+const grokMaxReplyLength = 6000;
+
+// Helpers for .hf
+
+
+const huggingfaceApiUrl = 'https://apiz.xcasper.space/api/ai/huggingface';
+
+const huggingfaceMaxQueryLength = 2000;
+
+const huggingfaceMaxReplyLength = 8000;
+
+// Helpers for .lmg
+
+
+const letmegptApiUrl = 'https://apiz.xcasper.space/api/ai/letmegpt';
+
+const MAX_PROMPT_LENGTH = 2000;
+
+const MAX_RESPONSE_BYTES = 512 * 1024;
+
+// Helpers for .open
+
+
+const MODEL = 'meta-llama/llama-3.1-405b-instruct';
+
+const openrouterApiUrl = 'https://openrouter.ai/api/v1/chat/completions';
+
+// Helpers for .pimg
+
+
+const pollinationsImageApiUrl = 'https://apiz.xcasper.space/api/ai/pollinations-image';
+
+const IMAGE_MAX_BYTES = 12 * 1024 * 1024;
+
+const PROMPT_MAX_LENGTH = 500;
+
+function isPublicAddress(address) {
+  const version = net.isIP(address);
+  if (version === 4) {
+    const octets = address.split('.').map(Number);
+    const [a, b] = octets;
+    return !(
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 192 && b === 0) ||
+      (a === 192 && b === 2) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+      (a === 203 && b === 0)
+    );
+  }
+  if (version !== 6) return false;
+  const normalized = address.toLowerCase().split('%')[0];
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = normalized.slice(7);
+    return net.isIP(mapped) === 4 && isPublicAddress(mapped);
+  }
+  // Only global-unicast 2000::/3 addresses are accepted.
+  const first = parseInt(normalized.split(':')[0] || '0', 16);
+  return first >= 0x2000 && first <= 0x3fff && !normalized.startsWith('2001:db8:');
+}
+
+async function getPinnedPublicAddresses(hostname) {
+  if (net.isIP(hostname)) {
+    if (!isPublicAddress(hostname)) throw new Error('Image service returned a non-public address.');
+    return [
+      {
+        address: hostname,
+        family: net.isIP(hostname),
+      },
+    ];
+  }
+  const addresses = await dns.lookup(hostname, {
+    all: true,
+    verbatim: true,
+  });
+  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+    throw new Error('Image service returned a non-public address.');
+  }
+  return addresses;
+}
+
+function pinnedLookup(addresses) {
+  return (_hostname, options, callback) => {
+    const opts = typeof options === 'object' && options !== null ? options : {};
+    const cb = typeof options === 'function' ? options : callback;
+    const candidates = opts.family
+      ? addresses.filter((item) => item.family === opts.family)
+      : addresses;
+    if (!candidates.length) return cb(new Error('No safe address available.'));
+    if (opts.all) return cb(null, candidates);
+    return cb(null, candidates[0].address, candidates[0].family);
+  };
+}
+
+async function fetchImage(imageUrl) {
+  let parsed;
+  try {
+    parsed = new URL(imageUrl);
+  } catch {
+    throw new Error('Image service returned an invalid image URL.');
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('Image service returned an unsafe image URL.');
+  }
+  const addresses = await getPinnedPublicAddresses(parsed.hostname);
+  const response = await axios.get(parsed.href, {
+    responseType: 'arraybuffer',
+    timeout: 30000,
+    maxRedirects: 0,
+    maxContentLength: IMAGE_MAX_BYTES,
+    maxBodyLength: IMAGE_MAX_BYTES,
+    lookup: pinnedLookup(addresses),
+    validateStatus: (status) => status >= 200 && status < 300,
+  });
+  const contentType = String(response.headers['content-type'] || '').toLowerCase();
+  const image = Buffer.from(response.data);
+  if (!contentType.startsWith('image/') || image.length === 0 || image.length > IMAGE_MAX_BYTES) {
+    throw new Error('The image service returned invalid image data.');
+  }
+  return {
+    image,
+    contentType,
+  };
+}
+
+// ai commands
+
+const commands = [
+  // ---- .supremeai (sai) ----
+  {
+    name: 'supremeai',
+    aliases: ['sai', 'supreme', 'juneai'],
+    description: 'Chat with SupremeAI by Supreme | JuneX',
+    usage: '.supremeai <question>',
+    async execute(sock, msg, args, extra) {
+      const chatId = extra?.from || msg?.key?.remoteJid;
+      const prefix = extra?.prefix || '.';
+      const reply =
+        typeof extra?.reply === 'function'
+          ? extra.reply
+          : (text) => sock.sendMessage(chatId, { text }, { quoted: msg });
+      const quoted = msg?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+      const quotedText = quoted?.conversation || quoted?.extendedTextMessage?.text || '';
+      const query = (Array.isArray(args) ? args.join(' ') : '').trim() || quotedText.trim();
+      if (!query) {
+        return reply(
+          `👑 *SupremeAI*\n\n` +
+            `Usage: ${prefix}supremeai <question>\n` +
+            `Example: ${prefix}supremeai Who are you?\n` +
+            `Aliases: ${prefix}sai, ${prefix}supreme, ${prefix}juneai`,
+        );
+      }
+      if (query.length > 2000) {
+        return reply('Please keep your question under 2000 characters.');
+      }
+      try {
+        if (typeof extra?.react === 'function') await extra.react('⏳').catch(() => {});
+        if (chatId && typeof sock.sendPresenceUpdate === 'function') {
+          await sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+        }
+        // Junex SupremeAI primary (env JUNEX_API_KEY, Bearer header
+        // via utils/ai/api.js); existing GPT/chat is the fallback
+        // when Junex fails or no key is set.
+        const httpGet = typeof extra?.__junexHttpGet === 'function' ? extra.__junexHttpGet : undefined;
+        const fallback =
+          typeof extra?.__supremeAiFallback === 'function' ? extra.__supremeAiFallback : undefined;
+        const out = await APIs.supremeAI(query, {
+          timeoutMs: 60000,
+          ...(httpGet ? { httpGet } : {}),
+          ...(fallback ? { fallback } : {}),
+        });
+        let answer = cleanResult(out?.msg ?? out);
+        if (!answer) throw new Error('SupremeAI returned an empty response');
+        if (answer.length > 20000) {
+          answer = `${answer.slice(0, 20000)}\n\n[Response shortened]`;
+        }
+        const parts = splitAiReply(answer);
+        for (let i = 0; i < parts.length; i += 1) {
+          await sock.sendMessage(
+            chatId,
+            { text: parts[i] },
+            i === 0 ? { quoted: msg } : {},
+          );
+        }
+        if (typeof extra?.react === 'function') await extra.react('✅').catch(() => {});
+      } catch (err) {
+        console.error('[supremeai]', err?.message || 'request failed');
+        if (typeof extra?.react === 'function') await extra.react('❌').catch(() => {});
+        const hint = err?.code === 'JUNEX_NOT_CONFIGURED'
+          ? '\nOwner: set JUNEX_API_KEY on the bot Panel for Junex AI.'
+          : '';
+        return reply(`❌ SupremeAI is temporarily unavailable. Please try again later.${hint}`);
+      }
+    },
+  },
+
+  // ---- .gpt ----
+  {
+    name: 'gpt',
+    aliases: ['gptai', 'askgpt', 'chatgptai'],
+    description: 'Chat with GPT',
+    usage: '.gpt <question>',
+    execute: createAiModelExecute('gpt', 'gpt'),
+  },
+
+  // ---- .claude (cla) ----
+  {
+    name: 'claude',
+    aliases: ['cla', 'clude', 'claudeai'],
+    description: 'Chat with Claude-style AI',
+    usage: '.claude <question>',
+    execute: createAiModelExecute('claude', 'claude'),
+  },
+
+  // ---- .mistral (mis) ----
+  {
+    name: 'mistral',
+    aliases: ['mis', 'mistralai', 'askmistral'],
+    description: 'Chat with Mistral',
+    usage: '.mistral <question>',
+    execute: createAiModelExecute('mistral', 'mistral'),
+  },
+
+  // ---- .gemini (gem) ----
+  {
+    name: 'gemini',
+    aliases: ['gem', 'geminiai', 'askgemini'],
+    description: 'Chat with Gemini',
+    usage: '.gemini <question>',
+    execute: createAiModelExecute('gemini', 'gemini'),
+  },
+
+  // ---- .deepseek (dee) ----
+  {
+    name: 'deepseek',
+    aliases: ['dee', 'deepseekai', 'askdeepseek'],
+    description: 'Chat with DeepSeek',
+    usage: '.deepseek <question>',
+    execute: createAiModelExecute('deepseek', 'deepseek'),
+  },
+
+  // ---- .venice (ven) ----
+  {
+    name: 'venice',
+    aliases: ['ven', 'veniceai', 'askvenice'],
+    description: 'Chat with Venice AI',
+    usage: '.venice <question>',
+    execute: createAiModelExecute('venice', 'venice'),
+  },
+
+  // ---- .groq ----
+  {
+    name: 'groq',
+    aliases: ['groqai', 'askgroq', 'groqchat'],
+    description: 'Chat with Groq (fast inference)',
+    usage: '.groq <question>',
+    execute: createAiModelExecute('groq', 'groq'),
+  },
+
+  // ---- .cohere (coh) ----
+  {
+    name: 'cohere',
+    aliases: ['coh', 'cohereai', 'askcohere'],
+    description: 'Chat with Cohere',
+    usage: '.cohere <question>',
+    execute: createAiModelExecute('cohere', 'cohere'),
+  },
+
+  // ---- .llama (lla) ----
+  {
+    name: 'llama',
+    aliases: ['lla', 'llamaai', 'askllama'],
+    description: "Chat with LLaMA (Meta's open model)",
+    usage: '.llama <question>',
+    execute: createAiModelExecute('llama', 'llama'),
+  },
+
+  // ---- .mixtral (mix) ----
+  {
+    name: 'mixtral',
+    aliases: ['mix', 'mixtralai', 'askmixtral'],
+    description: 'Chat with Mixtral',
+    usage: '.mixtral <question>',
+    execute: createAiModelExecute('mixtral', 'mixtral'),
+  },
+
+  // ---- .phi ----
+  {
+    name: 'phi',
+    aliases: ['phiai', 'askphi', 'microsoftphi'],
+    description: "Chat with Phi (Microsoft's model)",
+    usage: '.phi <question>',
+    execute: createAiModelExecute('phi', 'phi'),
+  },
+
+  // ---- .qwen ----
+  {
+    name: 'qwen',
+    aliases: ['qwenai', 'askqwen', 'qwenchat'],
+    description: "Chat with Qwen (Alibaba's model)",
+    usage: '.qwen <question>',
+    execute: createAiModelExecute('qwen', 'qwen'),
+  },
+
+  // ---- .falcon (fal) ----
+  {
+    name: 'falcon',
+    aliases: ['fal', 'falconai', 'askfalcon'],
+    description: "Chat with Falcon (TII's model)",
+    usage: '.falcon <question>',
+    execute: createAiModelExecute('falcon', 'falcon'),
+  },
+
+  // ---- .vicuna (vic) ----
+  {
+    name: 'vicuna',
+    aliases: ['vic', 'vicunaai', 'askvicuna'],
+    description: 'Chat with Vicuna',
+    usage: '.vicuna <question>',
+    execute: createAiModelExecute('vicuna', 'vicuna'),
+  },
+
+  // ---- .openchat (oc) ----
+  {
+    name: 'openchat',
+    aliases: ['oc', 'openchatai', 'askopenchat'],
+    description: 'Chat with OpenChat',
+    usage: '.openchat <question>',
+    execute: createAiModelExecute('openchat', 'openchat'),
+  },
+
+  // ---- .wizard (wiz) ----
+  {
+    name: 'wizard',
+    aliases: ['wiz', 'wizardai', 'askwizard'],
+    description: 'Chat with WizardLM',
+    usage: '.wizard <question>',
+    execute: createAiModelExecute('wizard', 'wizard'),
+  },
+
+  // ---- .zephyr (zep) ----
+  {
+    name: 'zephyr',
+    aliases: ['zep', 'zephyrai', 'askzephyr'],
+    description: 'Chat with Zephyr',
+    usage: '.zephyr <question>',
+    execute: createAiModelExecute('zephyr', 'zephyr'),
+  },
+
+  // ---- .codellama (cl) ----
+  {
+    name: 'codellama',
+    aliases: ['cl', 'codellamaai', 'askcodellama'],
+    description: 'Chat with CodeLlama (code AI)',
+    usage: '.codellama <question>',
+    execute: createAiModelExecute('codellama', 'codellama'),
+  },
+
+  // ---- .starcoder (scr) ----
+  {
+    name: 'starcoder',
+    aliases: ['scr', 'starcoderai', 'askstarcoder'],
+    description: 'Chat with StarCoder (code generation)',
+    usage: '.starcoder <question>',
+    execute: createAiModelExecute('starcoder', 'starcoder'),
+  },
+
+  // ---- .dolphin (dol) ----
+  {
+    name: 'dolphin',
+    aliases: ['dol', 'dolphinai', 'askdolphin'],
+    description: 'Chat with Dolphin',
+    usage: '.dolphin <question>',
+    execute: createAiModelExecute('dolphin', 'dolphin'),
+  },
+
+  // ---- .nous ----
+  {
+    name: 'nous',
+    aliases: ['nousai', 'asknous', 'hermes'],
+    description: 'Chat with Nous Hermes',
+    usage: '.nous <question>',
+    execute: createAiModelExecute('nous', 'nous'),
+  },
+
+  // ---- .openhermes (ope) ----
+  {
+    name: 'openhermes',
+    aliases: ['ope', 'openhermesai', 'askopenhermes'],
+    description: 'Chat with OpenHermes',
+    usage: '.openhermes <question>',
+    execute: createAiModelExecute('openhermes', 'openhermes'),
+  },
+
+  // ---- .neural (neu) ----
+  {
+    name: 'neural',
+    aliases: ['neu', 'neuralai', 'askneural'],
+    description: 'Chat with NeuralChat',
+    usage: '.neural <question>',
+    execute: createAiModelExecute('neural', 'neural'),
+  },
+
+  // ---- .solar (sol) ----
+  {
+    name: 'solar',
+    aliases: ['sol', 'solarai', 'asksolar'],
+    description: 'Chat with Solar',
+    usage: '.solar <question>',
+    execute: createAiModelExecute('solar', 'solar'),
+  },
+
+  // ---- .yi ----
+  {
+    name: 'yi',
+    aliases: ['yiai', 'askyi', 'yichat'],
+    description: 'Chat with Yi (bilingual model)',
+    usage: '.yi <question>',
+    execute: createAiModelExecute('yi', 'yi'),
+  },
+
+  // ---- .tinyllama (tin) ----
+  {
+    name: 'tinyllama',
+    aliases: ['tin', 'tinyllamaai', 'asktinyllama'],
+    description: 'Chat with TinyLlama',
+    usage: '.tinyllama <question>',
+    execute: createAiModelExecute('tinyllama', 'tinyllama'),
+  },
+
+  // ---- .orca ----
+  {
+    name: 'orca',
+    aliases: ['orcaai', 'askorca', 'orcachat'],
+    description: 'Chat with Orca',
+    usage: '.orca <question>',
+    execute: createAiModelExecute('orca', 'orca'),
+  },
+
+  // ---- .command (com) ----
+  {
+    name: 'command',
+    aliases: ['com', 'commandai', 'askcommand'],
+    description: 'Chat with Command R by Cohere',
+    usage: '.command <question>',
+    execute: createAiModelExecute('command', 'command'),
+  },
+
+  // ---- .nemotron (nem) ----
+  {
+    name: 'nemotron',
+    aliases: ['nem', 'nemotronai', 'asknemotron'],
+    description: "Chat with Nemotron (NVIDIA's model)",
+    usage: '.nemotron <question>',
+    execute: createAiModelExecute('nemotron', 'nemotron'),
+  },
+
+  // ---- .internlm (int) ----
+  {
+    name: 'internlm',
+    aliases: ['int', 'internlmai', 'askinternlm'],
+    description: 'Chat with InternLM',
+    usage: '.internlm <question>',
+    execute: createAiModelExecute('internlm', 'internlm'),
+  },
+
+  // ---- .chatglm (cg) ----
+  {
+    name: 'chatglm',
+    aliases: ['cg', 'chatglmai', 'askchatglm'],
+    description: 'Chat with ChatGLM (bilingual)',
+    usage: '.chatglm <question>',
+    execute: createAiModelExecute('chatglm', 'chatglm'),
+  },
+
+  // ---- .blackbox (bla) ----
+  {
+    name: 'blackbox',
+    aliases: ['bla', 'blackboxai', 'askblackbox'],
+    description: 'Chat with Blackbox AI (coding assistant)',
+    usage: '.blackbox <question>',
+    execute: createAiModelExecute('blackbox', 'blackbox'),
+  },
+
+  // ---- .replit (rep) ----
+  {
+    name: 'replit',
+    aliases: ['rep', 'replitai', 'askreplit'],
+    description: 'Chat with Replit (coding assistant)',
+    usage: '.replit <question>',
+    execute: createAiModelExecute('replit', 'replit'),
+  },
+
+  // ---- .notegpt (not) ----
+  {
+    name: 'notegpt',
+    aliases: ['not', 'notegptai', 'asknotegpt'],
+    description: 'Chat with NoteGPT',
+    usage: '.notegpt <question>',
+    execute: createAiModelExecute('notegpt', 'notegpt'),
+  },
+
+  // ---- .notegpt-deepseek (note) ----
+  {
+    name: 'notegpt-deepseek',
+    aliases: ['note', 'notedeepseek', 'notegptds'],
+    description: 'Chat with NoteGPT DeepSeek',
+    usage: '.notegpt-deepseek <question>',
+    execute: createAiModelExecute('notegpt-deepseek', 'notegpt-deepseek'),
+  },
+
+  // ---- .cerebras (crb) ----
+  {
+    name: 'cerebras',
+    aliases: ['crb', 'cere', 'cerebrasai'],
+    description: 'Chat with Cerebras AI',
+    usage: '.cerebras <your message>',
+    async execute(sock, msg, args, extra) {
+      const query = (args || []).join(' ').trim();
+      if (!query) {
+        const prefix = extra?.prefix || '.';
+        return extra.reply(
+          `🤖 *Cerebras AI*\n\n` +
+            `Usage: ${prefix}cerebras <your message>\n` +
+            `Example: ${prefix}cerebras Hello`,
+        );
+      }
+      if (query.length > MAX_QUERY_LENGTH) {
+        return extra.reply(`Please keep your message under ${MAX_QUERY_LENGTH} characters.`);
+      }
+      try {
+        const replyText = await askXcasperOrFallback(
+          API_URL, { prompt: query },
+          'You are Cerebras AI, a fast helpful assistant.', query, extra,
+        );
+        const answer = replyText.slice(0, MAX_REPLY_LENGTH);
+        return await sock.sendMessage(
+          extra.from,
+          {
+            text: answer,
+          },
+          {
+            quoted: msg,
+          },
+        );
+      } catch (error) {
+        console.error('[cerebras] API request failed:', error?.message || 'unknown error');
+        return extra.reply('❌ Cerebras AI is temporarily unavailable. Please try again later.');
+      }
+    },
+  },
+
+  // ---- .chatgpt4o (gpt4) ----
+  {
+    name: 'chatgpt4o',
+    aliases: ['gpt4', 'gpt4o', 'chatgpt', 'askchatgpt'],
+    description: 'Ask ChatGPT-4o a question',
+    usage: '.chatgpt4o <your message>',
+    async execute(sock, msg, args, extra) {
+      const from = extra?.from || msg.key?.remoteJid;
+      const query = Array.isArray(args) ? args.join(' ').trim() : '';
+      const reply =
+        typeof extra?.reply === 'function'
+          ? extra.reply
+          : (text) =>
+              sock.sendMessage(
+                from,
+                {
+                  text,
+                },
+                {
+                  quoted: msg,
+                },
+              );
+      if (!query) {
+        return reply(
+          `🤖 *ChatGPT-4o*\n\n` +
+            `Usage: ${extra?.prefix || '.'}chatgpt4o <your message>\n` +
+            `Example: ${extra?.prefix || '.'}chatgpt4o Hello`,
+        );
+      }
+      if (query.length > chatgpt4oMaxQueryLength) {
+        return reply(
+          `Your message is too long. Please keep it under ${chatgpt4oMaxQueryLength} characters.`,
+        );
+      }
+      try {
+        if (typeof sock.sendPresenceUpdate === 'function') {
+          try {
+            await sock.sendPresenceUpdate('composing', from);
+          } catch (_) {
+            // Typing indicators are optional; continue with the request.
+          }
+        }
+        let answer = await askXcasperOrFallback(
+          chatgpt4oApiUrl, { prompt: query },
+          'You are ChatGPT-4o, a helpful AI assistant.', query, extra,
+        );
+        if (answer.length > chatgpt4oMaxReplyLength) {
+          answer = `${answer.slice(0, chatgpt4oMaxReplyLength)}\n\n[Response shortened]`;
+        }
+        return await sock.sendMessage(
+          from,
+          {
+            text: answer,
+          },
+          {
+            quoted: msg,
+          },
+        );
+      } catch (error) {
+        console.error('[chatgpt4o] request failed:', error?.message || 'unknown error');
+        return reply('❌ ChatGPT-4o is temporarily unavailable. Please try again later.');
+      }
+    },
+  },
+
+  // ---- .grok ----
+  {
+    name: 'grok',
+    aliases: ['grokai', 'askgrok', 'xai'],
+    description: 'Ask Grok a question',
+    usage: '.grok <your message>',
+    async execute(sock, msg, args, extra) {
+      const query = (Array.isArray(args) ? args : []).join(' ').trim();
+      if (!query) {
+        return extra.reply(
+          `🤖 *Grok AI Chat*\n\n` +
+            `Usage: ${extra.prefix || '.'}grok <your message>\n` +
+            `Example: ${extra.prefix || '.'}grok Hello`,
+        );
+      }
+      if (query.length > grokMaxQueryLength) {
+        return extra.reply(`Please keep your question under ${grokMaxQueryLength} characters.`);
+      }
+      const chatId = extra.from || msg.key?.remoteJid;
+      try {
+        if (chatId && typeof sock.sendPresenceUpdate === 'function') {
+          await sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+        }
+        const reply = await askXcasperOrFallback(
+          grokApiUrl, { query },
+          'You are Grok, a witty helpful AI assistant. Answer directly.',
+          query, extra,
+        );
+        const safeReply =
+          reply.length > grokMaxReplyLength ? `${reply.slice(0, grokMaxReplyLength)}…` : reply;
+        return await sock.sendMessage(
+          chatId,
+          {
+            text: safeReply,
+          },
+          {
+            quoted: msg,
+          },
+        );
+      } catch (error) {
+        console.error('[grok] request failed:', error?.message || 'unknown error');
+        const hint = APIs.junexConfigured && !APIs.junexConfigured()
+          ? '\nOwner: set JUNEX_API_KEY on the bot Panel for Junex AI.'
+          : '';
+        return await extra.reply(`❌ Grok is temporarily unavailable. Please try again later.${hint}`);
+      }
+    },
+  },
+
+  // ---- .huggingface (hf) ----
+  {
+    name: 'huggingface',
+    aliases: ['hf', 'huggingfaceai', 'askhf'],
+    description: 'Chat with the Hugging Face AI service',
+    usage: '.huggingface <your message>',
+    async execute(sock, msg, args, extra) {
+      const from = extra?.from || msg?.key?.remoteJid;
+      const reply =
+        typeof extra?.reply === 'function'
+          ? extra.reply
+          : (text) =>
+              sock.sendMessage(
+                from,
+                {
+                  text,
+                },
+                {
+                  quoted: msg,
+                },
+              );
+      const query = Array.isArray(args) ? args.join(' ').trim() : '';
+      if (!query) {
+        return reply(
+          `🤖 *Hugging Face AI*\n\n` +
+            `Usage: ${extra?.prefix || '.'}huggingface <your message>\n` +
+            `Example: ${extra?.prefix || '.'}huggingface Hello`,
+        );
+      }
+      if (query.length > huggingfaceMaxQueryLength) {
+        return reply(
+          `Please keep your message to ${huggingfaceMaxQueryLength} characters or fewer.`,
+        );
+      }
+      if (typeof sock.sendPresenceUpdate === 'function') {
+        try {
+          await sock.sendPresenceUpdate('composing', from);
+        } catch (_) {}
+      }
+      try {
+        const answer = await askXcasperOrFallback(
+          huggingfaceApiUrl, { prompt: query },
+          'You are a helpful AI assistant.', query, extra,
+        );
+        return reply(answer.slice(0, huggingfaceMaxReplyLength));
+      } catch (error) {
+        console.error('[huggingface] request failed:', error.message || error);
+        return reply('❌ Could not reach the Hugging Face AI service. Please try again later.');
+      }
+    },
+  },
+
+  // ---- .letmegpt (lmg) ----
+  {
+    name: 'letmegpt',
+    aliases: ['lmg', 'letme', 'letmegptai'],
+    description: 'Chat with LetMeGPT AI',
+    usage: '.letmegpt <your message>',
+    async execute(sock, msg, args, extra) {
+      const { from, prefix = '.', reply } = extra;
+      const chatId = from || msg.key?.remoteJid;
+      const query = (args || []).join(' ').trim();
+      if (!query) {
+        return reply(
+          `🤖 *LETMEGPT AI*\n\n` +
+            `Usage: ${prefix}letmegpt <your message>\n` +
+            `Example: ${prefix}letmegpt Hello`,
+        );
+      }
+      if (query.length > MAX_PROMPT_LENGTH) {
+        return reply(`Please keep your message under ${MAX_PROMPT_LENGTH} characters.`);
+      }
+      try {
+        await sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+        const answer = await askXcasperOrFallback(
+          letmegptApiUrl, { prompt: query },
+          'You are LetMeGPT, a helpful AI assistant.', query, extra,
+        );
+        return await sock.sendMessage(
+          chatId,
+          {
+            text: answer.slice(0, 12000),
+          },
+          {
+            quoted: msg,
+          },
+        );
+      } catch (error) {
+        console.error('[letmegpt] request failed:', error.message);
+        return await reply('❌ LetMeGPT is temporarily unavailable. Please try again later.');
+      }
+    },
+  },
+
+  // ---- .openrouter (open) ----
+  {
+    name: 'openrouter',
+    aliases: ['open', 'router', 'openrouterai'],
+    description: 'Chat with Llama 3.1 405B through OpenRouter',
+    usage: '.openrouter <message>',
+    async execute(sock, msg, args, extra) {
+      const { from, reply, prefix } = extra || {};
+      const chatId = from || msg?.key?.remoteJid;
+      const query = Array.isArray(args) ? args.join(' ').trim() : '';
+      if (!query) {
+        return reply(
+          `🤖 *OpenRouter AI*\n\n` +
+            `Usage: ${prefix || '.'}openrouter <your message>\n` +
+            `Model: Llama 3.1 405B`,
+        );
+      }
+      if (query.length > 12000) {
+        return reply('❌ Your message is too long. Please keep it under 12,000 characters.');
+      }
+      const apiKey = process.env.OPENROUTER_API_KEY;
+      if (!apiKey) {
+        return reply(
+          '⚙️ OpenRouter is not configured. Set the OPENROUTER_API_KEY environment variable and try again.',
+        );
+      }
+      if (!chatId || typeof reply !== 'function') return;
+      try {
+        const response = await axios.post(
+          openrouterApiUrl,
+          {
+            model: MODEL,
+            messages: [
+              {
+                role: 'user',
+                content: query,
+              },
+            ],
+            max_tokens: 1024,
+          },
+          {
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            timeout: 60000,
+            maxContentLength: 1024 * 1024,
+            maxBodyLength: 1024 * 1024,
+          },
+        );
+        const answer = response.data?.choices?.[0]?.message?.content;
+        if (typeof answer !== 'string' || !answer.trim()) {
+          return await reply('❌ OpenRouter did not return a response. Please try again later.');
+        }
+        await sock.sendMessage(
+          chatId,
+          {
+            text: answer.trim(),
+          },
+          {
+            quoted: msg,
+          },
+        );
+      } catch (error) {
+        const status = error.response?.status;
+        console.error('[openrouter] request failed:', status || error.code || 'request error');
+        const message =
+          status === 401 || status === 403
+            ? '❌ OpenRouter rejected the configured API key. Check OPENROUTER_API_KEY.'
+            : '❌ Could not get a response from OpenRouter. Please try again later.';
+        await reply(message);
+      }
+    },
+  },
+
+  // ---- .pollinations-image (pimg) ----
+  {
+    name: 'pollinations-image',
+    aliases: ['pimg', 'pollinations', 'pollimage'],
+    description: 'Generate an image from a text prompt using Pollinations AI',
+    usage: '.pollinations-image <image description>',
+    async execute(sock, msg, args, extra) {
+      const chatId = extra?.from || msg?.key?.remoteJid;
+      const reply =
+        extra?.reply ||
+        ((text) =>
+          sock.sendMessage(
+            chatId,
+            {
+              text,
+            },
+            {
+              quoted: msg,
+            },
+          ));
+      const prompt = Array.isArray(args) ? args.join(' ').trim() : '';
+      if (!prompt) {
+        return reply(
+          '🎨 *Pollinations Image Generator*\n\n' +
+            '*Usage:* .pollinations-image <image description>\n' +
+            '*Example:* .pollinations-image a golden lion\n' +
+            '*Model:* Flux',
+        );
+      }
+      if (prompt.length > PROMPT_MAX_LENGTH) {
+        return reply(`Please keep the image prompt to ${PROMPT_MAX_LENGTH} characters or fewer.`);
+      }
+      try {
+        if (typeof sock.sendPresenceUpdate === 'function') {
+          await sock.sendPresenceUpdate('composing', chatId).catch(() => {});
+        }
+        // Junex primary (/api/ai/tools/generate, env JUNEX_API_KEY);
+        // the xcasper provider below stays fallback.
+        let imageUrl = null;
+        if (typeof APIs.junexConfigured === 'function' && APIs.junexConfigured()) {
+          try {
+            const httpGet = typeof extra?.__junexHttpGet === 'function' ? extra.__junexHttpGet : undefined;
+            imageUrl = await APIs.junexImageUrl(prompt, {
+              model: 'flux',
+              ...(httpGet ? { httpGet } : {}),
+            });
+          } catch (err) {
+            console.error('[junex] image primary failed:', err?.message || err);
+          }
+        }
+        if (!imageUrl) {
+          const response = await axios.get(pollinationsImageApiUrl, {
+            params: {
+              prompt,
+              model: 'flux',
+            },
+            timeout: 90000,
+            maxRedirects: 0,
+            maxContentLength: 1024 * 1024,
+          });
+          const data = response.data;
+          if (data?.success === false) throw new Error('Image generation was unsuccessful.');
+          imageUrl = data?.data?.image_url || data?.image_url;
+        }
+        if (typeof imageUrl !== 'string' || !imageUrl) {
+          throw new Error('The image service returned no image URL.');
+        }
+        const { image, contentType } = await fetchImage(imageUrl);
+        await sock.sendMessage(
+          chatId,
+          {
+            image,
+            mimetype: contentType.split(';')[0],
+            caption: `🎨 *Generated Image*\n\n📝 *Prompt:* ${prompt}\n🎨 *Model:* Flux\n🎯 *Source:* Pollinations AI`,
+          },
+          {
+            quoted: msg,
+          },
+        );
+      } catch (error) {
+        console.error('[pollinations-image] generation failed:', error.message || error);
+        return reply('❌ Image generation failed. Please try again later.');
+      }
+    },
+  },
 ];
-
-module.exports.helpers = { ravenn, ravennBinary, resolveImageUrl, resolveAudioUrl, uploadToUguu, cleanResult, react, send };

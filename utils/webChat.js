@@ -180,7 +180,12 @@ const MAX_VOICE_BYTES = 10 * 1024 * 1024;
 function runFfmpeg(args, input) {
     return new Promise((resolve, reject) => {
         let bin = 'ffmpeg';
-        try { bin = require('./ffmpegPath')() || 'ffmpeg'; } catch (_) {}
+        try {
+            const resolveFfmpeg = require('./media/ffmpegPath');
+            bin = (typeof resolveFfmpeg === 'function' ? resolveFfmpeg() : resolveFfmpeg?.getFfmpegPath?.()) || 'ffmpeg';
+        } catch (_) {
+            try { bin = require('./ffmpegPath')() || 'ffmpeg'; } catch (_) {}
+        }
         const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
         const out = [];
         let errText = '';
@@ -886,20 +891,29 @@ function attachChatUI(app, deps) {
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
         const byJid = store?.messages;
         const merged = new Map(); // canonical jid → one chat entry
+        const seenIdsByCanon = new Map(); // canonical jid → Set<msgId> (dedup alias-indexed store buckets)
         if (byJid) {
             for (const [jid, msgs] of byJid) {
                 if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || !msgs || msgs.size === 0) continue;
                 const canon = getJidMap().canonical(jid);
                 const isGroup = jid.endsWith('@g.us');
                 const lastRead = chatStore.getRead(canon);
+                let seenIds = seenIdsByCanon.get(canon);
+                if (!seenIds) {
+                    seenIds = new Set();
+                    seenIdsByCanon.set(canon, seenIds);
+                }
                 let last = null, unread = 0, count = 0;
                 let lastIn = null;
                 for (const m of msgs.values()) {
                     if (!m?.key || m.message?.reactionMessage) continue; // reactions aren't previews
                     if (isSilentRow(m)) continue; // protocol rows are not shown
-                    count++;
+                    const idKey = m.key.id ? String(m.key.id) : null;
                     last = m; // insertion order → last non-reaction is newest
                     if (!m.key.fromMe) lastIn = m;
+                    if (idKey && seenIds.has(idKey)) continue;
+                    if (idKey) seenIds.add(idKey);
+                    count++;
                     if (!m.key.fromMe && msgTs(m) > lastRead) unread++;
                 }
                 if (!last) continue;

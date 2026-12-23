@@ -4,14 +4,17 @@
  * JID Helper Utilities for LID-aware matching.
  *
  * LID ↔ phone mappings are read from and written to SQLite lid_map. Runtime
- * resolution may also learn a mapping from Baileys or group metadata, then
- * persists it immediately for later commands/restarts.
+ * resolution may also learn a mapping from Baileys, message keys, contacts or
+ * group metadata, then persists it immediately for later commands/restarts.
  */
 
 const { jidDecode, jidEncode } = require('@whiskeysockets/baileys');
 const database = require('../database');
+const { envInt: memoryEnvInt, trimMap: trimMemoryMap, registerMemoryCleaner } = require('./runtime/memory');
 
 const lidMappingCache = new Map();
+const LID_CACHE_MAX = memoryEnvInt('JUNE_LID_CACHE_MAX', 5000, { min: 100, max: 100000 });
+registerMemoryCleaner('jidHelper', () => trimMemoryMap(lidMappingCache, Math.floor(LID_CACHE_MAX / 2)));
 
 function jidUser(value) {
   if (!value) return null;
@@ -57,7 +60,10 @@ function getLidMappingValue(user, direction) {
     const value = database.getLidMap(direction, normalizedUser) || null;
     // Only cache hits. A miss must be re-checked later, because the mapping
     // may be learned after this call (group metadata, Baileys, another module).
-    if (value) lidMappingCache.set(key, value);
+    if (value) {
+      lidMappingCache.set(key, value);
+      trimMemoryMap(lidMappingCache, LID_CACHE_MAX);
+    }
     return value;
   } catch (_) {
     // The helper can be imported before database.ready; do not cache a startup
@@ -80,6 +86,7 @@ function rememberLidMapping(lidValue, pnValue) {
 
     lidMappingCache.set(cacheKey('lidToPn', lidUser), pnUser);
     lidMappingCache.set(cacheKey('pnToLid', pnUser), lidUser);
+    trimMemoryMap(lidMappingCache, LID_CACHE_MAX);
     return true;
   } catch (_) {
     return false;
@@ -93,6 +100,67 @@ function rememberParticipantLidMapping(participant) {
   const lid = jidValues.find(isLidJid);
   const pn = participant.phoneNumber || participant.pn || jidValues.find(isPnJid);
   return lid && pn ? rememberLidMapping(lid, pn) : false;
+}
+
+/**
+ * Learn a mapping from a message key. Baileys fills participantAlt /
+ * remoteJidAlt with the phone JID when the sender is a LID (and the reverse).
+ * Call this for every incoming message (attachLidListeners does it for you).
+ */
+function captureLidFromMessage(msg) {
+  const key = msg?.key;
+  if (!key) return false;
+
+  const pairs = [
+    [key.participant, key.participantAlt || key.participantPn],
+    [key.remoteJid, key.remoteJidAlt || key.remotePn],
+  ];
+
+  let learned = false;
+  for (const [a, b] of pairs) {
+    if (!a || !b) continue;
+    const lid = [a, b].find(isLidJid);
+    const pn = [a, b].find(isPnJid);
+    if (lid && pn && rememberLidMapping(lid, pn)) learned = true;
+  }
+  return learned;
+}
+
+/**
+ * Keep the lid_map table filled in the background. Call once after the socket
+ * is created: attachLidListeners(sock).
+ */
+function attachLidListeners(sock) {
+  if (!sock?.ev || sock.__lidListenersAttached) return;
+  sock.__lidListenersAttached = true;
+
+  sock.ev.on('lid-mapping.update', (update) => {
+    try {
+      for (const item of Array.isArray(update) ? update : [update]) {
+        rememberLidMapping(item?.lid, item?.pn || item?.phoneNumber);
+      }
+    } catch (_) {}
+  });
+
+  sock.ev.on('messages.upsert', ({ messages }) => {
+    try { for (const m of messages || []) captureLidFromMessage(m); } catch (_) {}
+  });
+
+  const learnContacts = (contacts) => {
+    try { for (const c of contacts || []) rememberParticipantLidMapping(c); } catch (_) {}
+  };
+  sock.ev.on('contacts.upsert', learnContacts);
+  sock.ev.on('contacts.update', learnContacts);
+
+  const learnGroups = (groups) => {
+    try {
+      for (const g of groups || []) {
+        for (const p of g?.participants || []) rememberParticipantLidMapping(p);
+      }
+    } catch (_) {}
+  };
+  sock.ev.on('groups.upsert', learnGroups);
+  sock.ev.on('groups.update', learnGroups);
 }
 
 /**
@@ -230,37 +298,104 @@ function displayUserTag(jid, groupMetadata) {
   return String(jid).split('@')[0];
 }
 
-async function resolvePhone(sock, jid) {
+// ───────────── LID → phone lookups (each returns a phone string or null) ─────────────
+
+async function lookupLiveStore(sock, lidUser) {
+  try {
+    const store = sock?.signalRepository?.lidMapping;
+    if (!store?.getPNForLID) return null;
+    const pn = await store.getPNForLID(jidEncode(lidUser, 'lid'));
+    const pnUser = jidUser(pn);
+    if (pnUser) {
+      rememberLidMapping(lidUser, pnUser);
+      return pnUser;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function lookupViaGroup(sock, lidUser, groupJid, groupMetadata) {
+  let meta = groupMetadata;
+  if (!Array.isArray(meta?.participants) && groupJid && String(groupJid).endsWith('@g.us')) {
+    try { meta = await sock.groupMetadata(groupJid); } catch (_) { meta = null; }
+  }
+  if (!Array.isArray(meta?.participants)) return null;
+
+  for (const participant of meta.participants) rememberParticipantLidMapping(participant);
+
+  const saved = getLidMappingValue(lidUser, 'lidToPn');
+  if (saved) return saved;
+
+  const match = meta.participants.find(p =>
+    p && typeof p !== 'string' &&
+    [p.id, p.lid, p.userJid].some(value => jidUser(value) === lidUser)
+  );
+  const pn = match && (match.phoneNumber || match.pn);
+  const pnUser = pn ? jidUser(pn) : null;
+  if (pnUser) rememberLidMapping(lidUser, pnUser);
+  return pnUser;
+}
+
+/**
+ * Resolve a JID to a phone number (digits only, no server).
+ *
+ * opts (all optional, they only widen the search):
+ *   alt           phone JID the message already carries (msg.key.participantAlt / remoteJidAlt)
+ *   groupJid      group the message came from; used to read participant phone numbers
+ *   groupMetadata already-fetched metadata for that group
+ */
+async function resolvePhone(sock, jid, opts = {}) {
   if (!jid) return null;
 
-  try {
-    const decoded = jidDecode(jid);
-    if (!decoded?.user) return null;
-    const user = decoded.user.split(':')[0];
-    const server = decoded.server;
-    const isLid = server === 'lid' || server === 'hosted.lid';
-    if (!isLid) return user;
-
-    // Baileys maintains a live LID map while connected. Persist any successful
-    // live answer into SQLite so later commands/restarts do not need a file.
-    try {
-      const lidStore = sock?.signalRepository?.lidMapping;
-      if (lidStore?.getPNForLID) {
-        const pn = await lidStore.getPNForLID(jid);
-        if (pn) {
-          const pnUser = jidUser(pn);
-          if (pnUser) {
-            rememberLidMapping(user, pnUser);
-            return pnUser;
-          }
-        }
-      }
-    } catch (_) {}
-
-    return getLidMappingValue(user, 'lidToPn');
-  } catch (_) {
-    return null;
+  // Bare number with no server part
+  const raw = String(jid);
+  if (!raw.includes('@')) {
+    const digits = raw.split(':')[0].replace(/\D/g, '');
+    return digits.length >= 7 ? digits : null;
   }
+
+  let decoded;
+  try { decoded = jidDecode(raw); } catch (_) { return null; }
+  if (!decoded?.user) return null;
+
+  const user = decoded.user.split(':')[0];
+  if (!isLidJid(raw)) return user;
+
+  // 1. Saved mapping (SQLite / memory)
+  const saved = getLidMappingValue(user, 'lidToPn');
+  if (saved) return saved;
+
+  // 2. Phone JID that came with the message itself
+  if (opts.alt && isPnJid(opts.alt)) {
+    const altUser = jidUser(opts.alt);
+    if (altUser) {
+      rememberLidMapping(user, altUser);
+      return altUser;
+    }
+  }
+
+  // 3. Baileys' live LID store
+  const live = await lookupLiveStore(sock, user);
+  if (live) return live;
+
+  // 4. Group participant list (has phoneNumber for LID-addressed groups)
+  const viaGroup = await lookupViaGroup(sock, user, opts.groupJid, opts.groupMetadata);
+  if (viaGroup) return viaGroup;
+
+  return null;
+}
+
+/** Convenience: resolve the sender of a message using everything it carries. */
+async function resolveSenderPhone(sock, msg) {
+  const key = msg?.key || {};
+  const chatId = key.remoteJid;
+  const isGroup = String(chatId || '').endsWith('@g.us');
+  const sender = isGroup ? key.participant : chatId;
+  const alt = isGroup
+    ? key.participantAlt || key.participantPn
+    : key.remoteJidAlt || key.remotePn;
+
+  return resolvePhone(sock, sender, { alt, groupJid: isGroup ? chatId : null });
 }
 
 async function preloadLidResolution(sock, participants, { maxWaitMs = 12_000, intervalMs = 1_500 } = {}) {
@@ -280,7 +415,9 @@ async function preloadLidResolution(sock, participants, { maxWaitMs = 12_000, in
   const start = Date.now();
   let resolvedCount = 0;
   while (Date.now() - start < maxWaitMs) {
-    const results = await Promise.all(lidParticipants.map(participant => resolvePhone(sock, participant.id || participant)));
+    const results = await Promise.all(lidParticipants.map(participant =>
+      resolvePhone(sock, participant.id || participant, { alt: participant.phoneNumber || participant.pn })
+    ));
     resolvedCount = results.filter(Boolean).length;
     if (resolvedCount === lidParticipants.length) break;
     await new Promise(resolve => setTimeout(resolve, intervalMs));
@@ -297,7 +434,7 @@ async function enrichParticipants(sock, participants, { skipAdmins = true } = {}
   const resolved = await Promise.all(list.map(async participant => {
     rememberParticipantLidMapping(participant);
     let phone = participant.phoneNumber ? jidUser(participant.phoneNumber) : null;
-    if (!phone) phone = await resolvePhone(sock, participant.id);
+    if (!phone) phone = await resolvePhone(sock, participant.id, { alt: participant.phoneNumber || participant.pn });
     return { ...participant, phone, isUnresolvableLid: !phone };
   }));
 
@@ -317,6 +454,8 @@ module.exports = {
   getLidMappingValue,
   rememberLidMapping,
   rememberParticipantLidMapping,
+  captureLidFromMessage,
+  attachLidListeners,
   findParticipant,
   buildComparableIds,
   normalizeJidWithLid,
@@ -324,6 +463,7 @@ module.exports = {
   tryFetchProfilePictureUrl,
   displayUserTag,
   resolvePhone,
+  resolveSenderPhone,
   preloadLidResolution,
   enrichParticipants,
 };

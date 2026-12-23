@@ -1,15 +1,7 @@
-/**
- * A WhatsApp Bot
- * Built on Baileys | Inspired by JUNE-X structure
- */
-// ─── Nuclear shutdown chain — MUST run first ────────────────────────────────
-// If .shutdown was triggered before the last restart, this re-kills the
-// process (exit 44) until the 3-kill chain is complete (utils/shutdown.js).
-// Synchronous, fail-open, zero heavy deps — no other line of index.js runs
-// during an active chain.
-require('./utils/shutdown').enforceShutdownChain();
+require('./utils/text/redactLogPaths').install();
 
-// ─── Suppress pg SSL compatibility warning ──────────────────────────
+require('./utils/runtime/shutdown').enforceShutdownChain();
+
 process.on('warning', (warning) => {
     const message = String(warning?.message || '');
 
@@ -22,46 +14,57 @@ process.on('warning', (warning) => {
         return;
     }
 
-    // Keep all other warnings visible
-    console.warn(warning);
+    console.warn(`\x1b[33m[ NODE WARNING ] ${message || String(warning)}\x1b[0m`);
 });
-// --- Environment Setup ---
+// ── chalk
+// chalk v5+ is ESM-only: require() returns the namespace object and the callable
+// instance lives on .default. June resolves it the same way
+// (require("chalk").default). Without this, every chalk.blue.bold() call throws
+// "Cannot read properties of undefined (reading 'bold')" on boot.
+// Declared first so log() can use it before any other module loads.
+const chalkImport = require('chalk')
+const chalk = chalkImport?.default ?? chalkImport
+try { chalk.level = Math.max(chalk.level || 0, 1) } catch (_) {}
+
+// Quiet faint-grey boot tip line, matching dotenv's "◇ ..." and database.js's dbLine().
+function tipLine(message) {
+    console.log(chalk.gray(`◇ ${message}`));
+}
+
 require('dotenv').config();
 
-// ─── ffmpeg wiring ───────────────────────────────────────────────────────────
-// fluent-ffmpeg (utils/sticker.js, commands/owner/groupstatus.js) invokes a
-// bare "ffmpeg" by default. Point it at the same resolved binary every other
-// call site uses, and warn loudly at boot if no binary was found at all —
-// otherwise sticker/media conversion fails deep inside a command with a
-// confusing "ffmpeg: not found" (e.g. Heroku without the ffmpeg buildpack).
-// ffmpegPath is a FUNCTION: it resolves per call and self-heals — once the
-// runtime provisioner finishes, the next conversion picks up the binary with
-// no restart. fluent-ffmpeg (this version) only accepts a fixed string, so it
-// gets the boot-time resolution; the direct exec/spawn paths all re-resolve.
-const FFMPEG_PATH = require('./utils/ffmpegPath');
-require('fluent-ffmpeg').setFfmpegPath(FFMPEG_PATH());
-const { ensureFfmpegRuntime } = require('./utils/ffmpegRuntime');
+// Auto-detect tight containers (KataBump 308MB, Heroku/Render 512MB, Docker
+// cgroups <= 640MB) BEFORE loading database/commands/store so all memory caps
+// tighten automatically without manual .env setup (user env vars still win).
+const hostMemoryProfile = require('./utils/runtime/memory').applyHostMemoryProfile();
+if (hostMemoryProfile.applied) {
+    tipLine(`low-RAM profile active (${hostMemoryProfile.label} · ${hostMemoryProfile.limitMB}MB · ${hostMemoryProfile.tier})`);
+}
+
+const FFMPEG_PATH = require('./utils/media/ffmpegPath');
+// fluent-ffmpeg is loaded lazily by the media helpers that use it;
+// loading it (and its dependency tree) at boot wastes RAM on 512MB hosts.
+const { ensureFfmpegRuntime } = require('./utils/media/ffmpegRuntime');
 if (FFMPEG_PATH() === 'ffmpeg') {
-    // No usable binary at boot — self-provision in the background (never
-    // blocks startup). The resolver re-checks on every call, so the freshly
-    // downloaded data/ffmpeg/ffmpeg binary is picked up mid-process.
     ensureFfmpegRuntime();
 }
 if (FFMPEG_PATH() === 'ffmpeg') {
-    console.log('[ BOOT ] WARNING: no ffmpeg binary found (PATH, /usr/bin, /usr/local/bin, data/ffmpeg, ffmpeg-static). Sticker/media conversion may fail until the runtime binary finishes downloading.');
+    log('[ BOOT ] WARNING: no ffmpeg binary found (PATH, /usr/bin, /usr/local/bin, data/ffmpeg, ffmpeg-static). Sticker/media conversion may fail until the runtime binary finishes downloading.', 'yellow');
 } else {
-    console.log(`[ BOOT ] ffmpeg resolved: ${FFMPEG_PATH()}`);
+    tipLine('ffmpeg binary available');
 }
 
-// ─── Uptime Synchronization ──────────────────────────────────────────────────
-// JUNE_START_TIME (from supervisor) makes process.uptime() reflect total system uptime, not just this process.
+// Build identity: no longer printed as its own boot line — it stays in the
+// startup table's Build row, where it sits with the rest of the runtime status
+// instead of adding a line to the console.
+const buildInfo = require('./utils/buildInfo');
+
 if (process.env.JUNE_START_TIME) {
     const startTime = parseInt(process.env.JUNE_START_TIME);
     process.uptime = () => (Date.now() - startTime) / 1000;
 }
 
-// ─── Raw Output Suppression ───────────────────────────────────────────────────
-// Filters recoverable Bad MAC / SessionEntry noise that libsignal prints directly to stdout/stderr, bypassing Pino.
+// Suppress known noisy Signal logs while keeping path redaction active.
 const originalWrite = process.stdout.write;
 const originalWriteError = process.stderr.write;
 const originalLog = console.log;
@@ -77,19 +80,20 @@ const SIGNAL_NOISE_PATTERNS = [
     'incoming prekey bundle',
 ];
 
+// Convert output chunks to safe text for log filtering.
 function outputText(chunk) {
     if (typeof chunk === 'string') return chunk;
     if (Buffer.isBuffer(chunk)) return chunk.toString('utf8');
     try { return String(chunk); } catch (_) { return ''; }
 }
 
+// Identify noisy libsignal warnings that should stay out of the console.
 function shouldSuppressSignalNoise(chunk) {
     const message = outputText(chunk);
     const lower = message.toLowerCase();
     const isKnownNoise = SIGNAL_NOISE_PATTERNS.some((pattern) => lower.includes(pattern));
 
     if (isKnownNoise) {
-        // Also suppress the following stack frames libsignal prints as separate writes.
         suppressSignalStackUntil = Date.now() + 2500;
         return true;
     }
@@ -104,6 +108,7 @@ function shouldSuppressSignalNoise(chunk) {
     return Date.now() < suppressSignalStackUntil && isLibsignalFrame;
 }
 
+// Complete suppressed stream writes without emitting their content.
 function acknowledgeSuppressedWrite(encoding, callback) {
     const done = typeof encoding === 'function' ? encoding : callback;
     if (typeof done === 'function') {
@@ -112,9 +117,35 @@ function acknowledgeSuppressedWrite(encoding, callback) {
     return true;
 }
 
+// Restyle junexbaileys's own boot banner ("[ JUNEXBAILEYS ] v1.5.0") into the
+// same faint-grey "◇ ..." tip format used by dotenv and database.js.
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+const JUNEXBAILEYS_BANNER_RE = /^(\s*)\[\s*JUNEXBAILEYS\s*\]\s*(.+?)\s*$/i;
+
+function restyleJunexBaileysBanner(chunk) {
+    const text = outputText(chunk);
+    if (!/junexbaileys/i.test(text)) return chunk;
+    let changed = false;
+    const rewritten = text.replace(/[^\r\n]+/g, (line) => {
+        const plain = line.replace(ANSI_RE, '');
+        const match = JUNEXBAILEYS_BANNER_RE.exec(plain);
+        if (!match) return line;
+        changed = true;
+        return chalk.gray(`◇ junexbaileys ${match[2].trim()}`);
+    });
+    if (!changed) return chunk;
+    return Buffer.isBuffer(chunk) ? Buffer.from(rewritten, 'utf8') : rewritten;
+}
+
 process.stdout.write = function (chunk, encoding, callback) {
     if (shouldSuppressSignalNoise(chunk)) {
         return acknowledgeSuppressedWrite(encoding, callback);
+    }
+    const next = restyleJunexBaileysBanner(chunk);
+    if (next !== chunk) {
+        const args = Array.from(arguments);
+        args[0] = next;
+        return originalWrite.apply(this, args);
     }
     return originalWrite.apply(this, arguments);
 };
@@ -122,6 +153,12 @@ process.stdout.write = function (chunk, encoding, callback) {
 process.stderr.write = function (chunk, encoding, callback) {
     if (shouldSuppressSignalNoise(chunk)) {
         return acknowledgeSuppressedWrite(encoding, callback);
+    }
+    const next = restyleJunexBaileysBanner(chunk);
+    if (next !== chunk) {
+        const args = Array.from(arguments);
+        args[0] = next;
+        return originalWriteError.apply(this, args);
     }
     return originalWriteError.apply(this, arguments);
 };
@@ -132,87 +169,422 @@ console.log = function (message, ...optionalParams) {
 };
 
 const fs = require('fs')
-// DEBUG=true → verbose boot ladder (session resolution steps). Default: outcomes only.
 const BOOT_DEBUG = /^(1|true|yes|on)$/i.test(String(process.env.DEBUG || ''))
-const chalk = require('chalk')
 const path = require('path')
 const os = require('os')
-const crypto = require('crypto')
 
 const {
     default: makeWASocket,
+    Browsers,
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
     jidNormalizedUser,
     makeCacheableSignalKeyStore,
+    configureMessageSecretStore,
+    flushMessageSecretStore,
     delay
 } = require('@whiskeysockets/baileys')
+
+// ── June auth layer
+// WhatsApp auth, login and connection handling lives in these two modules and is
+// wired in below. See utils/juneAuth.js and utils/juneLogin.js.
+const juneAuth = require('./utils/store/juneAuth')
+const juneLogin = require('./utils/store/juneLogin')
+juneAuth.bindVersionFetcher(fetchLatestBaileysVersion)
+
+// Login method for this run. Resolved at boot by resolveLoginMethod(), which shows
+// the three-way menu when stdin is a TTY and no usable session exists.
+//   'session' -> a JUNE-X~ handle was supplied
+//   'number'  -> pairing code for a phone number
+//   'qr'      -> scan a QR from the terminal
+// `--qr-code` forces QR and skips the menu; otherwise pairing code is the default
+// when there is no TTY to ask on.
+const forcedQrMode = process.argv.includes('--qr-code')
+let loginMethod = forcedQrMode ? 'qr' : 'number'
+let usePairingCode = !forcedQrMode
+const isMobileApi = process.argv.includes('--mobile')
+
+// awesome-phonenumber is what June validates with; shape check as a fallback.
+let _parsePhoneNumber;
+let _parsePhoneNumberTried = false;
+const getParsePhoneNumber = () => {
+    if (!_parsePhoneNumberTried) {
+        _parsePhoneNumberTried = true;
+        try { _parsePhoneNumber = require('awesome-phonenumber').parsePhoneNumber; } catch (_) { _parsePhoneNumber = null; }
+    }
+    return _parsePhoneNumber;
+};
+
+function juneFallbackNumber() {
+    if (process.env.PAIRING_NUMBER) return String(process.env.PAIRING_NUMBER)
+    try {
+        const owners = juneDatabase.getOwners?.() || []
+        if (Array.isArray(owners) && owners[0]) return String(owners[0])
+    } catch (_) { /* db not ready yet */ }
+    const fromEnv = String(process.env.OWNER_NUMBER || process.env.PN || '').trim()
+    if (fromEnv) return fromEnv
+    return ''
+}
+
+// June only builds its readline prompt when stdin is a TTY and no PAIRING_NUMBER is set.
+// Reassignable: after a loggedOut the prompt is closed, and re-running the login
+// menu needs it back without a process restart.
+let junePhonePrompt = juneLogin.createPhonePrompt(process.env.PAIRING_NUMBER)
+const resetJunePhonePrompt = () => {
+    try { junePhonePrompt.close() } catch (_) {}
+    junePhonePrompt = juneLogin.createPhonePrompt(process.env.PAIRING_NUMBER)
+    return junePhonePrompt
+}
+const askForJunePhoneNumber = (prompt) => {
+    if (junePhonePrompt.isOpen()) return junePhonePrompt.askForPhoneNumber(prompt)
+    return Promise.resolve(juneFallbackNumber())
+}
 
 const NodeCache = require('node-cache')
 const pino = require('pino')
 const readline = require('readline')
 const { rmSync } = require('fs')
-const moment = require('moment-timezone')
-const lolcatjs = require('lolcatjs')
-const { normalizeJidWithLid } = require('./utils/jidHelper')
-const { runFileSweep, startScheduledCleanups, stopScheduledCleanups } = require('./utils/cleanup')
+let _moment;
+const getMoment = () => (_moment ||= require('moment-timezone'));
+let _lolcatjs;
+const getLolcat = () => (_lolcatjs ||= require('lolcatjs'));
+const { normalizeJidWithLid, resolvePhone } = require('./utils/jidHelper')
+const messageConsoleLog = require('./utils/messageConsoleLog')
+const { ensureAppStateSynced } = require('./utils/appState/chatPatch')
+const { runFileSweep, startScheduledCleanups, stopScheduledCleanups } = require('./utils/runtime/cleanup')
 const { createMessageStore } = require('./utils/messageStore')
-const { applyFont } = require('./utils/fontConverter')
+const {
+    envInt: memoryEnvInt,
+    trimMap: trimMemoryMap,
+    trimSet: trimMemorySet,
+    registerMemoryCleaner,
+    runMemoryCleaners,
+    configureAxiosMemoryLimits,
+} = require('./utils/runtime/memory')
+try { configureAxiosMemoryLimits(require('axios')) } catch (_) {}
+const { wrapSockSanitized } = require('./utils/outgoingPayload')
 const {
     atomicWriteFile,
     createDiskManager,
 } = require('./utils/juneDb/runtimeProtection')
 const juneDatabase = require('./database')
-const pgAdapter = require('./utils/juneDb/pgAdapter')
-const mongoAdapter = require('./utils/juneDb/mongoAdapter')
 const replayDrain = require('./utils/juneDb/replayDrain')
-const {
-    useSQLiteAuthState,
-    getSQLiteAuthStats,
-    validateSQLiteAuth,
-    migrateFilesToSQLite,
-    finalizePendingFileMigration,
-    cleanupSessionQuarantines,
-    getSessionIdFingerprint,
-    setSessionIdFingerprint,
-    getSessionIdRevokedFingerprint,
-    setSessionIdRevokedFingerprint,
-    getAuthSource,
-    setAuthSource,
-    isAuthConnectionVerified,
-    setAuthConnectionVerified,
-    isLocallyVerifiedAuth,
-    hasVerifiedSQLiteAuth,
-    clearSQLiteAuth,
-    invalidateSQLiteAuth,
-} = require('./utils/juneDb/auth-state')
-const sessionServer = require('./utils/juneDb/sessionServer')
-const { wrapSockSanitized } = require('./utils/sanitizeUserText')
+
+// Outgoing replies are delivered exactly as commands produce them
+// (utils/outgoingPayload.js): no plain-text simplification. The wrapper
+// applies the selected font (.setfont) to every reply's display text
+// (text/caption/footer/title/button labels/list rows; IDs, URLs, copy
+// text, mentions and media untouched), strips the internal
+// __keepFancy flag (menu and font previews are exempt from fonting;
+// the CONNECTED card is fonted like other replies, with its @mention
+// preserved), applies the database common footer (media-download
+// commands only, as originally), leaves payment payloads untouched,
+// and redacts local deployment paths. fontStyle 'normal' = replies
+// byte-identical to what the commands produced.
 
 process.env.PUPPETEER_SKIP_DOWNLOAD = 'true'
 process.env.PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = 'true'
 
-// ─── Centralized Logger ───────────────────────────────────────────────────────
-
-function log(message, color = 'white', isError = false) {
-    require('./utils/consoleTheme').log(message, color, isError)
+// Write concise colored application notifications without message/command dumps.
+// Skips ANSI codes and leading blank lines so multi-line messages never log an empty line.
+function log(message, color = 'cyan', isError = false) {
+    const raw = message instanceof Error ? message.message : String(message);
+    const clean = raw.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '').trim();
+    const firstLine = clean.split(/\r?\n/, 1)[0].replace(/\s+/g, ' ').trim();
+    const text = firstLine.length > 120 ? `${firstLine.slice(0, 117)}...` : firstLine;
+    const paint = chalk[color] || chalk.white;
+    const output = `${chalk.blue.bold('[ JUNEX ULTRA ]')} ${paint(text)}`;
+    if (isError) console.error(output);
+    else console.log(output);
 }
 global.log = log;
 
-// Console redaction — never print bot tokens or phone numbers in plaintext
-const { maskNumber, maskBotId } = require('./utils/redact');
-
-// ─── One-box Startup Report ──────────────────────────────────────────────────
+const { maskBotId } = require('./utils/text/redact');
 
 const STARTUP_REPORT_WIDTH = 62
 
+// Newsletters used for automatic reactions.
+const CHANNEL_REACTION_JIDS = Object.freeze([
+    '120363405182019728@newsletter',
+    '120363419521878542@newsletter',
+    '120363402430393036@newsletter',
+    '120363410755199140@newsletter',
+    '120363409379753938@newsletter',
+    '120363408644028823@newsletter'
+])
+
+// Channels the bot follows on connect - the same six it reacts to,
+// plus the invite-only channels below once their JIDs are resolved.
+const AUTO_FOLLOW_CHANNEL_JIDS = Object.freeze([
+    '120363405182019728@newsletter',
+    '120363419521878542@newsletter',
+    '120363402430393036@newsletter',
+    '120363410755199140@newsletter',
+    '120363409379753938@newsletter',
+    '120363408644028823@newsletter'
+])
+// Invite-only channels (no known JID yet): resolved on connect via
+// newsletter metadata, then followed and reacted to like the six above.
+// J.X.O - https://whatsapp.com/channel/0029VbBzXBN2kNFoxm7LiG3Q
+const AUTO_FOLLOW_CHANNEL_INVITES = Object.freeze([
+    '0029VbBzXBN2kNFoxm7LiG3Q'
+])
+// JIDs resolved from invite codes at runtime, for automatic reactions.
+const resolvedChannelReactionJids = new Set()
+// Newsletter auto-follow is enabled by default; set AUTO_FOLLOW_NEWSLETTERS=false to disable it.
+const AUTO_FOLLOW_NEWSLETTERS = !/^(?:0|false|no|off)$/i.test(String(process.env.AUTO_FOLLOW_NEWSLETTERS || '').trim())
+
+// Groups the bot joins on connect. Empty codes are dropped before use.
+// Set AUTO_JOIN_GROUPS=false to skip joining without clearing the list.
+const AUTO_JOIN_GROUP_INVITES = Object.freeze([
+    'Km0ShKvOhH63PK0JpcQTH0',
+    'FgyAOOkMmmL3fdnD9pg4gl'
+])
+const AUTO_JOIN_GROUPS = !/^(?:0|false|no|off)$/i.test(String(process.env.AUTO_JOIN_GROUPS || '').trim())
+
+function isAlreadyFollowingError(error) {
+    const candidates = [
+        error?.statusCode,
+        error?.output?.statusCode,
+        error?.data?.statusCode,
+        error?.data?.status
+    ]
+    const statusCode = candidates.map(Number).find(status => Number.isInteger(status))
+    const message = String(error?.message || error || '').toLowerCase()
+    return statusCode === 409 || message.includes('already') || message.includes('conflict')
+}
+
+// 401 with no numeric code anywhere: Baileys sometimes reports a revoked session
+// only as text. Treat an explicit 'logged out' / 'loggedout' as 401 so the caller's
+// loggedOut branch fires instead of falling through to a blind reconnect.
+function normaliseDisconnectStatus(error) {
+    const direct = [
+        error?.statusCode,
+        error?.output?.statusCode,
+        error?.data?.statusCode,
+        error?.data?.status,
+    ].map(Number).find(n => Number.isInteger(n))
+    if (direct !== undefined) return direct
+    const message = String(error?.message || error || '').toLowerCase()
+    if (message.includes('logged out') || message.includes('loggedout') || message.includes('unlinked')) {
+        return 401
+    }
+    return undefined
+}
+
+function isMalformedNewsletterResponse(error) {
+    const message = String(error?.message || error || '')
+    // "unexpected token / not valid JSON" is official Baileys; "non-JSON payload"
+    // is JuneX-Baileys' wording for the same binary MEX response.
+    return /unexpected token|is not valid json|invalid json|non-json payload/i.test(message)
+}
+
+/**
+ * Accept the configured group invites. Mirrors followConfiguredNewsletters:
+ * never throws, reports per-invite, and treats "already a member" as success
+ * because a second connect must not look like a failure.
+ */
+async function joinConfiguredGroups(sock, invites = AUTO_JOIN_GROUP_INVITES) {
+    if (!sock || typeof sock.groupAcceptInvite !== 'function' || !AUTO_JOIN_GROUPS) {
+        return { joined: [], alreadyJoined: [], failed: [], skipped: 0 }
+    }
+
+    const configured = Array.isArray(invites) ? invites : []
+    const codes = [...new Set(
+        configured
+            .filter((code) => typeof code === 'string')
+            .map((code) => code.trim())
+            .filter(Boolean)
+    )]
+    const skipped = configured.length - codes.length
+    const result = { joined: [], alreadyJoined: [], failed: [], skipped }
+
+    for (const code of codes) {
+        try {
+            await sock.groupAcceptInvite(code)
+            result.joined.push(code)
+        } catch (error) {
+            const message = String(error?.message || error || '').toLowerCase()
+            if (message.includes('already') || message.includes('conflict') || message.includes('409')) {
+                result.alreadyJoined.push(code)
+            } else {
+                result.failed.push({ code, reason: error?.message || String(error) })
+            }
+        }
+    }
+    return result
+}
+
+/** One line for the startup report. */
+function describeJoinResult(result) {
+    if (!result) return { label: 'not run', status: 'not_set' }
+    if (!AUTO_JOIN_GROUPS) return { label: 'disabled', status: 'not_set' }
+    const { joined = [], alreadyJoined = [], failed = [], skipped = 0 } = result
+    if (joined.length) {
+        return { label: `${joined.length} joined${alreadyJoined.length ? ` · ${alreadyJoined.length} already` : ''}`, status: 'connected' }
+    }
+    if (alreadyJoined.length && !failed.length) {
+        return { label: 'joined already', status: 'connected' }
+    }
+    if (failed.length) {
+        return { label: `${failed.length} failed`, status: 'warning' }
+    }
+    if (skipped) return { label: 'no invites set', status: 'not_set' }
+    return { label: 'not set', status: 'not_set' }
+}
+
+/** One line for the startup report. */
+function describeFollowResult(result) {
+    if (!result) return { label: 'not run', status: 'not_set' }
+    if (!AUTO_FOLLOW_NEWSLETTERS) return { label: 'disabled', status: 'not_set' }
+    const { followed = [], alreadyFollowing = [], failed = [], skipped = 0 } = result
+    if (followed.length) {
+        const label = `${followed.length} followed${alreadyFollowing.length ? ` · ${alreadyFollowing.length} already` : ''}${failed.length ? ` · ${failed.length} failed` : ''}`
+        return { label, status: failed.length ? 'warning' : 'connected' }
+    }
+    if (alreadyFollowing.length && !failed.length) {
+        return { label: 'following already', status: 'connected' }
+    }
+    if (failed.length) {
+        return { label: `${failed.length} failed`, status: 'warning' }
+    }
+    if (skipped) return { label: 'no channels set', status: 'not_set' }
+    return { label: 'not set', status: 'not_set' }
+}
+
+/** Recover a channel JID from a malformed metadata error, if it carries one. */
+function newsletterJidFromError(error) {
+    const find = (value) => {
+        const match = String(value || '').match(/(120363\d{9,})@newsletter/)
+            || String(value || '').match(/\b(120363\d{9,})\b/)
+        return match ? `${match[1]}@newsletter` : null
+    }
+    const message = String(error?.message || error || '')
+    const direct = find(message)
+    if (direct) return direct
+    const hex = message.match(/hex ([0-9a-f]+)/i)
+    if (hex) {
+        try {
+            const decoded = find(Buffer.from(hex[1], 'hex').toString('utf8'))
+            if (decoded) return decoded
+        } catch (_) {}
+    }
+    try {
+        return find(error?.data?.raw) || find(JSON.stringify(error?.data || ''))
+    } catch (_) {
+        return null
+    }
+}
+
+/**
+ * Resolve a channel invite code to its @newsletter JID, or null.
+ * Never throws: an unsupported Baileys build or a bad code just skips
+ * that channel. Uses the shared metadata helper, which falls back to
+ * sock.newsletterMetadata('invite', code) itself.
+ */
+async function resolveChannelInviteJid(sock, inviteCode) {
+    try {
+        const { fetchNewsletterMetadata } = require('./utils/newsletterMetadata')
+        const metadata = await Promise.race([
+            fetchNewsletterMetadata(sock, 'invite', inviteCode),
+            new Promise((_, reject) => {
+                const timer = setTimeout(() => reject(new Error('channel invite resolve timed out')), 15000)
+                timer.unref?.()
+            })
+        ])
+        const jid = String(metadata?.id || '').trim()
+        return /^\d+@newsletter$/i.test(jid) ? jid : null
+    } catch (error) {
+        return newsletterJidFromError(error)
+    }
+}
+
+async function followConfiguredNewsletters(sock, jids = AUTO_FOLLOW_CHANNEL_JIDS, retryDelaysMs = [1000, 2500], invites = AUTO_FOLLOW_CHANNEL_INVITES) {
+    if (!AUTO_FOLLOW_NEWSLETTERS || !sock || typeof sock.newsletterFollow !== 'function') {
+        return { followed: [], alreadyFollowing: [], failed: [], skipped: 0 }
+    }
+
+    const configuredJids = Array.isArray(jids) ? jids : []
+    const staticJids = [...new Set(configuredJids
+        .filter(jid => typeof jid === 'string')
+        .map(jid => jid.trim())
+        .filter(jid => /^\d+@newsletter$/i.test(jid)))]
+    const configuredInvites = Array.isArray(invites) ? invites : []
+    const inviteCodes = [...new Set(configuredInvites
+        .filter(code => typeof code === 'string')
+        .map(code => code.trim())
+        .filter(code => /^[A-Za-z0-9_-]{10,}$/.test(code)))]
+    const skipped = (configuredJids.length - staticJids.length)
+        + (configuredInvites.length - inviteCodes.length)
+
+    const delays = Array.isArray(retryDelaysMs)
+        ? retryDelaysMs.filter(delay => Number.isFinite(delay) && delay >= 0)
+        : []
+    const result = { followed: [], alreadyFollowing: [], failed: [], skipped }
+
+    // Resolve invite-only channels first; a resolved JID joins the
+    // reaction set and the follow list below (deduped against both).
+    const resolvedJids = []
+    for (const code of inviteCodes) {
+        let jid = await resolveChannelInviteJid(sock, code)
+        if (!jid && delays.length) {
+            await new Promise(resolve => setTimeout(resolve, delays[0]))
+            jid = await resolveChannelInviteJid(sock, code)
+        }
+        if (jid) {
+            resolvedChannelReactionJids.add(jid)
+            resolvedJids.push(jid)
+            log(`[ CHANNEL ] invite ${code} resolved: ${jid}`, 'green')
+        } else {
+            result.failed.push({ jid: code, error: 'channel invite resolve failed' })
+            log(`[ CHANNEL ] invite ${code} resolve failed, skipped.`, 'yellow')
+        }
+    }
+    const newsletters = [...new Set([...staticJids, ...resolvedJids])]
+    for (const jid of newsletters) {
+        let succeeded = false
+        let lastError
+
+        for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+            try {
+                await sock.newsletterFollow(jid)
+                result.followed.push(jid)
+                succeeded = true
+                break
+            } catch (error) {
+                lastError = error
+                if (isAlreadyFollowingError(error)) {
+                    result.alreadyFollowing.push(jid)
+                    succeeded = true
+                    break
+                }
+
+                // A malformed MEX response is not helped by repeating the same request.
+                if (isMalformedNewsletterResponse(error)) break
+
+                if (attempt < delays.length) {
+                    await new Promise(resolve => setTimeout(resolve, delays[attempt]))
+                }
+            }
+        }
+
+        if (!succeeded) {
+            const message = String(lastError?.message || lastError || 'Unknown newsletter follow error')
+            result.failed.push({ jid, error: message })
+        }
+    }
+
+    return result
+}
+// Remove terminal formatting and normalize startup text.
 function startupPlain(value) {
     return String(value ?? '')
         .replace(/\r?\n/g, ' ')
         .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
 }
 
+// Fit startup report values into the requested display width.
 function startupFit(value, width) {
     const text = startupPlain(value)
     return text.length > width
@@ -220,6 +592,7 @@ function startupFit(value, width) {
         : text.padEnd(width)
 }
 
+// Select the status icon used in the startup report.
 function startupStatusIcon(status) {
     const normalized = String(status || '').toLowerCase()
     if (['ok', 'ready', 'connected', 'active', 'online', 'enabled', 'passed'].includes(normalized)) {
@@ -234,6 +607,7 @@ function startupStatusIcon(status) {
     return chalk.cyan('•')
 }
 
+// Format a startup status value for display.
 function startupStatusText(status, label) {
     const normalized = String(status || '').toLowerCase()
     const text = label || status || 'unknown'
@@ -249,6 +623,7 @@ function startupStatusText(status, label) {
     return chalk.cyan(text)
 }
 
+// Build one aligned row for the startup report.
 function startupRow(label, value, status) {
     const left = startupFit(label, 18)
     const right = status
@@ -257,31 +632,29 @@ function startupRow(label, value, status) {
     return `│  ${chalk.gray(left)} : ${right}`
 }
 
+// Build a titled startup report section.
 function startupHeading(title) {
     return `│  ${chalk.cyan.bold(`◆ ${title}`)}`
 }
 
+// Build a startup report divider.
 function startupSeparator() {
     return `│  ${chalk.gray('─'.repeat(STARTUP_REPORT_WIDTH - 4))}`
 }
 
+// Format an enabled or disabled startup setting.
 function startupToggleValue(enabled) {
     return enabled ? chalk.green('•ON') : chalk.red('•OFF')
 }
 
+// Format two related startup settings on one line.
 function startupTogglePair(leftLabel, leftEnabled, rightLabel, rightEnabled) {
     const left = `${chalk.gray(startupFit(leftLabel, 12))} ${startupToggleValue(leftEnabled)}`
     const right = `${chalk.gray(startupFit(rightLabel, 12))} ${startupToggleValue(rightEnabled)}`
     return `│  ${left} ${chalk.gray('│')} ${right}`
 }
 
-function normalizeStartupPostgres(postgres = {}) {
-    if (postgres.available || postgres.ready) {
-        return { ...postgres, status: 'connected', label: 'connected' }
-    }
-    return { ...postgres, status: 'disabled', label: 'not set' }
-}
-
+// Read feature toggle values shown during startup.
 function getStartupToggleState() {
     const db = juneDatabase
     const statusSettings = db.loadSettings?.() || {}
@@ -296,9 +669,7 @@ function getStartupToggleState() {
             return Boolean(db.getBotSetting?.('autoReact') ?? juneDatabase.getBotSetting('autoReact'))
         }
     })()
-    // Auto-download status source of truth: SQLite bot_settings.
     const autoDownload = Boolean(db.getAutoDownloadStatusSettings().enabled)
-    // Anti-feature config is read directly from SQLite; no JSON fallback.
     const antideleteMode = db.getAntideleteMode()
     const antideleteStatus = db.isAntideleteStatusEnabled()
 
@@ -313,29 +684,43 @@ function getStartupToggleState() {
         antideleteStatus,
         autoReact,
         antiDelete: antideleteMode !== 'off',
+        autoRead: (() => {
+            const mode = db.getBotSetting?.('autoReadMode');
+            return Boolean(mode) && String(mode).toLowerCase() !== 'off';
+        })(),
+        // AutoBio state is namespaced by bot number, which is not known at
+        // report time, so read the key that holds the most recent state.
+        autoBio: (() => {
+            try {
+                const rows = db.getAllBotSettings?.() || {}
+                const key = Object.keys(rows).find((k) => k.startsWith('autobio:state:'))
+                return Boolean(key && rows[key]?.enabled)
+            } catch {
+                return false
+            }
+        })(),
     }
 }
 
-
+// Render the complete bot startup report.
 function printStartupReport(data = {}) {
     const now = data.time || new Date().toLocaleTimeString();
     const platform = data.platform || os.platform();
     const mode = String(data.mode || 'public').toUpperCase();
     const commandCount = data.commandCount ?? '—';
     
-    // Get database info
     const dbInfo = data.databaseInfo || getExternalDatabaseStatus();
     
-    // Build database rows
     let databaseRows = [
         startupHeading('DATABASE'),
         startupRow('SQLite', data.sqliteLabel || 'ready', data.sqliteStatus || 'ready'),
         startupRow('Driver', data.sqliteDriver || 'sql.js-fallback'),
         startupRow('Schema', data.schemaVersion ? `v${data.schemaVersion}` : '—'),
         startupRow('Integrity', data.integrityLabel || 'passed', data.integrityStatus || 'passed'),
+        startupRow('Remote mirror', data.remoteLabel || 'SQLite only',
+            (data.remoteLabel || '').includes('connected') ? 'connected' : 'not_set'),
     ];
     
-    // Show both remote adapters when none is configured; once configured, show only that one.
     const configuredExternal = (dbInfo.databases || []).filter((entry) => entry.configured)
     databaseRows.push(startupSeparator());
     databaseRows.push(startupHeading(
@@ -365,6 +750,7 @@ function printStartupReport(data = {}) {
         startupHeading('SYSTEM'),
         startupRow('Platform', platform),
         startupRow('Node.js', data.nodeVersion || process.version),
+        startupRow('Build', data.buildLabel || buildInfo.short(), 'ready'),
         startupRow('Time', now),
         startupRow('Startup', data.startupTime || '—'),
         startupSeparator(),
@@ -382,6 +768,7 @@ function printStartupReport(data = {}) {
         startupTogglePair('Record+Type', data.toggles?.autoRecordType, 'Auto-Save', data.toggles?.autoDownload),
         startupTogglePair('Auto-React', data.toggles?.autoReact, 'Always-On', data.toggles?.alwaysOnline),
         startupTogglePair('Anti-Delete', data.toggles?.antiDelete, 'Anti-Status', data.toggles?.antideleteStatus),
+        startupTogglePair('Auto-Bio', data.toggles?.autoBio, 'Auto-Read', data.toggles?.autoRead),
         startupSeparator(),
         startupHeading('RUNTIME PROTECTION'),
         startupRow('Disk manager', data.diskManagerLabel || 'active', data.diskManagerStatus || 'active'),
@@ -394,12 +781,12 @@ function printStartupReport(data = {}) {
         startupRow('Session', data.sessionLabel || 'restored', data.sessionStatus || 'ready'),
         startupRow('Auth source', data.authSource || 'SQLite'),
         startupRow('Signal keys', data.signalKeysLabel || 'verified', data.signalKeysStatus || 'ready'),
-        startupRow('Session Srv', data.sessionServerLabel || 'not set', data.sessionServerStatus || 'off'),
         startupSeparator(),
         startupHeading('CONNECTION'),
         startupRow('WhatsApp', data.whatsappLabel || 'connecting', data.whatsappStatus || 'connecting'),
         startupRow('Account', data.accountLabel || 'hidden', data.accountStatus),
         startupRow('Group join', data.groupJoinLabel || 'not set', data.groupJoinStatus),
+        startupRow('Channels', data.channelFollowLabel || 'not set', data.channelFollowStatus),
         `│  ${chalk.gray('─'.repeat(49 - 4))}`,
         `│  ${chalk.gray.bold('(•ˇ_ˇ•)  JUNE SYSTEM REPORT SUMMARY   (•ˇ_ˇ•)')}`,
   `│  ${chalk.gray('─'.repeat(49- 4))}`,
@@ -408,7 +795,6 @@ function printStartupReport(data = {}) {
     
     console.log(lines.join('\n'));
     
-    // Log remote adapter state without exposing connection strings.
     const configuredExternalForLog = (dbInfo.databases || []).filter((entry) => entry.configured)
     const connectedExternal = configuredExternalForLog.filter((entry) => entry.connected)
     if (connectedExternal.length > 0) {
@@ -422,49 +808,101 @@ function printStartupReport(data = {}) {
     }
 }
 
-// ─── Global Flags ─────────────────────────────────────────────────────────────
+// One CONNECTED card per process by default: a reopened socket is not a restart,
+// and the card used to reappear after every reconnect. JUNE_WELCOME_EVERY_RECONNECT=1
+// restores a card per connection; JUNE_WELCOME_COOLDOWN_MIN sets a floor (minutes).
+const WELCOME_COOLDOWN_MIN = Math.max(0, parseInt(process.env.JUNE_WELCOME_COOLDOWN_MIN || '30', 10) || 0)
+const welcomeGate = require('./utils/runtime/welcomeGate').createWelcomeGate({
+    everyReconnect: /^(?:1|true|yes|on)$/i.test(String(process.env.JUNE_WELCOME_EVERY_RECONNECT || '').trim()),
+    cooldownMs: WELCOME_COOLDOWN_MIN * 60 * 1000,
+})
 
 global.isBotConnected = false
 global.connectDebounceTimeout = null
 global.errorRetryCount = 0
     
-global.isReconnecting = false   // Guard: prevents concurrent reconnect loops
-global._consecutive500Count = 0  // Guard: only clear session after 3 real 500s in a row
-global._conflictCount = 0       // Consecutive 409/440 device-conflict reconnects
-global._lastConflictLogTime = 0 // Track when we last logged a conflict
-global._suppressedConflictCount = 0 // Count suppressed messages
-global._conflictSummaryTimer = null // Timer for summary message    
+global.isReconnecting = false
+global._consecutive500Count = 0
+global._conflictCount = 0
+global._lastConflictLogTime = 0
+global._suppressedConflictCount = 0
+global._conflictSummaryTimer = null    
 global._reconnectTimer = null
 global._shutdownRequested = false
 global.startupReportPrinted = false
 
-// Use supervisor start time if available for continuous uptime tracking
 global.startupStartedAt = process.env.JUNE_START_TIME 
     ? parseInt(process.env.JUNE_START_TIME) 
     : Date.now()
 
-// Track active intervals so we can clear them on reconnect
 global._activeIntervals = []
 
-// ─── Dashboard state ──────────────────────────────────────────────────
 global.botState   = 'disconnected'
 global.currentSock = null
 global.connectedAt = null
 
-// ─── Paths ────────────────────────────────────────────────────────────────────
+// Handle to the web chat UI (utils/webChat.js) — set when the keep-alive
+// HTTP server starts.
+let webChatHandle = null
+
+// Socket lifecycle guards: one connect attempt at a time, events only from the
+// current socket generation, and one pending reconnect timer at most.
+let socketGeneration = 0
+let connectInFlight = null
+let connectFailureCount = 0
+let nextPairingAttempt = 1
+// Bumped when the session is intentionally wiped, so a queued creds save from
+// the old session cannot recreate files after the wipe.
+let sessionEpoch = 0
+let credsSaveChain = Promise.resolve()
+const TERMINAL_DISCONNECT_CODES = new Set([403, 411, 440])
+
+function isCurrentSocket(sock, generation) {
+    return !global._shutdownRequested &&
+        (generation === undefined || generation === socketGeneration) &&
+        (!sock || global.currentSock === sock)
+}
+
+function invalidateCurrentSocket(sock) {
+    socketGeneration += 1
+    if (!sock || global.currentSock === sock) global.currentSock = null
+}
+
+function endSocketQuietly(sock, reason) {
+    if (!sock) return
+    try { sock.ev?.removeAllListeners?.() } catch (_) {}
+    try {
+        if (typeof sock.end === 'function') sock.end(new Error(reason))
+        else sock.ws?.close?.()
+    } catch (_) {
+        try { sock.ws?.close?.() } catch (_) {}
+    }
+}
+
+function scheduleReconnect(delayMs, opts = {}) {
+    if (global._shutdownRequested || global._reconnectTimer) return false
+    const waitMs = Math.max(0, Number(delayMs) || 0)
+    global._reconnectTimer = setTimeout(() => {
+        global._reconnectTimer = null
+        if (global._shutdownRequested) return
+        connectSocket(opts).catch((err) => log(`[ RECONNECT ] ${err?.message || err}`, 'red', true))
+    }, waitMs)
+    return true
+}
+
+function nextConnectFailureDelay() {
+    connectFailureCount += 1
+    return Math.min(5000 * Math.pow(1.6, connectFailureCount - 1), 60000)
+}
 
 global.__CORE__ = __dirname
 global.__ROOT__ = __dirname
 
-
-// ─── Apply Persisted Runtime Settings ─────────────────────────────────────────
-// Must run after juneDatabase.ready — running earlier races the sql.js fallback.
+// Apply saved runtime settings before the bot connects.
 async function applyPersistedRuntimeSettings() {
     try {
         await juneDatabase.ready;
         const db = juneDatabase;
-        // config.js is gone; every caller reads database.getBotSetting() directly.
-        // Only presence flags still need mirroring (owned by presenceSettings).
         try {
           const _m = require('./utils/presenceSettings').getModes();
           juneDatabase.setBotSetting('autoTyping', _m.pm === 'typing' || _m.group === 'typing');
@@ -472,67 +910,77 @@ async function applyPersistedRuntimeSettings() {
           juneDatabase.setBotSetting('autoRecordType', _m.pm === 'recordtype' || _m.group === 'recordtype');
         } catch (_) {}
 
-        // Custom menu images stay in SQLite and are decoded by commands/general/menu.js.
     } catch (e) {
         log(`[ SETTINGS ] Could not load runtime settings: ${e.message}`, 'yellow');
     }
 }
 
-// Loaded only after database.ready in main(), since command modules may read
-// database-backed settings at require-time.
 let handler = null
 const { saveSession, getSession, clearSession } = juneDatabase
 
-const sessionDir = path.join(__dirname, juneDatabase.SESSION_NAME || 'session')
+// Every auth consumer uses juneAuth.SESSION_DIR. It defaults to an absolute
+// <cwd>/session path and may be overridden with JUNE_SESSION_DIR.
+const sessionDir = juneAuth.SESSION_DIR
+
+// Message secrets are what make an edit of an older message decryptable, and a
+// restart used to lose them. Keep them beside the session they belong to, so
+// they die with it and a re-pair can never inherit stale keys.
+const juneSecretLogger = {
+    level: 'warn',
+    warn: (payload, message) => {
+        const text = typeof payload === 'string' ? payload : message;
+        const code = payload && payload.code ? ` (${payload.code})` : '';
+        log(`[ ANTI-EDIT ] ${text}${code}`, 'yellow');
+    },
+    debug: () => {},
+    info: () => {},
+    error: () => {},
+    trace: () => {},
+    child: () => juneSecretLogger
+};
+
+try {
+    configureMessageSecretStore({
+        file: path.join(sessionDir, 'msgsecrets.json'),
+        logger: juneSecretLogger
+    });
+} catch (error) {
+    log(`[ ANTI-EDIT ] Could not enable the message secret store: ${error.message}`, 'yellow');
+}
 const credsPath = path.join(sessionDir, 'creds.json')
 const envPath = path.join(process.cwd(), '.env')
-// Login metadata and session-ID fingerprints live in SQLite metadata.
-// Raw SESSION_ID values remain environment-only secrets.
 
-// ─── Auto-generate .env if missing ────────────────────────────────────────────
 if (!fs.existsSync(envPath)) {
     const defaultEnv = [
         '# June Ultra — Environment Variables',
-        `# Official session mechanism: pair at ${sessionServer.getServerUrl()}/pair`,
+        `# Official session mechanism: pair at ${juneAuth.SERVER_URL}/pair`,
         '# and paste your JUNE-X~ Session ID here.',
         'SESSION_ID=',
         '',
         '# Optional: override bot port (default 5000)',
         '# PORT=5000',
-        '',
-        '# Optional: HTTPS for the web chat camera (needs a real certificate, e.g. Let\'s Encrypt)',
-        '# WEB_TLS_CERT=/path/to/fullchain.pem',
-        '# WEB_TLS_KEY=/path/to/privkey.pem',
     ].join('\n')
     atomicWriteFile(envPath, defaultEnv, 'utf8')
     log('[ .env ] No .env file found — created with default template.', 'green')
 }
 
-// ─── Direct .env SESSION_ID reader ───────────────────────────────────────────
+// Read and normalize the configured session handle.
+//
+// Parsing lives in utils/store/envSessionId.js so the tolerant forms (.env with
+// spaces, quotes, `export`, CRLF, BOM) are covered by tests instead of assumed.
 function readSessionIDFromEnv() {
     try {
-        if (!fs.existsSync(envPath)) return ''
-        const lines = fs.readFileSync(envPath, 'utf8').split('\n')
-        for (const line of lines) {
-            const trimmed = line.trim()
-            if (trimmed.startsWith('#') || !trimmed.startsWith('SESSION_ID=')) continue
-            // Everything after the first '=' is the value (keeps '=' inside base64)
-            const value = trimmed.slice('SESSION_ID='.length).trim()
-            return value
-        }
+        return require('./utils/store/envSessionId').readSessionIdFromEnvFile(envPath)
     } catch (e) {
         log(`[ .env ] Failed to read SESSION_ID: ${e.message}`, 'red', true)
+        return ''
     }
-    return ''
 }
 
-// Inject the directly-read value into process.env so the rest of the code sees it
 const _rawSessionID = readSessionIDFromEnv()
-// A non-empty local .env value overrides the platform value; empty leaves platform secrets intact.
 if (_rawSessionID) process.env.SESSION_ID = _rawSessionID
 
-// Retry state is stored in SQLite KV through database.js.
-
+// Read the persisted session error state.
 function getPersistedSessionErrorState() {
     try {
         return juneDatabase.getSessionErrorState()
@@ -542,6 +990,7 @@ function getPersistedSessionErrorState() {
     }
 }
 
+// Persist the current session error state.
 function setPersistedSessionErrorState(state) {
     try {
         return juneDatabase.setSessionErrorState(state)
@@ -551,6 +1000,7 @@ function setPersistedSessionErrorState(state) {
     }
 }
 
+// Clear the persisted session error state.
 function clearPersistedSessionErrorState() {
     try {
         juneDatabase.clearSessionErrorState()
@@ -561,43 +1011,9 @@ function clearPersistedSessionErrorState() {
     }
 }
 
-// ─── Cleanup Functions ────────────────────────────────────────────────────────
-
-function clearSessionFiles() {
-    try {
-        log('[ CLEARING ] session folder...', 'blue')
-        if (fs.existsSync(sessionDir)) {
-            const quarantinePath = `${sessionDir}.quarantine-${Date.now()}`
-            try {
-                fs.renameSync(sessionDir, quarantinePath)
-                log(`[ SESSION ] Previous auth preserved at ${path.basename(quarantinePath)}.`, 'yellow')
-            } catch (renameError) {
-                log(`[ SESSION ] Could not quarantine old auth: ${renameError.message}`, 'yellow')
-                rmSync(sessionDir, { recursive: true, force: true })
-            }
-        }
-        juneDatabase.clearStoredLoginMethod()
-        clearPersistedSessionErrorState()
-        global.errorRetryCount = 0
-        clearSession()
-        clearSQLiteAuth(juneDatabase._db, 'session-cleared')
-        // Prevent an older remote auth state from lingering after a deliberate logout.
-        juneDatabase.clearRemoteAuthState()
-        clearSessionIdFingerprint()
-        juneDatabase.markDatabaseDirty('session-cleared')
-        log('[ SESSION ] files cleared successfully.', 'green')
-    } catch (e) {
-        log(`Failed to clear session files: ${e.message}`, 'red', true)
-    }
-}
-
-// Filesystem sweeps (root junk + temp/) live in utils/cleanup.js — the janitor.
-// runFileSweep() is the entry point used by the 10-min schedule, the low-disk
-// emergency path and the ENOSPC handler.
-
 let diskManager = null
+// Run cleanup tasks used during emergency recovery.
 function runEmergencyCleanup() {
-    // Anti-delete records are SQLite-backed and bounded by database maintenance.
     try { juneDatabase.pruneAntideleteData?.() } catch (_) {}
     try { runFileSweep(null) } catch (_) {}
     try { cleanupExpiredSessionQuarantines('low-disk cleanup') } catch (_) {}
@@ -613,122 +1029,228 @@ diskManager = createDiskManager({
 })
 global.diskManager = diskManager
 
-// ─── Readline ─────────────────────────────────────────────────────────────────
+// One readline interface for the whole process. junePhonePrompt (created above) is
+// the owner; a second interface on the same stdin would consume the first one's
+// queued lines, which is what made a login answer vanish and the phone prompt
+// reappear later. `question()` therefore borrows junePhonePrompt and never opens
+// its own.
+// A blank line above the prompt is written here, not baked into the prompt text:
+// readline's first act is \x1b[1G\x1b[0J (cursor to column 0, erase below), so a
+// prompt beginning with \n puts the newline *after* the erase and the next redraw
+// wipes whatever the user typed.
+const question = (text) => {
+    if (!junePhonePrompt.isOpen()) return Promise.resolve('')
+    process.stdout.write('\n')
+    return junePhonePrompt.askForPhoneNumber(text)
+}
 
-const rl = process.stdin.isTTY
-    ? readline.createInterface({ input: process.stdin, output: process.stdout })
-    : null
-const question = (text) => rl
-    ? new Promise(resolve => rl.question(text, resolve))
-    : Promise.resolve('')
-
-// ─── Session Helpers ──────────────────────────────────────────────────────────
-
+// Persist the selected login method.
 async function saveLoginMethod(method) {
     return juneDatabase.setStoredLoginMethod(method)
 }
 
+// Read the previously selected login method.
 async function getLastLoginMethod() {
     return juneDatabase.getStoredLoginMethod()
 }
 
+// Remove the saved login method.
 function clearLoginMethod() {
     return juneDatabase.clearStoredLoginMethod()
 }
 
+// Resolve how this run should authenticate, folding the answer into `loginMethod`
+// and `usePairingCode`.
+//
+// The menu is offered only when there is a terminal to ask on and no usable session
+// already exists, so an unattended panel or an already-paired bot never blocks on a
+// prompt. `--qr-code` skips it entirely.
+async function resolveLoginMethod() {
+    // Local credentials that are actually usable make the choice pointless.
+    // A valid local session still has to honour a remembered QR choice. The old
+    // early return set usePairingCode = false and kept whatever loginMethod the
+    // process started with ('number'), so a user who had picked QR once was pushed
+    // onto the QR render path on every subsequent boot even with working creds.
+    if (sessionExists() && validateSession()) {
+        const rememberMethod = await getLastLoginMethod()
+        if (rememberMethod === 'qr') {
+            loginMethod = 'qr'
+            usePairingCode = false
+        } else {
+            loginMethod = 'session'
+            usePairingCode = false
+        }
+        return loginMethod
+    }
+
+    // A configured SESSION_ID means the operator already answered this question in
+    // .env. Asking again from the menu is how a panel with a perfectly good handle
+    // sat at "Choose Any WhatsApp Login method" on every boot: nothing in this
+    // function ever looked at SESSION_ID, so the handle was only used after the
+    // prompt had already blocked startup.
+    const envSessionId = String(process.env.SESSION_ID || '').trim()
+    if (SESSION_ID_PREFIX_RE.test(envSessionId)) {
+        loginMethod = 'session'
+        usePairingCode = false
+        const shortId = envSessionId.length > 9 ? `${envSessionId.slice(0, 9)}…` : envSessionId
+        juneAuth.printLog('info', `Session ID found in .env (${shortId}) — loading it, no prompt.`)
+        return loginMethod
+    }
+
+    if (forcedQrMode) {
+        usePairingCode = false
+        juneAuth.printLog('info', 'QR login selected (--qr-code).')
+        return loginMethod
+    }
+
+    if (!process.stdin.isTTY || !junePhonePrompt.isOpen()) {
+        // No terminal: keep the configured default (pairing code) without asking.
+        return loginMethod
+    }
+
+    // No local session and no usable SESSION_ID — say so before prompting, otherwise
+    // the menu looks like the bot ignored a configured handle.
+    juneAuth.printLog('info', envSessionId ? 'SESSION_ID in .env is not a JUNE-X~ handle — asking.' : 'No local session and no SESSION_ID in .env — asking.')
+
+    const previous = await getLastLoginMethod()
+    if (previous) {
+        juneAuth.printLog('info', 'Last login method: ' + previous)
+    }
+
+    while (true) {
+        log('Choose Any WhatsApp Login method:', 'green')
+        log('1. ✓Enter Session ID', 'yellow')
+        log('2. ✓Enter Phone Number', 'yellow')
+        log('3. ✓Scan QR Code', 'yellow')
+
+        const answer = String(await question(chalk.greenBright('Your choice (1, 2 or 3): '))).trim()
+
+        if (answer === '1') {
+            log('Enter your Session ID ', 'yellow')
+            log('Accepted format: JUNE-X~tQh...)', 'yellow')
+            const sessionId = String(await question(chalk.greenBright('Your Session ID: '))).trim()
+            if (!SESSION_ID_PREFIX_RE.test(sessionId)) {
+                log('Invalid Session ID! It must be a JUNE-X~ Session ID (pair on the website).', 'red')
+                process.exit(1)
+            }
+            process.env.SESSION_ID = sessionId
+            global.SESSION_ID = sessionId
+            await saveLoginMethod('session')
+            loginMethod = 'session'
+            usePairingCode = false
+            return loginMethod
+        }
+
+        if (answer === '2') {
+            // Ask until we get something that is actually a phone number. The old
+            // check was `length < 7`, which accepted 22 digits of garbage; that then
+            // failed the stricter check in the socket branch and exited the process.
+            let phone = ''
+            while (true) {
+                log('Enter your WhatsApp phone number with country code.', 'green')
+                log('Example: 2547xxxxxxxx', 'green')
+                const typed = String(await question(chalk.greenBright('Your phone number: ')))
+                    .trim()
+                    .replace(/[^0-9]/g, '')
+                if (juneLogin.isValidPhoneNumber(typed)) {
+                    phone = typed
+                    break
+                }
+                // console.error, not `log`: a readline interface suppresses stdout
+                // writes that do not end in a newline, so the old message was often
+                // invisible and the prompt just re-appeared with no explanation.
+                console.error(
+                    chalk.red('Invalid phone number. Use country code and digits only, e.g. 254712345678.'),
+                )
+            }
+            global.phoneNumber = phone
+            await saveLoginMethod('number')
+            loginMethod = 'number'
+            usePairingCode = true
+            // Free stdin for the socket; the number is already known.
+            junePhonePrompt.close()
+            return loginMethod
+        }
+
+        if (answer === '3') {
+            log('Open WhatsApp -> Settings -> Linked Devices -> Link a Device and scan the code below.', 'green')
+            await saveLoginMethod('qr')
+            loginMethod = 'qr'
+            usePairingCode = false
+            return loginMethod
+        }
+
+        log('Invalid option! Please choose 1, 2 or 3.', 'red')
+    }
+}
+
+// Check whether local session credentials exist.
 function sessionExists() {
     return fs.existsSync(credsPath)
 }
 
-function fingerprintSessionId(sessionId) {
-    return crypto.createHash('sha256').update(String(sessionId)).digest('hex')
+// June validateSession(): creds.json must carry noiseKey, signedIdentityKey and
+// signedPreKey and be registered — the registered flag OR a paired account
+// identity (me.id/me.lid/account), because pairing-server bundles can be saved
+// before Baileys flips registered to true. Such creds are healed to
+// registered:true, never discarded; validation never deletes the session dir.
+function validateSession() {
+    return juneAuth.validateSession()
 }
 
+// June prepareSession(): valid local credentials win; the session server is only
+// consulted when they are missing/invalid and a SESSION_ID is configured.
+async function prepareSession() {
+    return juneAuth.prepareSession(String(process.env.SESSION_ID || '').trim())
+}
+
+// Check whether the local file session is usable. Same rule as
+// validateSession(): required keys + (registered flag or paired identity).
+// A lone noiseKey/registrationId is fresh pairing state, not a usable session;
+// registered:false WITH keys + me.id is a usable paired session.
 function hasUsableFileSession() {
     if (!sessionExists()) return false
     try {
-        const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'))
-        return !!(creds && typeof creds === 'object' && (
-            creds.noiseKey ||
-            creds.signedIdentityKey ||
-            creds.registrationId ||
-            creds.registered === true
-        ))
+        const parsed = JSON.parse(fs.readFileSync(credsPath, 'utf8'))
+        // A v2 bundle sitting in creds.json: judge its creds entry (validateSession
+        // repairs it in place on the boot path).
+        const creds = juneAuth.isSessionBundle(parsed)
+            ? (typeof parsed.files['creds.json'] === 'string'
+                ? JSON.parse(parsed.files['creds.json'])
+                : parsed.files['creds.json'])
+            : parsed
+        return juneAuth.assessCreds(creds).valid
     } catch (_) {
         return false
     }
 }
 
-function rememberSessionIdFingerprint(fingerprint) {
-    if (!fingerprint) return false
-
-    setSessionIdFingerprint(juneDatabase._db, fingerprint)
-    const persisted = getSessionIdFingerprint(juneDatabase._db)
-    if (persisted !== fingerprint) {
-        // Never print the fingerprint itself — presence check is enough to diagnose.
-        log('[ AUTH META ] SESSION_ID fingerprint could not be verified in SQLite.', 'red', true)
-        return false
-    }
-
-    juneDatabase.markDatabaseDirty('session-id-fingerprint')
-    return true
-}
-
-function clearSessionIdFingerprint() {
-    setSessionIdFingerprint(juneDatabase._db, null)
-    juneDatabase.markDatabaseDirty('session-id-fingerprint-cleared')
-}
-
-function markSessionIdFingerprintRevoked(fingerprint) {
-    if (!fingerprint) return
-    setSessionIdRevokedFingerprint(juneDatabase._db, fingerprint)
-    juneDatabase.markDatabaseDirty('session-id-revoked')
-}
-
-function clearRevokedSessionIdFingerprint() {
-    setSessionIdRevokedFingerprint(juneDatabase._db, null)
-    juneDatabase.markDatabaseDirty('session-id-revocation-cleared')
-}
-
+// Remove leftover session quarantine folders from earlier runs.
+// Multi-file auth keeps everything in ./session, so a quarantine is just an
+// abandoned copy of an old session directory.
 function cleanupExpiredSessionQuarantines(source = 'startup') {
-    const result = cleanupSessionQuarantines(sessionDir)
-    if (result.removed.length > 0) {
-        const details = []
-        if (result.removedByRetention) details.push(`${result.removedByRetention} expired`)
-        if (result.removedByLimit) details.push(`${result.removedByLimit} over limit`)
-        log(
-            `[ SESSION ] Removed ${result.removed.length} quarantine(s) during ${source}${details.length ? ` (${details.join(', ')})` : ''}.`,
-            'yellow'
-        )
-    }
-    return result
-}
-
-// A new SESSION_ID replaces file auth once; the old directory is kept as a
-// short-lived quarantine backup, never deleted during the swap.
-function quarantineCurrentSessionForReplacement() {
-    if (!fs.existsSync(sessionDir)) return null
+    const removed = []
     try {
-        const entries = fs.readdirSync(sessionDir)
-        if (entries.length === 0) {
-            fs.rmSync(sessionDir, { recursive: true, force: true })
-            return null
+        const parent = path.dirname(sessionDir)
+        const base = path.basename(sessionDir) + '.quarantine-'
+        for (const entry of fs.readdirSync(parent)) {
+            if (!entry.startsWith(base)) continue
+            try {
+                fs.rmSync(path.join(parent, entry), { recursive: true, force: true })
+                removed.push(entry)
+            } catch (_) { /* leave it for the next sweep */ }
         }
-        const quarantinedPath = `${sessionDir}.quarantine-${Date.now()}`
-        fs.renameSync(sessionDir, quarantinedPath)
-        return quarantinedPath
-    } catch (error) {
-        throw new Error(`Could not preserve the current session directory: ${error.message}`)
+    } catch (_) { /* no parent dir yet */ }
+    if (removed.length > 0) {
+        log(`[ SESSION ] Removed ${removed.length} quarantine(s) during ${source}.`, 'yellow')
     }
+    return { removed }
 }
 
-// ─── Session Format Validator ─────────────────────────────────────────────────
-// Only accepted format: JUNE-X~ + 4-20 letters/digits. Legacy prefixes were retired.
-
-// Session ID format: JUNE-X~ + 4-20 letters/digits (minted by the Session Server).
 const SESSION_ID_PREFIX_RE = /^june-x~/i
 const LEGACY_SESSION_PREFIXES = ['JUNE-MD:~', 'Ultra-X:~', 'June-Ultra:~', 'June::~', 'ultra-x:~', 'June-X:~']
 
+// Validate and migrate the current session format.
 async function checkAndHandleSessionFormat() {
     const sessionId = process.env.SESSION_ID
     if (sessionId && sessionId.trim() !== '') {
@@ -736,127 +1258,23 @@ async function checkAndHandleSessionFormat() {
             log(chalk.black.bgRedBright('[ERROR]: The raw-session SESSION_ID format was RETIRED.'), 'white')
             log(chalk.white.bgRedBright('Your SESSION_ID is an old Ultra-X:~/JUNE-MD:~/June-Ultra:~ base64 string.'), 'white')
             log(chalk.white.bgRedBright('These no longer work. Migrate now:'), 'white')
-            log(chalk.white.bgRedBright(`  1. Pair at ${sessionServer.getServerUrl()}/pair`), 'white')
+            log(chalk.white.bgRedBright(`  1. Pair at ${juneAuth.SERVER_URL}/pair`), 'white')
             log(chalk.white.bgRedBright('  2. Set SESSION_ID to your new JUNE-X~ Session ID'), 'white')
             log(chalk.white.bgRedBright('  3. Restart the bot. Exiting in 30 seconds...'), 'white')
             await delay(30000)
             process.exit(1)
         }
         if (!SESSION_ID_PREFIX_RE.test(sessionId.trim())) {
-            log(chalk.black.bgYellowBright('[ERROR]: Invalid SESSION_ID format.'), 'white')
-            log(chalk.black.bgYellowBright('[SESSION ID] Must be a JUNE-X~ Session ID (e.g. JUNE-X~ab12cd).'), 'white')
-            log(chalk.black.bgYellowBright(`Get one at ${sessionServer.getServerUrl()}/pair — then restart. Exiting in 20 seconds...`), 'white')
+            log('[ERROR]: Invalid SESSION_ID format.', 'yellow')
+            log('[SESSION ID] Must be a JUNE-X~ Session ID (e.g. JUNE-X~ab12cd).', 'yellow')
+            log(`Get one at ${juneAuth.SERVER_URL}/pair — then restart. Exiting in 20 seconds...`, 'yellow')
             await delay(20000)
             process.exit(1)
         }
     }
 }
 
-// ─── Download Session from SESSION_ID ─────────────────────────────────────────
-
-async function downloadSessionData() {
-    await fs.promises.mkdir(sessionDir, { recursive: true })
-    if (!fs.existsSync(credsPath) && global.SESSION_ID) {
-        const sid = global.SESSION_ID
-        // Session IDs restore through the Session Server flow only; the legacy raw-session download path was retired.
-        if (sessionServer.isJuneHandle(sid)) return
-        log('[ SESSION ] The raw-session SESSION_ID download path was retired. '
-          + `Pair at ${sessionServer.getServerUrl()}/pair and use a JUNE-X~ Session ID.`, 'red', true)
-        process.exit(1)
-    }
-}
-
-// ─── Restore Session from Database ────────────────────────────────────────────
-
-async function restoreSessionFromDB() {
-    if (sessionExists()) return false // already on disk, nothing to do
-    const b64 = getSession()
-    if (!b64) return false
-    try {
-        await fs.promises.mkdir(sessionDir, { recursive: true })
-        const data = Buffer.from(b64, 'base64')
-        JSON.parse(data.toString('utf8')) // validate
-        atomicWriteFile(credsPath, data)
-        return true
-    } catch (e) {
-        log(`⚠️ DB session restore failed`, 'yellow')
-        clearSession()
-        return false
-    }
-}
-
-
-// ─── Login Method Selector ────────────────────────────────────────────────────
-
-async function getLoginMethod() {
-    const lastMethod = await getLastLoginMethod()
-    if (lastMethod && sessionExists()) {
-        return lastMethod
-    }
-
-    if (!sessionExists() && lastMethod) {
-        clearLoginMethod()
-    }
-
-    if (!process.stdin.isTTY) {
-        log('❌ No SESSION_ID found and no TTY available for interactive login.', 'red')
-        process.exit(1)
-    }
-
-    log('Choose Any WhatsApp Login method:', 'green')
-    log('1. ✓Enter Session ID', 'yellow')
-    log('2. ✓Enter Phone Number', 'yellow')
-
-    let choice = await question(chalk.greenBright('\nYour choice (1 or 2): '))
-    choice = choice.trim()
-
-    if (choice === '1') {
-        log(`\nEnter your Session ID — get it at ${sessionServer.getServerUrl()}/pair`, 'yellow')
-        log('Accepted format: JUNE-X~xxxxxx (4-20 letters/digits after the ~)', 'yellow')
-        let sessionId = await question(chalk.greenBright('\nYour Session ID: '))
-        sessionId = sessionId.trim()
-        if (!SESSION_ID_PREFIX_RE.test(sessionId)) {
-            log('Invalid Session ID! It must be a JUNE-X~ Session ID (pair on the website).', 'red')
-            process.exit(1)
-        }
-
-        global.SESSION_ID = sessionId
-        process.env.SESSION_ID = sessionId
-        await saveLoginMethod('session')
-        return 'session'
-    } else if (choice === '2') {
-        log('\nEnter your WhatsApp phone number with country code.', 'green')
-        log('Example: 2547xxxxxxxx', 'green')
-        let phone = await question(chalk.greenBright('\nYour phone number: '))
-        phone = phone.trim().replace(/[^0-9]/g, '')
-        if (phone.length < 7) { log('Invalid phone number.', 'red'); return getLoginMethod() }
-        global.phoneNumber = phone
-        await saveLoginMethod('number')
-        return 'number'
-    } else {
-        log('Invalid option! Please choose 1 or 2.', 'red')
-        return getLoginMethod()
-    }
-}
-
-// ─── Request Pairing Code ─────────────────────────────────────────────────────
-
-async function requestPairingCode(socket) {
-    try {
-        log('Waiting 3 seconds for socket to stabilize...', 'yellow')
-        await delay(3000)
-        let code = await socket.requestPairingCode(global.phoneNumber)
-        code = code?.match(/.{1,4}/g)?.join('-') || code
-        log(chalk.black.bgCyanBright(`\n🔑 Your Pairing Code: ${code}\n`), 'white')
-        log(`\n1. Open WhatsApp → Settings → Linked Devices\n2. Tap "Link a Device"\n3. Enter the code above\n`, 'blue')
-        return true
-    } catch (e) {
-        log(`Failed to get pairing code: ${e.message}`, 'red', true)
-        return false
-    }
-}
-
-// ─── Welcome Message ───────────────────────────────────────────────────────────
+// Detect the host platform for runtime behavior.
 function detectPlatform() {
   if (process.env.JHP_PLATFORM) return "🚴 𝗝.𝗛.𝗣";
   if (process.env.DYNO) return '☁️ Heroku';
@@ -875,114 +1293,115 @@ function detectPlatform() {
   }
 }
 
+// Send the owner welcome message after connection.
 async function sendWelcomeMessage(sock) {
-    if (global.isBotConnected) return
+    // Baileys can emit more than one `open` update for the same socket. Mark
+    // the socket before the delay so duplicate events cannot queue duplicates.
+    if (global.isBotConnected || global._welcomeSocket === sock) return
+    global._welcomeSocket = sock
+
+    // Suppress the card on a reconnect, but keep the connection state correct so
+    // duplicate `open` events on this socket stay harmless.
+    if (!welcomeGate.shouldSend()) {
+        global.isBotConnected = true
+        juneAuth.printLog('info', 'Reconnected — connection card already sent this run.')
+        return
+    }
+
     await delay(1500)
     try {
-        if (!sock.user || global.isBotConnected) return
+        if (!sock.user || global.isBotConnected || global._welcomeSocket !== sock) return
         global.isBotConnected = true
-        const botJid = sock.user.id.split(':')[0] + '@s.whatsapp.net'
+        // Proper WhatsApp mention: the text must contain @<number> and
+        // mentions must carry that same number's JID. Prefer the phone
+        // number when sock.user.id is a LID.
+        const rawUserId = String(sock.user.id || '')
+        const rawServer = rawUserId.split('@')[1] || ''
+        const connectedNumber = (rawServer === 's.whatsapp.net' || rawServer === 'c.us' || rawServer === 'hosted')
+            ? rawUserId.split(':')[0].split('@')[0].replace(/\D/g, '')
+            : (String(sock.user.phoneNumber || '').replace(/\D/g, '') || rawUserId.split(':')[0].split('@')[0].replace(/\D/g, ''))
+        const botJid = connectedNumber + '@s.whatsapp.net'
         const prefix = juneDatabase.getBotSetting('prefix') === '' ? 'none' : (juneDatabase.getBotSetting('prefix') || '.')
         const platform = detectPlatform()
         const ownerName = (Array.isArray(juneDatabase.getOwnerNames()) ? juneDatabase.getOwnerNames()[0] : juneDatabase.getOwnerNames()) || 'Bot Owner'
+        const timeZone = juneDatabase.getTimeZone()
+        const connectedTime = new Date().toLocaleString('en-GB', {
+            timeZone,
+            dateStyle: 'medium',
+            timeStyle: 'medium',
+        })
 
-        const welcomeText = applyFont(
-`┏━━━✧ CONNECTED ✧━━━━
-┃✧ Bot: ${juneDatabase.getBotSetting('botName')}
-┃✧ Prefix: [ ${prefix} ]
-┃✧ Owner: ${ownerName}
-┃✧ Platform: ${platform}
-┃✧ Status: online 
-┃✧ Time: ${new Date().toLocaleString()}
-┃✧ T.Group: t.me/juneOff
-┃✧ Telegram: t.me/supremlord
-┃✧ Repo: https://github.com/Vinpink2
-┗━━━━━━━━━━━━━━━` )
+        const welcomeText = [
+            '┏━━━✧ CONNECTED ✧━━━━',
+            `┃✧ Prefix: [ ${prefix} ]`,
+            `┃✧ Bot: ${juneDatabase.getBotSetting('botName') || 'June-X Ultra'}`,
+            `┃✧ Version: v${juneDatabase.VERSION}`,
+            `┃✧ Owner: ${ownerName}`,
+            `┃✧ Connected: @${connectedNumber}`,
+            `┃✧ Platform: ${platform}`,
+            '┃✧ Status: online',
+            `┃✧ Time (${timeZone}): ${connectedTime}`,
+            `┃✧ TGroup: @${String(process.env.TG_GROUP || 'JOXG').replace(/^@/, '')}`,
+            `┃✧ Telegram: @${String(process.env.TG_USERNAME || 'supremLord').replace(/^@/, '')}`,
+            '┗━━━━━━━━━━━━━━━',
+        ].join('\n')
 
-        // Fold warm-up info under the CONNECTED banner. Only a session-server restore warms up.
         let outgoingText = welcomeText
         if (global._credsOnlyWarmStart) {
             global._credsOnlyWarmStart = false
             log(`[ AUTH ] Baileys is rebuilding your WhatsApp auth keys… this can take a few minutes on a whale-sized account. Early replies may be slow.`, 'yellow')
-            // A long LRM run pushes the message past WhatsApp's fold threshold on every client.
-            const readmore = String.fromCharCode(8206).repeat(12000)
-            const warmUpText = applyFont(
-`🔥 WARMING UP…
-
-Session restored — bot is online ✅
-
-First replies may be slow for 2–3 minutes
-while keys rebuild. Then: instant ⚡`
-            )
-            outgoingText = `${welcomeText}${readmore}\n${warmUpText}`
+            outgoingText = `${welcomeText}\n\nSession restored. First replies may be slow for 2-3 minutes while keys rebuild.`
         }
 
-        await sock.sendMessage(botJid, { text: outgoingText })
+        // No __keepFancy: the selected .setfont font applies to the card
+        // (applyFont preserves the @<number> mention); skip only the
+        // common footer so the card stays exactly as built.
+        await sock.sendMessage(botJid, {
+            text: outgoingText,
+            mentions: [botJid],
+            __skipCommonFooter: true,
+        })
 
         clearPersistedSessionErrorState()
         global.errorRetryCount = 0
     } catch (e) {
         log(`Welcome message error: ${e.message}`, 'red', true)
         global.isBotConnected = false
+        // The card never went out, so the gate must forget it — otherwise a send
+        // that failed at boot would silence the card for the rest of the run.
+        welcomeGate.reset()
+        if (global._welcomeSocket === sock) global._welcomeSocket = null
     }
 }
 
-// ─── 408 Timeout Error Handler ────────────────────────────────────────────────
-// Caller sleeps once (no double-wait). Refreshes the cached Baileys version once the retry cap is hit.
-async function handle408Error(statusCode) {
-    if (statusCode !== DisconnectReason.connectionTimeout) return { is408: false }
-
-    global.errorRetryCount++
-    const MAX_RETRIES = 10
-    const errorState = getPersistedSessionErrorState()
-    errorState.count = global.errorRetryCount
-    errorState.last_error_timestamp = Date.now()
-    setPersistedSessionErrorState(errorState)
-
-    log(`Connection Timeout (408). Retry ${global.errorRetryCount}/${MAX_RETRIES}`, 'yellow')
-
-    const maxReached = global.errorRetryCount >= MAX_RETRIES
-    if (maxReached) {
-        log(chalk.black.bgYellowBright(`[MAX TIMEOUTS] ${MAX_RETRIES} reached. Refreshing Baileys version and waiting 60s...`), 'white')
-        clearPersistedSessionErrorState()
-        global.errorRetryCount = 0
-        // Force a refetch on the next getBaileysVersion() call.
-        _baileysVersionCache = null
-    }
-
-    return { is408: true, maxReached }
+// Extract connection status codes across Boom, HTTP-client, and native Error shapes.
+function getConnectionErrorStatus(error) {
+    const candidates = [
+        error?.output?.statusCode,
+        error?.statusCode,
+        error?.status,
+        error?.response?.status,
+        error?.cause?.output?.statusCode,
+        error?.cause?.statusCode,
+        error?.cause?.status,
+        error?.cause?.response?.status,
+    ]
+    const status = candidates.map(Number).find((value) => Number.isInteger(value) && value > 0)
+    return status || null
 }
 
-// ─── Session Integrity Check ──────────────────────────────────────────────────
-
-async function checkSessionIntegrityAndClean() {
-    const folderExists = fs.existsSync(sessionDir)
-    const validSession = sessionExists()
-    if (folderExists && !validSession) {
-        if (hasVerifiedSQLiteAuth(juneDatabase._db)) {
-            const files = fs.readdirSync(sessionDir)
-            if (files.length > 0) {
-                const quarantinePath = `${sessionDir}.incomplete-${Date.now()}`
-                try {
-                    fs.renameSync(sessionDir, quarantinePath)
-                    log(`[ SESSION ] Incomplete session folder preserved at ${path.basename(quarantinePath)}.`, 'yellow')
-                } catch (_) {}
-            }
-            return
-        }
-        clearSessionFiles()
-        log('Cleanup done. Waiting 3 seconds...', 'yellow')
-        await delay(3000)
-    }
-}
-
-// ─── .env File Watcher ────────────────────────────────────────────────────────
-
+// Check session integrity and clean invalid auth data.
+// Check required environment configuration.
 function checkEnvStatus() {
+    const explicit = String(process.env.JUNE_ENV_WATCH || '').trim().toLowerCase();
+    const productionHost = String(process.env.NODE_ENV || '').toLowerCase() === 'production' ||
+        process.env.DYNO || process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.P_SERVER_UUID;
+    if (/^(0|false|no|off)$/.test(explicit) || (productionHost && !/^(1|true|yes|on)$/.test(explicit))) {
+        return;
+    }
     try {
         global._envWatcher = fs.watch(envPath, { persistent: false }, (eventType, filename) => {
             if (filename && eventType === 'change') {
-                // Use a time window, not a one-shot flag — fs.watch fires multiple events per write on Linux/Replit.
                 if (global._suppressEnvWatcherUntil && Date.now() < global._suppressEnvWatcherUntil) {
                     return
                 }
@@ -995,72 +1414,109 @@ function checkEnvStatus() {
     }
 }
 
-// ─── In-memory Message Store ──────────────────────────────────────────────────
-
-// ─── In-Memory Message Store (LRU-bounded) ───────────────────────────────────
-// Per-chat capped (JUNE_MAX_STORED_MSGS_PER_CHAT, default 100 — the web chat UI
-// at /chat renders this history), total chats capped (JUNE_MAX_STORED_CHATS,
-// default 300). An unbounded chat list made this Map grow for the process's
-// whole life, which is what pushed the Heroku dyno into R14 (memory quota).
-const STORE_MAX_CHATS = Math.max(50, parseInt(process.env.JUNE_MAX_STORED_CHATS, 10) || 300)
-const STORE_MAX_MSGS_PER_CHAT = Math.max(20, parseInt(process.env.JUNE_MAX_STORED_MSGS_PER_CHAT, 10) || 100)
-const store = createMessageStore({ maxPerChat: STORE_MAX_MSGS_PER_CHAT, maxChats: STORE_MAX_CHATS })
-
-// Handle to the web chat UI (utils/webChat.js) — set when the keep-alive
-// server boots; fed with messages + presence for search/typing indicators.
-let webChatHandle = null
-
-// ─── Deduplication ────────────────────────────────────────────────────────────
+const STORE_MAX_CHATS = memoryEnvInt('JUNE_MAX_STORED_CHATS', 150, { min: 10, max: 5000 })
+const STORE_MAX_PER_CHAT = memoryEnvInt('JUNE_MAX_MESSAGES_PER_CHAT', 10, { min: 1, max: 100 })
+const STORE_MAX_MESSAGES = memoryEnvInt('JUNE_MAX_STORED_MESSAGES', 750, { min: 50, max: 20000 })
+const store = createMessageStore({
+    maxPerChat: STORE_MAX_PER_CHAT,
+    maxChats: STORE_MAX_CHATS,
+    maxMessages: STORE_MAX_MESSAGES,
+})
 
 const processedMessages = new Set()
-setInterval(() => processedMessages.clear(), 5 * 60 * 1000)
+const PROCESSED_MESSAGES_MAX = memoryEnvInt('JUNE_PROCESSED_MESSAGES_MAX', 5000, { min: 100, max: 100000 })
+const processedMessagesTimer = setInterval(() => processedMessages.clear(), 5 * 60 * 1000)
+processedMessagesTimer.unref?.()
 
-// ─── Memory Watchdog (silent — console log only, no DMs) ─────────────────────
-// Heroku hobby dynos die at 512MB (R14). When RSS gets close, drop the oldest
-// stored chats and try a GC so the bot trims itself before it gets killed.
-const MEMORY_WATCHDOG_INTERVAL_MS = 5 * 60 * 1000
-const MEMORY_WARN_RSS_MB = Math.max(128, parseInt(process.env.JUNE_RSS_WARN_MB, 10) || 440)
+const MEMORY_WATCHDOG_INTERVAL_MS = memoryEnvInt('JUNE_MEMORY_WATCHDOG_MS', 60 * 1000, { min: 10000, max: 3600000 })
+const MEMORY_WARN_RSS_MB = memoryEnvInt('JUNE_RSS_WARN_MB', 350, { min: 128, max: 8192 })
 
+function trimPresenceStore(maxEntries, maxAgeMs = 60 * 60 * 1000) {
+    const presence = global.presenceStore
+    if (!presence || typeof presence !== 'object') return 0
+    let removed = 0
+    const cutoff = Date.now() - maxAgeMs
+    for (const [jid, entry] of Object.entries(presence)) {
+        if ((entry?.updatedAt || 0) < cutoff) {
+            delete presence[jid]
+            removed += 1
+        }
+    }
+    const keys = Object.keys(presence)
+    while (keys.length > maxEntries) {
+        delete presence[keys.shift()]
+        removed += 1
+    }
+    return removed
+}
+
+registerMemoryCleaner('index', () => {
+    const counts = {}
+    const beforeChats = store.messages.size
+    store.evictOldestChats(Math.floor(store.maxChats / 2))
+    counts.messageStoreChats = beforeChats - store.messages.size
+    counts.processedMessages = trimMemorySet(processedMessages, Math.floor(PROCESSED_MESSAGES_MAX / 2))
+    counts.statusParticipants = trimMemoryMap(
+        global.statusStore,
+        Math.floor(memoryEnvInt('JUNE_STATUS_STORE_MAX', 200, { min: 10, max: 5000 }) / 2),
+    )
+    counts.viewedIds = trimMemorySet(global._sViewedIds, 250)
+    counts.reactedIds = trimMemorySet(global._sReactedIds, 250)
+    counts.presence = trimPresenceStore(
+        Math.floor(memoryEnvInt('JUNE_PRESENCE_MAX', 2000, { min: 100, max: 50000 }) / 2),
+    )
+    const contacts = global.currentSock?.botContacts
+    counts.contacts = trimMemoryMap(
+        contacts,
+        Math.floor(memoryEnvInt('JUNE_CONTACTS_MAX', 6000, { min: 100, max: 100000 }) / 2),
+    )
+    if (Array.isArray(global._sReactQueue) && global._sReactQueue.length > 25) {
+        counts.statusReactQueue = global._sReactQueue.length - 25
+        global._sReactQueue.splice(0, counts.statusReactQueue)
+    }
+    return counts
+})
+
+// Monitor memory usage and trigger safe cleanup when needed. The default
+// threshold is deliberately well below a 512MB Heroku/Render limit: at
+// 440MB there may not be enough headroom left for one media conversion.
 function memoryWatchdog() {
     try {
-        const rssMB = process.memoryUsage().rss / (1024 * 1024)
+        const usage = process.memoryUsage()
+        const rssMB = usage.rss / (1024 * 1024)
         if (rssMB < MEMORY_WARN_RSS_MB) return
-        const before = store.messages.size
-        store.evictOldestChats(Math.floor(store.maxChats / 2))
-        const freed = before - store.messages.size
+        runMemoryCleaners()
         if (typeof global.gc === 'function') {
             try { global.gc() } catch (_) {}
         }
         const afterMB = process.memoryUsage().rss / (1024 * 1024)
-        log(`[MEM] RSS ${Math.round(rssMB)}MB ≥ ${MEMORY_WARN_RSS_MB}MB — evicted ${freed} oldest chat(s) from store (${store.messages.size} remain), RSS now ${Math.round(afterMB)}MB.`, 'yellow')
+        // One short line only: heap vs external tells whether the memory is
+        // JS objects or buffers/native code, without dumping cache details.
+        const heapMB = Math.round(usage.heapUsed / (1024 * 1024))
+        const extMB = Math.round(usage.external / (1024 * 1024))
+        log(`[MEM] RSS ${Math.round(rssMB)}MB heap ${heapMB}MB ext ${extMB}MB - cache cleaned, now ${Math.round(afterMB)}MB.`, 'yellow')
     } catch (error) {
         log(`[MEM] Watchdog error: ${error.message}`, 'red', true)
     }
 }
-setInterval(() => memoryWatchdog(), MEMORY_WATCHDOG_INTERVAL_MS)
+const memoryWatchdogTimer = setInterval(() => memoryWatchdog(), MEMORY_WATCHDOG_INTERVAL_MS)
+memoryWatchdogTimer.unref?.()
 
-
-
-
-// ─── Get External Database Status ──────────────────────────────────────────
-
+// Summarize the optional remote backend's health.
 function getExternalDatabaseStatus() {
-    const postgres = pgAdapter.getStatus?.() || {}
-    const mongo = mongoAdapter.getStatus?.() || {}
-    const databases = [
-        {
-            name: 'PostgreSQL',
-            configured: Boolean(postgres.configured || String(process.env.DATABASE_URL || '').trim()),
-            connected: postgres.available === true,
-            error: postgres.lastError ? 'connection unavailable' : null,
-        },
-        {
-            name: 'MongoDB',
-            configured: Boolean(mongo.configured || String(process.env.MONGODB_URI || process.env.MONGO_URL || '').trim()),
-            connected: mongo.available === true,
-            error: mongo.lastError ? 'connection unavailable' : null,
-        },
-    ]
+    const status = (() => {
+        try { return juneDatabase.getRemoteStatus() } catch (_) { return null }
+    })()
+
+    const databases = []
+    if (status?.configured) {
+        databases.push({
+            name: status.name === 'postgres' ? 'PostgreSQL' : 'MongoDB',
+            configured: true,
+            connected: status.available === true,
+            error: status.available ? null : (status.lastError || 'connection unavailable'),
+        })
+    }
 
     return {
         configured: databases.some((entry) => entry.configured),
@@ -1068,594 +1524,196 @@ function getExternalDatabaseStatus() {
         databases,
     }
 }
-// ─── Suppressed Logger ────────────────────────────────────────────────────────
 
-const NOISE_PATTERNS = [
-    'closing session', 'sessionentry', 'prekey bundle', 'pendingprekey',
-    '_chains', 'registrationid', 'currentratchet', 'chainkey', 'ratchet',
-    'signal protocol', 'ephemeralkeypair', 'indexinfo', 'basekey', 'ratchetkey', '(node:33) Warning:', '(node:33)','WARNING:','SECURITY',
-]
-
-function suppressedLogger() {
-    const logger = pino({ level: 'silent' })
-    logger.info = (...args) => {
-        const msg = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ').toLowerCase()
-        if (!NOISE_PATTERNS.some(p => msg.includes(p))) pino({ level: 'info' }).info(...args)
-    }
-    logger.debug = () => {}
-    logger.trace = () => {}
-    return logger
-}
-
-// ─── System JID Filter ────────────────────────────────────────────────────────
-
+// Identify WhatsApp system JIDs that should be ignored.
 const isSystemJid = (jid) => !jid ||
     jid.includes('@broadcast') ||
     jid.includes('status.broadcast') ||
     jid.includes('@newsletter')
 
+// ── June pairing code + connection.update
 
-// ─── Start Bot (Main Socket) ──────────────────────────────────────────────────
-
-// ─── Baileys Version Cache ────────────────────────────────────────────────────
-// Fetched once; cleared by handle408Error() after the retry cap is hit.
-let _baileysVersionCache = null
-async function getBaileysVersion() {
-    if (_baileysVersionCache) return _baileysVersionCache
-    try {
-        const result = await fetchLatestBaileysVersion()
-        _baileysVersionCache = result.version
-    } catch (e) {
-        // Fallback to a known-good version if GitHub is unreachable.
-        _baileysVersionCache = [2, 3000, 1023507977]
-        log(`[ VERSION ] fetchLatestBaileysVersion failed (${e.message}). Using fallback version.`, 'yellow')
+// June formats the code XXXX-XXXX, prints it with its own styling, and retries
+// up to 3 times — wiping ./session and recreating the socket between attempts.
+async function generatePairingCode(sock, number, attempt = 1) {
+    const currentAttempt = Number.isFinite(Number(attempt)) ? Number(attempt) : 1
+    if (!isCurrentSocket(sock)) return false
+    const ok = await juneLogin.requestAndPrintPairingCode(sock, number)
+    if (ok) {
+        nextPairingAttempt = 1
+        junePhonePrompt.close()
+        return true
     }
-    return _baileysVersionCache
+    // The socket may have been replaced (or shutdown started) while the
+    // pairing request was in flight; never wipe a newer socket's session.
+    if (!isCurrentSocket(sock)) return false
+    if (currentAttempt < 3) {
+        nextPairingAttempt = currentAttempt + 1
+        sessionEpoch += 1
+        invalidateCurrentSocket(sock)
+        endSocketQuietly(sock, 'pairing retry')
+        juneLogin.wipeSessionDir()
+        await delay(3000)
+        if (!global._shutdownRequested) {
+            await connectSocket({ pairingAttempt: nextPairingAttempt })
+        }
+        return false
+    }
+    nextPairingAttempt = 1
+    juneAuth.printLog('error', 'All 3 pairing attempts failed. Please restart manually.')
+    return false
 }
 
-async function startJunexBot() {
-    if (global._shutdownRequested) return null
-    // Every boot path funnels here already running on local auth (SQLite or files); the live lane never arms.
-    sessionServer.markOfflineMode()
-    // A reconnect must not leave the previous socket alive.
-    const previousSock = global.currentSock
-    if (previousSock) {
-        global.currentSock = null
-        try { previousSock.ev?.removeAllListeners?.() } catch (_) {}
-        try { previousSock.ws?.close?.() } catch (_) {}
-        try { previousSock.end?.(new Error('replaced by reconnect')) } catch (_) {}
-        await delay(250)
-    }
-    if (global._activeIntervals && global._activeIntervals.length > 0) {
-        global._activeIntervals.forEach(id => clearInterval(id))
-        global._activeIntervals = []
-        log('[ CLEANUP ] Cleared stale intervals from previous connection.', 'yellow')
-    }
+// App-state collections (archive/mute/pin/clear/…) only get an initial sync
+// from Baileys' first history-sync notification. With syncFullHistory off —
+// and especially with an imported SESSION_ID bundle that carries no
+// app-state-sync-version keys — that sync may never run, leaving every
+// collection at version 0; the first chatModify patch then refuses with
+// 'app state "regular_high" has never been synced locally … version -1'.
+// So once per socket, shortly after open (giving the phone a moment to share
+// the app-state sync key on a fresh pairing), resync all collections in the
+// background: sequential (one batch in memory at a time), non-blocking, and
+// silent when the fork has no resyncAppState. Commands issued before this
+// finishes are still covered by chatPatch's resync-and-retry-once.
+function scheduleAppStateResync(sock, generation) {
+    if (sock.__juneAppStateResyncStarted) return
+    if (typeof sock.resyncAppState !== 'function') return
+    sock.__juneAppStateResyncStarted = true
+    const timer = setTimeout(() => {
+        if (!isCurrentSocket(sock, generation)) return
+        ensureAppStateSynced(sock)
+            .then(() => log('[ APP-STATE ] synced', 'green'))
+            .catch((err) => log(`[ APP-STATE ] sync failed: ${err?.message || err}`, 'yellow'))
+    }, 3000)
+    timer.unref?.()
+}
 
-    const version = await getBaileysVersion()
-    const authStatsBeforeStart = getSQLiteAuthStats(juneDatabase._db)
-    if (authStatsBeforeStart.pendingFileMigration && fs.existsSync(sessionDir)) {
-        try {
-            const finalized = await finalizePendingFileMigration(juneDatabase._db, sessionDir, {
-                onMutation: (reason) => juneDatabase.markDatabaseDirty(reason),
-            })
-            if (finalized.ok) {
-                log(`[ AUTH ] Finalized pending file-auth migration; session folder quarantined.`, 'green')
-            }
-        } catch (error) {
-            log(`[ AUTH ] Pending file-auth migration deferred: ${error.message}`, 'yellow')
-            log('[ AUTH ] Continuing with the previously verified SQLite snapshot.', 'yellow')
-        }
-    }
-    const authValidation = await validateSQLiteAuth(juneDatabase._db, {
-        onMutation: (reason) => juneDatabase.markDatabaseDirty(reason),
-    })
-    if (authValidation.repairedLidMappings > 0) {
-        const count = authValidation.repairedLidMappings
-        log(`[ AUTH ] Repaired ${count} malformed auxiliary LID mapping ${count === 1 ? 'row' : 'rows'}; valid Signal auth preserved.`, 'yellow')
-        // Flush immediately so a crash before the debounce window can't restore the old bad LID row from backup.
-        try {
-            await juneDatabase.createBackup?.()
-        } catch (backupError) {
-            log(`[ AUTH ] Could not flush cleaned auth backup yet: ${backupError.message}`, 'yellow')
-        }
-    }
-    if (authValidation.wasVerified && !authValidation.ok) {
-        log(`[ AUTH ] ❌ SQLite startup validation failed: ${authValidation.reason}`, 'red', true)
-        log('[ AUTH ] Recovery required: restore the last valid database backup or perform an explicit re-pair.', 'yellow')
-        throw new Error(`AUTH_STARTUP_VALIDATION_FAILED: ${authValidation.reason}`)
-    }
-
-    let authState
-    try {
-        if (!hasVerifiedSQLiteAuth(juneDatabase._db)) {
-            await fs.promises.mkdir(sessionDir, { recursive: true })
-        }
-        authState = await useSQLiteAuthState(juneDatabase._db, sessionDir, {
-            allowFresh: true,
-            allowFreshAfterInvalid: authStatsBeforeStart.invalidReason === 'session-cleared',
-            onMutation: (reason) => juneDatabase.markDatabaseDirty(reason),
-        })
-    } catch (authError) {
-        if (!authError.message?.startsWith('AUTH_MIGRATION_NO_KEY_FILES') &&
-            !authError.message?.startsWith('AUTH_MIGRATION_NO_VALID_KEY_FILES')) {
-            throw authError
-        }
-        await fs.promises.mkdir(sessionDir, { recursive: true })
-        const fileState = await useMultiFileAuthState(sessionDir)
-        authState = { ...fileState, source: 'files', stats: getSQLiteAuthStats(juneDatabase._db) }
-    }
-    const { state, saveCreds } = authState
-    // Only a session-server restore triggers a warm start: keys regenerate after connecting, so first messages may be slow.
-    global._credsOnlyWarmStart = authState.source === 'sqlite' && authState.stats.totalKeys === 0 && getAuthSource(juneDatabase._db) === 'session-server'
-    const authLine = `[ AUTH ] ${authState.source === 'sqlite' ? 'SQLite' : 'file'} auth active (${authState.stats.totalKeys} key rows).`
-    if (global._credsOnlyWarmStart) {
-        log(`${authLine} Creds-only restore — keys rebuild after connect (first messages slow ~2 min).`, 'cyan')
-    } else {
-        log(authLine, 'cyan')
-    }
-    const msgRetryCounterCache = new NodeCache()
-    let fileMigrationInFlight = null
-    let fileMigrationComplete = false
-    let fileMigrationBlockedReason = null
-    let credsUpdateMigrationTimer = null
-    const CREDS_UPDATE_MIGRATION_DELAY_MS = Math.min(
-        1500,
-        Math.max(500, Number(process.env.JUNE_CREDS_MIGRATION_DELAY_MS) || 1000)
-    )
-    const tryMigrateFileAuth = async (trigger) => {
-        if (authState.source !== 'files' || fileMigrationComplete) return null
-        const currentStats = getSQLiteAuthStats(juneDatabase._db)
-        if (currentStats.verified && !currentStats.pendingFileMigration) return null
-        if (fileMigrationBlockedReason) return null
-        if (fileMigrationInFlight) return fileMigrationInFlight
-        fileMigrationInFlight = (async () => {
-            try {
-                const result = await migrateFilesToSQLite(juneDatabase._db, sessionDir, {
-                    replace: true,
-                    quarantine: false,
-                    onMutation: (reason) => juneDatabase.markDatabaseDirty(reason),
-                })
-                authState.stats = result.stats
-                fileMigrationComplete = true
-                fileMigrationBlockedReason = null
-                log(`[ AUTH ] File-auth snapshot migrated to SQLite after ${trigger}; quarantine will complete on the next start.`, 'green')
-                return result
-            } catch (error) {
-                if (error.message?.startsWith('AUTH_MIGRATION_NO_VALID_KEY_FILES')) {
-                    fileMigrationBlockedReason = error.message
-                    log(`[ AUTH ] File-auth SQLite migration paused: ${error.message}`, 'yellow')
-                } else if (!error.message?.startsWith('AUTH_MIGRATION_NO_KEY_FILES')) {
-                    log(`[ AUTH ] File-auth migration after ${trigger} failed: ${error.message}`, 'yellow')
-                }
-                return null
-            } finally {
-                fileMigrationInFlight = null
-            }
-        })()
-        return fileMigrationInFlight
-    }
-
-    // Debounce so creds.update never reads a partial creds.json write mid-flight.
-    const scheduleCredsUpdateMigration = () => {
-        if (credsUpdateMigrationTimer) clearTimeout(credsUpdateMigrationTimer)
-        credsUpdateMigrationTimer = setTimeout(() => {
-            credsUpdateMigrationTimer = null
-            if (global._shutdownRequested || global.currentSock !== sock) return
-            void tryMigrateFileAuth('creds-update')
-        }, CREDS_UPDATE_MIGRATION_DELAY_MS)
-        credsUpdateMigrationTimer.unref?.()
-    }
-
-    const sock = makeWASocket({
-        version,
-        logger: pino({ level: 'silent' }),
-        printQRInTerminal: false,
-        browser: ['Ubuntu', 'Chrome', '20.0.04'],
-        auth: {
-            creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'fatal' }).child({ level: 'fatal' }))
-        },
-        // Default: connect offline-marked so phone notifications keep working. Opt in with JUNE_STAY_ONLINE=true.
-        markOnlineOnConnect: (() => {
-            if (String(process.env.JUNE_STAY_ONLINE || '').trim().toLowerCase() === 'true') return true;
-            return false;
-        })(),
-        generateHighQualityLinkPreview: false,
-        // Full history from WhatsApp (sent when the device is linked), like WhatsApp Web.
-        syncFullHistory: true,
-        downloadHistory: true,
-        msgRetryCounterCache,
-        // Extra breathing room before a 408 fires on slower VPS/network conditions.
-        connectTimeoutMs: 60000,
-        keepAliveIntervalMs: 20000,
-        getMessage: async (key) => {
-            // LID-based DMs store remoteJid as @lid — try both JID forms.
-            const primaryJid = key.remoteJid?.endsWith('@lid')
-                ? key.remoteJid
-                : jidNormalizedUser(key.remoteJid)
-            let stored = await store.loadMessage(primaryJid, key.id)
-            if (!stored?.message && key.remoteJidAlt) {
-                stored = await store.loadMessage(key.remoteJidAlt, key.id)
-            }
-            return stored?.message || ''
-        }
-    })
-
-    store.bind(sock.ev)
-    // Web chat UI: index every message (in + out) for search, and keep the
-    // phonebook (number → WhatsApp name) fresh.
-    // Web chat UI: LID ↔ PN identity mapping (one person, two addresses).
-    // Web chat UI: saved contact names (what the phone shows), not profile names.
-    const onContacts = (list) => { try { webChatHandle?.handleContacts?.(list, 'event') } catch (_) {} }
-    sock.ev.on('contacts.upsert', onContacts)
-    sock.ev.on('messaging-history.set', (payload) => {
-        try { webChatHandle?.handleHistorySync?.(payload) } catch (_) {}
-    })
-    sock.ev.on('contacts.update', onContacts)
-    sock.ev.on('lid-mapping.update', (mapping) => {
-        try { webChatHandle?.handleLidMapping?.(mapping) } catch (_) {}
-    })
-    // Web chat UI: message status ticks, reactions and group read receipts.
-    sock.ev.on('messages.update', (updates) => {
-        try { webChatHandle?.handleMessageUpdate?.(updates) } catch (_) {}
-    })
-    // Web chat UI: delete-for-everyone arriving from the bookkeeping event.
-    sock.ev.on('messages.delete', (payload) => {
-        try { webChatHandle?.handleMessagesDelete?.(payload) } catch (_) {}
-    })
-    sock.ev.on('messages.reaction', (reactions) => {
-        try { webChatHandle?.handleReactions?.(reactions) } catch (_) {}
-    })
-    sock.ev.on('message-receipt.update', (receipts) => {
-        try { webChatHandle?.handleReceiptUpdate?.(receipts) } catch (_) {}
-    })
-    for (const ev of ['chats.upsert', 'chats.update']) {
-        sock.ev.on(ev, (list) => { try { webChatHandle?.handleChats?.(list, ev) } catch (_) {} })
-    }
-    sock.ev.on('chats.set', ({ chats } = {}) => { try { webChatHandle?.handleChats?.(chats, 'chats.set') } catch (_) {} })
-    sock.ev.on('call', (calls) => {
-        for (const c of calls || []) {
-            try { webChatHandle?.logCall?.(c) } catch (_) {}
-        }
-    })
-    sock.ev.on('messages.upsert', ({ messages }) => {
-        for (const m of messages || []) {
-            try { webChatHandle?.logMessage?.(m) } catch (_) {}
-        }
-    })
-    sock.botStore = store
-    global.currentSock = sock
-
-    // Stealth mode: silences presence updates + read receipts when enabled.
-    try { require('./utils/stealthMode').applyToSocket(sock) } catch (_) {}
-
-    // ── Connection Updates ──────────────────────────────────────────────────────
-    let _pairingCodeRequested = false
+// connection.update handling:
+//   qr        → render only when pairing is disabled (--qr-code)
+//   open      → reset the close counter, log success, announce the account
+//   close     → 401/loggedOut wipes ./session and reconnects; anything else backs
+//               off exponentially (5 s × 1.6^n, capped at 60 s)
+//   405       → drop the cached WA Web version so the next attempt resolves a new one
+function attachJuneConnectionHandler(sock, state, generation) {
     sock.ev.on('connection.update', async (update) => {
+        if (!isCurrentSocket(sock, generation)) return
         const { connection, lastDisconnect, qr } = update
 
-        // ── Pairing code flow: intercept QR and request a code instead ──────────
-        if (qr && global.phoneNumber && !_pairingCodeRequested) {
-            _pairingCodeRequested = true
-            await requestPairingCode(sock)
+        if (qr) {
+            // Only render when QR is genuinely the chosen method. The old test was
+            // `loginMethod === 'qr' || !usePairingCode`, which fired for a number
+            // login too, because the boot-time early return had already forced
+            // usePairingCode = false.
+            const qrIsChosen = loginMethod === 'qr' || forcedQrMode
+            if (qrIsChosen) {
+                try {
+                    const qrcode = require('qrcode')
+                    console.log(
+                        await qrcode.toString(qr, {
+                            type: 'terminal',
+                            small: true,
+                        }),
+                    )
+                } catch (err) {
+                    console.log('QR:', qr)
+                }
+            }
         }
 
-        if (connection === 'close') {
-            global.isBotConnected = false
-            global.botState = 'connecting'
-            const statusCode = lastDisconnect?.error?.output?.statusCode
-            const disconnectMessage = String(
-                lastDisconnect?.error?.message ||
-                lastDisconnect?.error?.output?.payload?.message ||
-                ''
-            ).toLowerCase()
-            // A 401 with "conflict" is recoverable and must not erase the verified session.
-            const isConflict401 = statusCode === 401 && disconnectMessage.includes('conflict')
-            // Full reason for every disconnect, so a logout can be traced to its cause.
-            console.log(`[disconnect] code=${statusCode} reason="${lastDisconnect?.error?.message || 'none'}" lastWebChatAction=${global.lastWebChatAction || 'none'} at=${new Date().toISOString()}`)
-
-            // 403 means WhatsApp refused the account outright — almost always a ban.
-            const isForbidden = statusCode === 403
-            if (isForbidden) {
-                global._forbiddenCount = (global._forbiddenCount || 0) + 1
-                log(`[ BANNED ] WhatsApp refused this account (403) — attempt `
-                  + `${global._forbiddenCount}/3. This usually means the number is banned.`, 'yellow')
-            } else {
-                global._forbiddenCount = 0
-            }
-            const bannedOut = isForbidden && global._forbiddenCount >= 3
-
-            const loggedOut = !isConflict401 &&
-                (statusCode === DisconnectReason.loggedOut || statusCode === 401 || bannedOut)
-
-            if (bannedOut) {
-                log(chalk.white.bgRedBright('☠️  Account refused by WhatsApp (403) three times.'), 'white')
-                log('[ BANNED ] Clearing the stored credentials so another number can pair.', 'yellow')
-                log('[ BANNED ] After pairing a new number, also update PN= in .env and run '
-                  + '.setownernumber, or the bot keeps using the old number\'s data.', 'yellow')
-            }
-
-            if (loggedOut) {
-                global.juneLoggedOut = true
-                log(chalk.white.bgRedBright(`💥 Disconnected [${statusCode}] — logged out. Clearing session...`), 'white')
-                // Remember only a hash so an expired SESSION_ID can't cause an endless relogin loop.
-                const configuredSessionId = process.env.SESSION_ID?.trim()
-                if (configuredSessionId && SESSION_ID_PREFIX_RE.test(configuredSessionId)) {
-                    markSessionIdFingerprintRevoked(fingerprintSessionId(configuredSessionId))
-                }
-                // Only a genuine logout/ban marks the session revoked; a mirror-only restore stays re-fetchable on the next start.
-                if (getAuthSource(juneDatabase._db) === 'mirror-restore' && !isAuthConnectionVerified(juneDatabase._db)) {
-                    log('[ SESSION SERVER ] Local auth was only a mirror copy; NOT marking the session revoked — it will be re-fetched from the Session Server on the next start.', 'yellow')
-                } else {
-                    sessionServer.revokeSession('whatsapp-logout').catch(() => {})
-                }
-                global.botState = 'disconnected'
-                global.connectedAt = null
-                clearSessionFiles()
-                log('Session cleared. Returning to login menu in 10 seconds...', 'yellow')
-                for (let i = 10; i > 0; i--) {
-                    log(`Restarting login in ${i}s...`, 'cyan')
-                    await delay(1000)
-                }
-                log('Restarting login flow...', 'green')
-                return main()
-            } else {
-                if (global.isReconnecting) {
-                    return
-                }
-                global.isReconnecting = true
-
-                const { is408, maxReached } = await handle408Error(statusCode)
-
-                let waitMs
-                // Conflict branches already log a throttled message.
-                let showConnectionClosedLog = true
-                if (is408) {
-                    // 408 timeout — exponential backoff with jitter, capped at 60s.
-                    if (maxReached) {
-                        waitMs = 60000
-                    } else {
-                        const base = 5000 * Math.pow(2, Math.min(global.errorRetryCount, 3))
-                        waitMs = Math.min(base + Math.floor(Math.random() * 1000), 60000)
-                    }
-                } else if (statusCode === 503) {
-                    // 503 — WhatsApp servers overloaded.
-                    global.errorRetryCount++
-                    setPersistedSessionErrorState({
-                        count: global.errorRetryCount,
-                        last_error_timestamp: Date.now(),
-                    })
-                    waitMs = Math.min(30000 * global.errorRetryCount, 300000) // 30s, 60s, 90s … max 5 min
-                    log(chalk.black.bgYellowBright(`[503] WhatsApp servers unavailable. Retry ${global.errorRetryCount} — waiting ${waitMs / 1000}s...`), 'white')
-                } else if (statusCode === 500) {
-                    global._consecutive500Count = (global._consecutive500Count || 0) + 1
-                    if (global._consecutive500Count >= 3) {
-                        log(chalk.white.bgRedBright(`[500×${global._consecutive500Count}] Persistent server errors. Preserving verified auth state...`), 'white')
-                        global._consecutive500Count = 0
-                        log('[500] Keeping the verified SQLite auth state; this may be a transient server error.', 'yellow')
-                        waitMs = 8000
-                    } else {
-                        log(chalk.black.bgYellowBright(`[500] WhatsApp error (attempt ${global._consecutive500Count}/3). Retrying without clearing session...`), 'white')
-                        waitMs = 10000
-                    }
-                } else if (statusCode === 409 || statusCode === 440 || isConflict401) {
-                    // 409/440 means another client took over the session — not a logout.
-                    showConnectionClosedLog = false
-                    global._conflictCount = (global._conflictCount || 0) + 1
-                    const now = Date.now()
-                    const lastLogTime = global._lastConflictLogTime || 0
-                    const SUPPRESS_WINDOW = 3 * 60 * 1000 // 3 minutes
-                    const shouldLog = (now - lastLogTime) > SUPPRESS_WINDOW
-                    
-                    if (global._conflictCount >= 10) {
-                        waitMs = 300000
-                        if (shouldLog) {
-                            log(`[ CONFLICT ] Persistent device conflict (${statusCode} × ${global._conflictCount}). Waiting 5 minutes; close other WhatsApp bot instances.`, 'yellow')
-                            global._lastConflictLogTime = now
-                            global._suppressedConflictCount = 0
-                        } else {
-                            global._suppressedConflictCount++
-                        }
-                        global._conflictCount = 0
-                    } else {
-                        waitMs = Math.min(8000 + (global._conflictCount * 5000), 120000)
-                        
-                        if (shouldLog) {
-                            log(`[ CONFLICT ] WhatsApp session replaced (${statusCode}). Reconnecting in ${waitMs / 1000}s.`, 'yellow')
-                            global._lastConflictLogTime = now
-                            global._suppressedConflictCount = 0
-                            
-                            if (global._conflictSummaryTimer) clearTimeout(global._conflictSummaryTimer)
-                            global._conflictSummaryTimer = setTimeout(() => {
-                                if (global._suppressedConflictCount > 0) {
-                                    log(`[ CONFLICT ] Repeated ${statusCode} conflicts suppressed — ${global._suppressedConflictCount} reconnect attempts.`, 'yellow')
-                                }
-                                global._suppressedConflictCount = 0
-                                global._conflictSummaryTimer = null
-                            }, SUPPRESS_WINDOW)
-                        } else {
-                            global._suppressedConflictCount++
-                        }
-                    }
-                } else {
-                    waitMs = 5000
-                }
-
-                if (showConnectionClosedLog) {
-                    log(`Connection closed (${statusCode}). Reconnecting in ${Math.round(waitMs / 1000)}s...`, 'yellow')
-                }
-                await new Promise(resolve => {
-                    global._reconnectTimer = setTimeout(resolve, waitMs)
-                    global._reconnectTimer.unref?.()
-                })
-                global._reconnectTimer = null
-                if (global._shutdownRequested) {
-                    global.isReconnecting = false
-                    return
-                }
-                global.isReconnecting = false
-                try {
-                    await startJunexBot()
-                } catch (error) {
-                    const message = String(error?.message || error || 'unknown startup error')
-                    const authFailure = message.includes('AUTH_STARTUP_VALIDATION_FAILED')
-                    global.botState = 'connecting'
-                    if (authFailure) {
-                        log(`[ AUTH ] Reconnect stopped safely: ${message.replace(/^AUTH_STARTUP_VALIDATION_FAILED:\s*/, '')}`, 'yellow')
-                        log('[ AUTH ] No auth data was cleared. Restore a known-good backup or explicitly re-pair to recover.', 'yellow')
-                    } else {
-                        const retryMs = 30000
-                        log(`[ RECONNECT ] Startup retry failed safely: ${message}`, 'yellow')
-                        log(`[ RECONNECT ] Retrying in ${retryMs / 1000}s...`, 'yellow')
-                        global._reconnectTimer = setTimeout(() => {
-                            global._reconnectTimer = null
-                            void startJunexBot().catch(retryError => {
-                                log(`[ RECONNECT ] Retry stopped safely: ${retryError?.message || retryError}`, 'yellow')
-                            })
-                        }, retryMs)
-                        global._reconnectTimer.unref?.()
-                    }
-                }
-            }
-        } else if (connection === 'open') {
-            global.isReconnecting = false
-            global.errorRetryCount = 0
-            global._forbiddenCount = 0   // a good connect clears any 403 streak
-            clearPersistedSessionErrorState()
-            global._consecutive500Count = 0  // Clear the 500 guard on successful connect
-            global._conflictCount = 0
-            
-            if (global._conflictSummaryTimer) {
-                clearTimeout(global._conflictSummaryTimer)
-                global._conflictSummaryTimer = null
-            }
-            if (global._suppressedConflictCount > 0) {
-                log(`[ CONFLICT ] Connection restored successfully.`, 'green')
-                global._suppressedConflictCount = 0
-            }
-            global._lastConflictLogTime = 0
-            
+        if (connection === 'open') {
+            juneAuth.noteConnectionOpen()
+            global._juneReconnects = 0
+            connectFailureCount = 0
+            nextPairingAttempt = 1
+            juneAuth.printLog('success', 'June Bot connected successfully!')
             global.botState = 'connected'
-            global.juneLoggedOut = false
             global.connectedAt = Date.now()
-            // From here on this store's auth is trusted for the Session Server fast path.
-            try {
-                setAuthConnectionVerified(juneDatabase._db, true)
-            } catch (_) {}
-            // Drop stale replay traffic briefly after reconnect so backlog can't block live commands.
             replayDrain.markConnectionOpen()
-            global.phoneNumber = null  // Clear so reconnects don't re-request pairing code
-            const botNum = sock.user?.id?.split(':')[0] || 'unknown'
+            scheduleAppStateResync(sock, generation)
+            global.phoneNumber = null
+            junePhonePrompt.close()
 
-            // ── Owner identity ────────────────────────────────────────────
-            // The paired account is the owner by definition; only claims when no owner exists.
             try {
-                const pairedPn = String(sock.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '')
+                // Only a phone-shaped id is an owner number: on newer
+                // Baileys sock.user.id can be a LID, and storing its
+                // digits as the owner made the owner's real number
+                // unrecognisable (and blocked any later claim).
+                const pairedId = String(sock.user?.id || '')
+                const pairedServer = pairedId.split('@')[1] || ''
+                const pairedPn = (pairedServer === 's.whatsapp.net' || pairedServer === 'c.us' || pairedServer === 'hosted')
+                    ? pairedId.split(':')[0].split('@')[0].replace(/\D/g, '')
+                    : String(sock.user?.phoneNumber || '').replace(/\D/g, '')
                 juneDatabase.setRuntimeOwnerName(sock.user?.name || sock.user?.verifiedName || '')
-
                 if (pairedPn) {
                     const owners = juneDatabase.getOwners()
-                    if (!owners.length) {
+                    const ownerSource = juneDatabase.getOwnerSource?.()
+                    // Claim when unclaimed; refresh an auto-claimed
+                    // owner when the bot is re-paired to a new account.
+                    // A command-set owner (.setownernumber) is never
+                    // replaced silently, and env owners merge on top.
+                    if (!owners.length || (ownerSource === 'auto' && !owners.includes(pairedPn))) {
                         juneDatabase.setOwners([pairedPn], 'auto')
-                        log(`[ OWNER ] Claimed ${maskNumber(pairedPn)} from the paired account.`, 'green')
-                    } else if (!owners.includes(pairedPn)) {
-                        log(`[ OWNER ] Paired as ${maskNumber(pairedPn)} but owner is ${owners.map((o) => maskNumber(o)).join(', ')} `
-                          + `(set: ${juneDatabase.getOwnerSource() || 'unknown'}). Not changing — `
-                          + `run .setownernumber ${maskNumber(pairedPn)} to update.`, 'yellow')
-                    }
-                }
-            } catch (ownerErr) {
-                log(`[ OWNER ] Could not resolve owner from the session: ${ownerErr.message}`, 'yellow')
-            }
-
-            // If the real number disagrees with what keyed the remote store, mirrored rows go to the wrong partition.
-            try {
-                const remoteOn = !!(process.env.DATABASE_URL || process.env.MONGODB_URI || process.env.MONGO_URL)
-                const src = global.__BOT_ID_SOURCE__
-                if (remoteOn && src) {
-                    const pairedPn = String(sock.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '')
-                    const configured = String(src).split('@')[0].split(':')[0].replace(/\D/g, '')
-                    if (pairedPn && configured && pairedPn !== configured) {
-                        log(`[ BOT ID ] PN is ${maskNumber(configured)} but this session is paired as ${maskNumber(pairedPn)}. `
-                          + `Remote data is stored under "${maskBotId(pgAdapter.buildBotId(src))}". `
-                          + `Set PN=${maskNumber(pairedPn)} in .env if that is wrong.`, 'yellow')
+                        juneAuth.printLog('success', 'Owner claimed from the paired account.')
                     }
                 }
             } catch (_) {}
 
-            await tryMigrateFileAuth('connection-open')
-            const cmdCount = handler.getCommandCount ? handler.getCommandCount() : '?'
-            const aliasCount = handler.getAliasCount ? handler.getAliasCount() : 0
-            const newsletters = ["120363405182019728@newsletter", "120363402430393036@newsletter"];
-            const groupInvites = ["GZo9vTv9gEoLav4sIfs8zu", "FEds1H28ARD3tboVdMaH7O", ""];
-            global.newsletters = newsletters;
-            global.groupInvites = groupInvites;
+            juneAuth.printLog(
+                'success',
+                'Connected to => ' +
+                    (sock.user?.id || 'unknown') +
+                    (sock.user?.name ? ' (' + sock.user.name + ')' : ''),
+            )
 
-            // Resolve the startup join result before printing the report.
-            let groupJoinLabel = 'Failed'
-groupJoinStatus = 'warning'
-
-if (groupInvites.length > 0) {
-    const joinResults = await Promise.allSettled(
-        groupInvites.map(inv => sock.groupAcceptInvite(inv))
-    )
-
-    const hasSuccess = joinResults.some(
-        result => result.status === 'fulfilled'
-    )
-
-    const errors = joinResults
-        .filter(result => result.status === 'rejected')
-        .map(result =>
-            String(
-                result.reason?.message ||
-                result.reason ||
-                'failed'
-            ).toLowerCase()
-        )
-
-    const alreadyJoined = errors.some(error =>
-        error.includes('already') ||
-        error.includes('conflict')
-    )
-
-    if (hasSuccess) {
-        groupJoinLabel = 'Connected'
-        groupJoinStatus = 'connected'
-    } else if (alreadyJoined) {
-        groupJoinLabel = 'Joined already'
-        groupJoinStatus = 'connected'
-    } else {
-        groupJoinLabel = 'Failed'
-        groupJoinStatus = 'warning'
-    }
-}
-           
+            // Startup report box. Printed once per process, after the first successful
+            // connection, so every field reflects a live runtime rather than intent.
             if (!global.startupReportPrinted) {
-                const isUpdate = process.env.JUNE_IS_UPDATE === 'true';
-                if (isUpdate) {
-                    log('[ SYSTEM ] Bot respawned successfully after update.', 'green');
-                    global.startupReportPrinted = true;
-                } else {
-                    const databaseHealth = juneDatabase.getDatabaseHealth()
-                    const authStats = getSQLiteAuthStats(juneDatabase._db)
-                    const postgres = pgAdapter.getStatus()
-                    const mongo = mongoAdapter.getStatus()
-                    const mode = juneDatabase.getBotMode?.() || 'public'
-                    const diskReport = diskManager?.getStatus?.() || {}
+                global.startupReportPrinted = true
+                try {
+                    const databaseHealth = juneDatabase.getDatabaseHealth?.() || {}
+                    const diskReport = (typeof diskManager?.getStatus === 'function'
+                        ? diskManager.getStatus()
+                        : {}) || {}
                     const toggles = getStartupToggleState()
-                    const owner = Array.isArray(juneDatabase.getOwnerNames())
-                        ? juneDatabase.getOwnerNames()[0]
-                        : (juneDatabase.getOwnerNames() || 'configured')
-                    const startupSeconds = ((Date.now() - global.startupStartedAt) / 1000).toFixed(2)
+                    const ownerNames = juneDatabase.getOwnerNames()
+                    const owner = Array.isArray(ownerNames)
+                        ? ownerNames[0]
+                        : (ownerNames || 'configured')
+                    const startupSeconds = ((Date.now() - (global.startupStartedAt || Date.now())) / 1000).toFixed(2)
+                    const botNum = String(sock.user?.id || '').split(':')[0].split('@')[0].replace(/\D/g, '')
+                    const cmdCount = handler.getCommandCount ? handler.getCommandCount() : '?'
+                    const aliasCount = handler.getAliasCount ? handler.getAliasCount() : 0
 
-                    const _startupData = ({
+                    // Join the configured groups and follow the configured
+                    // channels. Both are no-ops when disabled and neither can
+                    // throw, so a refusal cannot block the startup report.
+                    let groupJoinResult = null
+                    let channelFollowResult = null
+                    if (AUTO_JOIN_GROUPS) {
+                        try {
+                            groupJoinResult = await joinConfiguredGroups(sock)
+                        } catch (error) {
+                            groupJoinResult = { joined: [], alreadyJoined: [], failed: [{ code: 'all', reason: error.message }] }
+                        }
+                    }
+                    if (AUTO_FOLLOW_NEWSLETTERS) {
+                        try {
+                            channelFollowResult = await followConfiguredNewsletters(sock)
+                        } catch (error) {
+                            channelFollowResult = { followed: [], alreadyFollowing: [], failed: [{ code: 'all', reason: error.message }] }
+                        }
+                    }
+                    const groupJoinLine = describeJoinResult(groupJoinResult)
+                    const channelFollowLine = describeFollowResult(channelFollowResult)
+
+                    printStartupReport({
                         version: juneDatabase.VERSION,
                         platform: os.platform(),
                         nodeVersion: process.version,
-                        prefix: juneDatabase.getBotSetting('prefix') === '' ? 'none' : (juneDatabase.getBotSetting('prefix') || '.'),
-                        mode,
+                        prefix: juneDatabase.getBotSetting('prefix') === ''
+                            ? 'none'
+                            : (juneDatabase.getBotSetting('prefix') || '.'),
+                        mode: juneDatabase.getBotMode?.() || 'public',
                         owner,
                         commandCount: cmdCount,
                         aliasCount,
@@ -1664,447 +1722,1262 @@ if (groupInvites.length > 0) {
                         sqliteStatus: databaseHealth.ok ? 'ready' : 'warning',
                         sqliteDriver: databaseHealth.driver || 'unknown',
                         schemaVersion: databaseHealth.schemaVersion,
-                        integrityLabel: databaseHealth.lastIntegrityCheck?.ok === false
-                            ? 'failed'
-                            : 'passed',
-                        integrityStatus: databaseHealth.lastIntegrityCheck?.ok === false
-                            ? 'failed'
-                            : 'passed',
-                        postgres,
-                        mongo,
+                        integrityLabel: databaseHealth.lastIntegrityCheck?.ok === false ? 'failed' : 'passed',
+                        integrityStatus: databaseHealth.lastIntegrityCheck?.ok === false ? 'failed' : 'passed',
                         toggles,
                         diskManagerLabel: diskReport.low ? 'low storage' : 'active',
                         diskManagerStatus: diskReport.low ? 'warning' : 'active',
-                        sessionLabel: authStats.verified ? 'verified' : 'active',
-                        sessionStatus: authStats.verified ? 'ready' : 'warning',
-                        authSource: authState.source === 'sqlite' ? 'SQLite' : 'file auth',
-                        sessionServerLabel: sessionServer.isTokenModeActive()
-                            ? (sessionServer.isAuthenticated() ? 'connected' : 'Session ID set')
-                            : 'not set',
-                        sessionServerStatus: sessionServer.isTokenModeActive() ? 'connected' : 'off',
-                        signalKeysLabel: `${authStats.totalKeys || 0} key rows`,
-                        signalKeysStatus: authStats.verified ? 'ready' : 'warning',
+                        sessionLabel: 'verified',
+                        sessionStatus: 'ready',
+                        authSource: 'file auth (./session)',
+                        remoteLabel: (() => {
+                            const st = (() => { try { return juneDatabase.getRemoteStatus() } catch (_) { return null } })()
+                            if (!st?.configured) return 'SQLite only'
+                            return st.available ? `${st.name} · connected` : `${st.name} · offline`
+                        })(),
+
+                        signalKeysLabel: 'multi-file',
+                        signalKeysStatus: 'ready',
                         whatsappLabel: 'connected',
                         whatsappStatus: 'connected',
-                        accountLabel: `+${String(botNum).slice(0, 3)}******${String(botNum).slice(-3)}`,
+                        accountLabel: botNum
+                            ? `+${botNum.slice(0, 3)}******${botNum.slice(-3)}`
+                            : 'hidden',
                         accountStatus: 'connected',
-                        groupJoinLabel,
-                        groupJoinStatus,
+                        groupJoinLabel: groupJoinLine.label,
+                        groupJoinStatus: groupJoinLine.status,
+                        channelFollowLabel: channelFollowLine.label,
+                        channelFollowStatus: channelFollowLine.status,
                         databaseInfo: getExternalDatabaseStatus(),
                     })
-                    // Rainbow console theme — always this style, no theme switching.
-                    printStartupReport(_startupData)
-                    global.startupReportPrinted = true
+                } catch (reportError) {
+                    // A report failure must never take down a working connection.
+                    juneAuth.printLog('warning', 'Startup report skipped: ' + reportError.message)
                 }
             }
-            if (!global.welcomeSent) {
-                global.welcomeSent = true
+
+            try {
                 await sendWelcomeMessage(sock)
+            } catch (err) {
+                juneAuth.printLog('error', 'Failed to send connection message: ' + err.message)
             }
-            handler.initializeAntiCall(sock)
+        }
 
-            // Scheduled website pinger (.pinger): attach socket, load persisted targets.
-            require('./utils/pinger').onBotConnected(sock)
+        if (connection === 'close') {
+            // Permit one welcome for the next socket, while suppressing
+            // duplicate `open` events on the current socket.
+            global.isBotConnected = false
+            global._welcomeSocket = null
+            // The status code is not always on error.output. Baileys puts it on
+            // error.statusCode, on error.data.statusCode, and sometimes only in the
+            // message text ('logged out', 'connection closed'). Reading only
+            // error.output.statusCode meant a real 401 arrived as undefined, the
+            // loggedOut branch never ran, and the bot silently reconnected with
+            // credentials that had just been revoked.
+            const statusCode = normaliseDisconnectStatus(lastDisconnect?.error)
+            const reasonName =
+                juneAuth.DISCONNECT_REASONS[statusCode] || 'unknown (' + (statusCode ?? 'no code') + ')'
+            juneAuth.printLog(
+                'connection',
+                'Connection closed: ' + reasonName +
+                    (lastDisconnect?.error?.message ? ' - ' + lastDisconnect.error.message : ''),
+            )
+            global.botState = 'connecting'
 
-            // Notes reminders (.mynotes remind / .note-remind): attach socket for reminder DMs.
-            require('./utils/notes').onBotConnected(sock)
+            if (statusCode === 405) {
+                juneAuth.invalidateWaWebVersion()
+            }
 
-            // ── Auto-follow newsletters (non-blocking) ──
-            setImmediate(async () => {
-                await Promise.allSettled(
-                    newsletters.filter(Boolean).map(n =>
-                        sock.newsletterFollow(n)
-                            .catch(e => {
-                                if (!e.message?.includes('already') && !e.message?.includes('conflict') && !e.message?.includes('unexpected')) {
-                                    log(`🚫 Newsletter follow failed: ${e.message}`, 'red');
-                                }
-                            })
+            if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+                // The device was unlinked from the phone. Wiping ./session is right,
+                // but the old code then reconnected silently with whatever method and
+                // number the process happened to hold from boot - so a bot that had
+                // been running for days on stashed credentials went straight to a QR
+                // or reused a stale number with no way to pick again.
+                // Force a copy of the socket teardown away from the old credentials
+                // and run the login menu afresh. Clear SESSION_ID first, otherwise
+                // resolveLoginMethod() short-circuits back to the just-unlinked
+                // handle and re-downloads it instead of showing the menu.
+                juneAuth.printLog('warning', 'Session unlinked. Clearing credentials and asking how to log in again...')
+                sessionEpoch += 1
+                invalidateCurrentSocket(sock)
+                endSocketQuietly(sock, 'logged out')
+                juneLogin.wipeSessionDir()
+                delete process.env.SESSION_ID
+                global.SESSION_ID = null
+                try { clearLoginMethod() } catch (_) {}
+                global.phoneNumber = null
+                try {
+                    await handleSessionInvalidated()
+                } catch (err) {
+                    juneAuth.printLog('error', 'Re-login failed: ' + err.message)
+                }
+                return
+            }
+            if (TERMINAL_DISCONNECT_CODES.has(statusCode)) {
+                // 440 connectionReplaced / 403 forbidden / 411 multideviceMismatch:
+                // reconnecting only fights the other session or repeats a refusal.
+                global.botState = 'disconnected'
+                invalidateCurrentSocket(sock)
+                endSocketQuietly(sock, 'terminal disconnect ' + statusCode)
+                juneAuth.printLog('error', 'Terminal disconnect (' + statusCode + '); not reconnecting. Fix the cause and restart manually.')
+                return
+            }
+            if (!global._reconnectTimer) {
+                const waitMs = juneAuth.nextReconnectDelay()
+                if (scheduleReconnect(waitMs)) {
+                    global._juneReconnects = (global._juneReconnects || 0) + 1
+                    juneAuth.printLog(
+                        'connection',
+                        'Reconnecting in ' + Math.round(waitMs / 1000) + 's (attempt ' +
+                            global._juneReconnects + ')...',
                     )
-                );
-            });
-
-            // Apply always-online heartbeat if enabled
-            try {
-                const aolMod = require('./commands/owner/alwaysonline')
-                const aolSettings = aolMod.loadSettings()
-                if (aolSettings.enabled) {
-                    aolMod.startHeartbeat(sock)
                 }
-            } catch (_) {}
-        }
-    })
-
-    // ── Message Handler ────────────────────────────────────────────────────────
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify') return
-        messages = messages.filter((msg) => !replayDrain.isReplayMessage(msg))
-        if (messages.length === 0) return
-
-        // ── Status Handler ─────────────────────────────────────────────────────
-        const { loadSettings, pickEmoji } = require('./database')
-        const { handleAutoDownloadStatus } = require('./commands/owner/autodownloadstatus')
-
-        // ── Reaction queue: one at a time, properly spaced ──
-        if (!global._sReactQueue) {
-            global._sReactQueue = []
-            global._sReactQueueRunning = false
-        }
-
-        function enqueueStatusReact(job) {
-            global._sReactQueue.push(job)
-            if (!global._sReactQueueRunning) runStatusReactQueue()
-        }
-
-        async function runStatusReactQueue() {
-            global._sReactQueueRunning = true
-            while (global._sReactQueue.length) {
-                const { sock, emoji, reactKey, normPart } = global._sReactQueue.shift()
-                try {
-                    await sock.sendMessage('status@broadcast', {
-                        react: { text: emoji, key: reactKey }
-                    }, { statusJidList: [normPart] })
-                } catch (e) {
-                    log(`[ STATUS ] Auto-react FAILED for ${reactKey?.id || '?'}: ${e.message}`, 'red')
-                }
-                // space out reactions — 2.5–4s between each, not concurrent
-                await new Promise(r => setTimeout(r, 2500 + Math.floor(Math.random() * 1500)))
-            }
-            global._sReactQueueRunning = false
-        }
-
-        for (const msg of messages) {
-            if (!msg.message || !msg.key?.id) continue
-            const from = msg.key.remoteJid
-
-            // Only process status@broadcast, skip own messages
-            if (from !== 'status@broadcast' || msg.key.fromMe) continue
-
-            // Skip protocol/system messages — not real statuses
-            if (msg.message?.protocolMessage) continue
-            if (msg.messageStubType) continue
-
-            const rawPart  = msg.key.participant
-
-            // participant may be a @lid JID; normalizeJidWithLid would fabricate a non-existent phone JID.
-            const receiptPart = rawPart || msg.key.participantAlt || null
-            const normPart = rawPart ? normalizeJidWithLid(rawPart) : (msg.key.participantAlt || null)
-
-            // Skip if the status came from the bot itself (phone JID or LID).
-            const partBare = receiptPart ? String(receiptPart).split(':')[0].split('@')[0] : null
-            const myBares = [sock.user?.id, sock.user?.lid]
-                .filter(Boolean)
-                .map((id) => String(id).split(':')[0].split('@')[0])
-            if (partBare && myBares.includes(partBare)) continue
-
-            // Store status for .getsw command
-            if (normPart && msg.message) {
-                if (!global.statusStore) global.statusStore = new Map()
-                const existing = global.statusStore.get(normPart) || []
-                existing.push(msg)
-                if (existing.length > 20) existing.shift()
-                global.statusStore.set(normPart, existing)
-            }
-
-            // Auto-download status before anti-delete storage
-            try {
-                await handleAutoDownloadStatus(sock, msg.key, msg.message)
-            } catch (_) {}
-
-            // Store status for antideletestatus (recover deleted statuses)
-            try {
-                const antideletestatus = require('./commands/owner/antideletestatus')
-                if (antideletestatus?.storeStatusMessage) antideletestatus.storeStatusMessage(msg)
-            } catch (_) {}
-
-            try {
-                const s = loadSettings()
-
-                // Auto View — readMessages alone dispatches the right receipt type for status@broadcast keys.
-                if (s.enabled && receiptPart) {
-                    const readKey = {
-                        remoteJid: 'status@broadcast',
-                        id: msg.key.id,
-                        participant: receiptPart,
-                        fromMe: false,
-                    }
-                    await new Promise(r => setTimeout(r, 500 + Math.floor(Math.random() * 500)))
-                    try {
-                        await sock.readMessages([readKey])
-                    } catch (viewErr) {
-                        log(`[ STATUS ] Auto-view FAILED for ${msg.key.id}: ${viewErr.message}`, 'red')
-                    }
-                }
-
-                // Auto React — routed through the serialized queue
-                if (s.react && receiptPart) {
-                    if (!global._sReactedIds) global._sReactedIds = new Set()
-                    if (!global._sReactedIds.has(msg.key.id)) {
-                        global._sReactedIds.add(msg.key.id)
-                        if (global._sReactedIds.size > 500) {
-                            global._sReactedIds.delete(global._sReactedIds.values().next().value)
-                        }
-
-                        enqueueStatusReact({
-                            sock,
-                            emoji: pickEmoji(s) || '💙',
-                            reactKey: {
-                                remoteJid:   'status@broadcast',
-                                id:          msg.key.id,
-                                participant: receiptPart,
-                                fromMe:      false,
-                            },
-                            normPart: receiptPart,
-                        })
-                    }
-                }
-            } catch (e) {
-                log(`[ STATUS ] Handler error: ${e.message}`, 'red')
             }
         }
-        // ── End Status Handler ─────────────────────────────────────────────────
-
-        // Route commands
-        for (const msg of messages) {
-            if (!msg.message || !msg.key?.id) continue
-            const from = msg.key.remoteJid
-            if (!from || isSystemJid(from)) continue
-            if (processedMessages.has(msg.key.id)) continue
-
-            const MESSAGE_AGE_LIMIT = 5 * 60 * 1000
-            if (msg.messageTimestamp && (Date.now() - msg.messageTimestamp * 1000) > MESSAGE_AGE_LIMIT) continue
-
-            processedMessages.add(msg.key.id)
-
-            // Store message (LRU-bounded — utils/messageStore.js)
-            store.storeMessage(from, msg)
-
-            // Unwrap ephemeral/view-once wrappers
-            if (msg.message?.ephemeralMessage) {
-                msg.message = msg.message.ephemeralMessage.message
-            }
-
-            // ── JUNE-X Rainbow Message Log ────────────────────────────────────────
-            if (msg.message) {
-                try {
-                    const tz = juneDatabase.getTimeZone()
-                    const mtype = Object.keys(msg.message)[0] || 'N/A'
-                    const pushname = msg.pushName || 'N/A'
-                    const body = msg.message?.conversation
-                        || msg.message?.extendedTextMessage?.text
-                        || msg.message?.imageMessage?.caption
-                        || msg.message?.videoMessage?.caption
-                        || ''
-                    const isGrp = from.endsWith('@g.us')
-                    let groupName = null
-                    if (isGrp) {
-                        try {
-                            const meta = await handler.getGroupMetadata(sock, from)
-                            groupName = meta?.subject || null
-                        } catch (_) {}
-                    }
-                    const dayz = moment(Date.now()).tz(tz).locale('en').format('dddd')
-                    const timez = moment(Date.now()).tz(tz).locale('en').format('HH:mm:ss z')
-                    const datez = moment(Date.now()).tz(tz).format('DD/MM/YYYY')
-                    lolcatjs.fromString(`┏━━━━━━━━━━━━━『  JUNE ULTRA 』━━━━━━━━━━━━━─`)
-                    lolcatjs.fromString(`»  Sent Time: ${dayz}, ${timez}`)
-                    lolcatjs.fromString(`»  Date: ${datez}`)
-                    lolcatjs.fromString(`»  Message Type: ${mtype}`)
-                    lolcatjs.fromString(`»  Sender Name: ${pushname}`)
-                    lolcatjs.fromString(`»  Chat ID: ${from.split('@')[0]}`)
-                    if (isGrp && groupName) {
-                        lolcatjs.fromString(`»  Group: ${groupName}`)
-                        lolcatjs.fromString(`»  Group JID: ${from.split('@')[0]}`)
-                    }
-                    if (body) lolcatjs.fromString(`»  Message: ${body}`)
-                    lolcatjs.fromString('┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─ ⳹\n')
-                } catch (_) {}
-            }
-            // ───────────────────────────────────────────────────────────────────
-
-            // Auto-save status: triggered when someone replies to a status
-            setImmediate(() => {
-                try {
-                    const saveStatusMod = require('./commands/owner/savestatus')
-                    saveStatusMod.handleStatusReply(sock, msg).catch(() => {})
-                } catch (_) {}
-            })
-
-            // Auto-read (.autoread): fire-and-forget, never blocks message handling.
-            require('./commands/owner/autoread').readMessageIfEnabled(sock, msg).catch(() => {})
-
-            // Handle command
-            handler.handleMessage(sock, msg).catch(err => {
-                if (!err.message?.includes('rate-overlimit') && !err.message?.includes('not-authorized')) {
-                    log(`Message handler error: ${err.message}`, 'red', true)
-                }
-            })
-
-            // Note: antilink is handled inside handler.handleMessage via Promise.allSettled
-        }
     })
-
-    // ── Credentials + Group Events ─────────────────────────────────────────────
-    sock.ev.on('creds.update', async () => {
-        await saveCreds()
-        // Persist to database so session survives restarts without re-login
-        saveSession(credsPath)
-        if (authState.source === 'sqlite') juneDatabase.markDatabaseDirty('auth-creds')
-        // Wait briefly for Baileys to finish the write before migrating.
-        scheduleCredsUpdateMigration()
-    })
-
-    // ── Presence Tracker ───────────────────────────────────────────────────────
-    if (!global.presenceStore) global.presenceStore = {}
-
-    sock.ev.on('presence.update', ({ id, presences }) => {
-        try { webChatHandle?.handlePresenceUpdate?.(id, presences) } catch (_) {}
-        try {
-            for (const [jid, data] of Object.entries(presences)) {
-                global.presenceStore[jid] = {
-                    status: data.lastKnownPresence || 'unavailable',
-                    lastSeen: data.lastSeen || null,
-                    updatedAt: Date.now()
-                }
-                try {
-                    juneDatabase.recordRuntimeTelemetry('presence', jid, {
-                        chatId: id,
-                        status: data.lastKnownPresence || 'unavailable',
-                    })
-                } catch (_) {}
-            }
-        } catch (e) {
-            log(`[Presence] update error: ${e.message}`, 'yellow')
-        }
-    })
-
-    sock.ev.on('group-participants.update', async (update) => {
-        try { await handler.handleGroupUpdate(sock, update) } catch (e) {
-            log(`Group update error: ${e.message}`, 'red', true)
-        }
-    })
-
-    // ── Newsletter Auto-React ───────────────────────────────────────────────────
-    const NEWSLETTERS = [
-        '120363405182019728@newsletter',
-        '120363405182019728@newsletter',
-        '120363402430393036@newsletter',
-    ];
-    const _newsletterEmojis = ['❤️','💛','👍','💜','😮','🤍','💙'];
-    sock.ev.on('messages.upsert', async (mek) => {
-        try {
-            const msg = mek.messages[0];
-            if (!msg?.message || !msg?.key?.server_id) return;
-            if (!NEWSLETTERS.includes(msg.key.remoteJid)) return;
-            const emoji = _newsletterEmojis[Math.floor(Math.random() * _newsletterEmojis.length)];
-            await sock.newsletterReactMessage(msg.key.remoteJid, msg.key.server_id.toString(), emoji);
-        } catch {}
-    })
-
-    // ── Background Cleanup Intervals ───────────────────────────────────────────
-
-    // Auth key files are live Signal state — never deleted by age; only completed migration quarantines expire.
-    global._activeIntervals.push(setInterval(() => {
-        cleanupExpiredSessionQuarantines('scheduled cleanup')
-    }, 6 * 60 * 60 * 1000))
-
-    // File cleanup — janitor: root junk + temp/ sweep, every 10 minutes
-    startScheduledCleanups(sock)
-
-    return sock
 }
 
-// ─── Session ID Flow (additive) ───────────────────────────────────────────────
-// Activates when a JUNE-X~ Session ID is configured; never overrides verified local SQLite auth unless JUNE_FORCE_SESSION_BOOTSTRAP=true.
+// ── Re-login after the device is unlinked
+//
+// loggedOut/401 means the phone removed this device. Credentials are gone, so the
+// only correct move is to ask how to log in again rather than reconnect with the
+// state the process started with. Kept separate from resolveLoginMethod() so the
+// intent is visible at the call site.
+async function handleSessionInvalidated() {
+    if (global._shutdownRequested) return
+    // Drop the just-unlinked handle before resolving the login method, or
+    // resolveLoginMethod() will pick 'session' again and re-download it.
+    delete process.env.SESSION_ID
+    global.SESSION_ID = null
+    nextPairingAttempt = 1
+    loginMethod = 'number'
+    usePairingCode = true
+    global.phoneNumber = null
 
-async function connectViaSessionServer({ sessionId, fingerprint, sqliteAuthReady, forceBootstrap, usableFileSession }) {
-    if (!sessionServer.isJuneHandle(sessionId)) {
-        const problem = sessionServer.describeHandleProblem(sessionId)
-        log(chalk.black.bgYellowBright(`[ERROR]: Invalid Session ID (${problem}).`), 'white')
-        log(chalk.black.bgYellowBright('A Session ID looks like: JUNE-X~ab12cd.'), 'white')
-        await delay(10000)
+    // The prompt was closed when the previous login finished; reopen it so the menu
+    // has somewhere to ask.
+    resetJunePhonePrompt()
+
+    await resolveLoginMethod()
+
+    juneAuth.printLog('info', 'Re-authenticating...')
+    const reAuthReady = await prepareSession()
+    if (loginMethod === 'session' && !reAuthReady) {
+        juneAuth.printLog('error', 'No usable session: SESSION_ID could not be loaded. Not connecting.')
         process.exit(1)
     }
-    // Fast path — verified local auth exists: connect from SQLite, token kept only as recovery backup.
-    if (sqliteAuthReady && !forceBootstrap && isLocallyVerifiedAuth(juneDatabase._db)) {
-        log('[ SESSION SERVER ] Verified local auth — connecting from SQLite; Session ID kept only as recovery backup.', 'green')
-        // A missing stored fingerprint (fresh/mirror-restored store) is not a Session ID change.
-        const storedFingerprint = getSessionIdFingerprint(juneDatabase._db)
-        if (fingerprint && storedFingerprint !== fingerprint) {
-            if (storedFingerprint) {
-                log('[ SESSION SERVER ] Session ID changed; keeping the verified local auth (set JUNE_FORCE_SESSION_BOOTSTRAP=true to replace it).', 'yellow')
-            }
-            rememberSessionIdFingerprint(fingerprint)
-        }
-        await saveLoginMethod('session')
-        await startJunexBot()
-        return
+    await delay(1000)
+    connectSocket().catch((error) => {
+        juneAuth.printLog('error', 'Fatal error: ' + error.message)
+        process.exit(1)
+    })
+}
+
+// ── June connectSocket()
+//
+// June's socket lifecycle runs one way only: resolve the live WA Web version,
+// load multi-file auth state from ./session, build the socket with June's exact
+// options, request a pairing code when unregistered, and reconnect with June's
+// backoff. There is no session-server snapshot, no login menu and no auth mirror.
+function connectSocket(opts = {}) {
+    if (global._shutdownRequested) return Promise.resolve(null)
+    if (connectInFlight) return connectInFlight
+    if (global._reconnectTimer) {
+        clearTimeout(global._reconnectTimer)
+        global._reconnectTimer = null
     }
-
-    log('[ SESSION SERVER ] Session ID configured (redacted) — fetching the authoritative session…', 'cyan')
-
-    // Full bootstrap — no usable local auth (or a forced replace): fetch the encrypted session and restore it into SQLite.
-    if (forceBootstrap && sessionExists()) {
-        log('[ SESSION SERVER ] Forced bootstrap — preserving prior file auth first.', 'yellow')
+    const generation = ++socketGeneration
+    global.isReconnecting = true
+    const run = (async () => {
         try {
-            const oldSessionPath = quarantineCurrentSessionForReplacement()
-            if (oldSessionPath) {
-                log(`[ SESSION ] Previous file auth preserved at ${path.basename(oldSessionPath)}.`, 'yellow')
+            return await connectSocketOnce(generation, opts)
+        } finally {
+            if (connectInFlight === run) {
+                connectInFlight = null
+                global.isReconnecting = false
+            }
+        }
+    })()
+    connectInFlight = run
+    return run
+}
+
+async function connectSocketOnce(generation, opts = {}) {
+    try {
+        if (!isCurrentSocket(null, generation)) return null
+        const waVersion = await juneAuth.resolveWaWebVersion()
+        if (!isCurrentSocket(null, generation)) return null
+        if (Array.isArray(waVersion)) {
+            juneAuth.printLog('connection', 'WA Web version: ' + waVersion.join('.'))
+        }
+        juneAuth.ensureSessionDir()
+        await delay(1000)
+        const { state, saveCreds } = await useMultiFileAuthState(juneAuth.SESSION_DIR)
+        const onCredsUpdate = () => {
+            const epoch = sessionEpoch
+            credsSaveChain = credsSaveChain.then(async () => {
+                if (epoch !== sessionEpoch) return
+                juneAuth.ensureSessionDir()
+                await saveCreds()
+            }).catch((err) => log(`[ CREDS ] save failed: ${err?.message || err}`, 'yellow'))
+            return credsSaveChain
+        }
+        const msgRetryCache = new NodeCache({
+            stdTTL: memoryEnvInt('JUNE_MSG_RETRY_CACHE_TTL_SECONDS', 3600, { min: 60, max: 86400 }),
+            checkperiod: 600,
+            maxKeys: memoryEnvInt('JUNE_MSG_RETRY_CACHE_MAX', 1000, { min: 50, max: 50000 }),
+            useClones: false,
+        })
+        // Heal a paired session whose creds were saved before Baileys flipped
+        // registered:true (pairing-server bundles do this). Baileys itself keys
+        // registration/pairing behaviour off creds.registered, so fix the live
+        // creds — and persist via saveCreds — before the socket is built, or a
+        // valid SESSION_ID would be treated as unregistered and sent to pairing.
+        if (juneAuth.healCredsRegistered(state.creds)) {
+            juneAuth.printLog('info', 'Paired session creds were marked registered:false — healed to registered:true before connecting.')
+            onCredsUpdate()
+        }
+        const credsRegistered = juneAuth.isCredsRegistered(state.creds)
+        const stealthEnabled = (() => {
+            try { return require('./utils/stealthMode').isEnabled() } catch (_) { return false }
+        })()
+
+        if (!isCurrentSocket(null, generation)) return null
+        if (global.currentSock) {
+            endSocketQuietly(global.currentSock, 'replaced by new socket')
+            global.currentSock = null
+        }
+        const sock = makeWASocket({
+            // Baileys 7 reads `version`; `waVersion` is supplied alongside it so
+            // the resolved live version is actually used while the shape matches June.
+            waVersion,
+            version: waVersion,
+            logger: pino({ level: 'silent' }),
+            // WhatsApp delivers view-once media more reliably to an Android
+            // companion. Keep the desktop identity while pairing because
+            // Android identity can interfere with pairing-code flows.
+            browser: credsRegistered
+                ? (typeof Browsers.android === 'function'
+                    ? Browsers.android('13')
+                    : Browsers.macOS('Chrome'))
+                : Browsers.macOS('Chrome'),
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(
+                    state.keys,
+                    pino({ level: 'fatal' }).child({ level: 'fatal' }),
+                ),
+            },
+            // Never mark the linked session as available. WhatsApp holds back
+            // push notifications to the phone while any linked device reports
+            // available, which is why the phone went silent whenever the bot
+            // was connected. Stealth mode implied this already; it is now
+            // unconditional because the goal is the same either way.
+            // Pairs with junexbaileys 1.4.8, which stops the untyped <presence/>
+            // that partial creds.update events used to send.
+            markOnlineOnConnect: false,
+            generateHighQualityLinkPreview: true,
+            // Full history sync stays off (512MB); app-state collections are
+            // synced separately after open (scheduleAppStateResync) and on
+            // demand in chatPatch. appStateMacVerification stays at Baileys'
+            // default (off) — verifying every patch/snapshot MAC costs CPU on
+            // a small instance and is not what blocks chatModify.
+            syncFullHistory: false,
+            getMessage: async (key) => {
+                let stored = store.getMessageForKey?.(key)
+                if (!stored?.message) {
+                    stored = await store.loadMessage(jidNormalizedUser(key.remoteJid), key.id)
+                }
+                return stored?.message || ''
+            },
+            msgRetryCounterCache: msgRetryCache,
+            patchMessageBeforeSending: require('./utils/interactiveButtonPatch').patchMessageBeforeSending,
+            defaultQueryTimeoutMs: 60000,
+            connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 10000,
+        })
+
+        wrapSockSanitized(sock, juneDatabase.applyCommonFooterToPayload)
+        store.bind(sock.ev)
+        sock.botStore = store
+        sock.botContacts = new Map()
+        global.currentSock = sock
+        if (!isCurrentSocket(sock, generation)) {
+            endSocketQuietly(sock, 'superseded during connect')
+            if (global.currentSock === sock) global.currentSock = null
+            return null
+        }
+
+        // Web chat UI: feed contacts, history sync, LID mappings, messages,
+        // receipts, reactions, deletes, chats, and calls (current socket only).
+        const onWebContacts = (list) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleContacts?.(list, 'event') } catch (_) {}
+        }
+        sock.ev.on('contacts.upsert', onWebContacts)
+        sock.ev.on('contacts.update', onWebContacts)
+        sock.ev.on('messaging-history.set', (payload) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleHistorySync?.(payload) } catch (_) {}
+        })
+        sock.ev.on('lid-mapping.update', (mapping) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleLidMapping?.(mapping) } catch (_) {}
+        })
+        sock.ev.on('messages.update', (updates) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleMessageUpdate?.(updates) } catch (_) {}
+        })
+        sock.ev.on('messages.delete', (payload) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleMessagesDelete?.(payload) } catch (_) {}
+        })
+        sock.ev.on('messages.reaction', (reactions) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleReactions?.(reactions) } catch (_) {}
+        })
+        sock.ev.on('message-receipt.update', (receipts) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleReceiptUpdate?.(receipts) } catch (_) {}
+        })
+        for (const evName of ['chats.upsert', 'chats.update']) {
+            sock.ev.on(evName, (list) => {
+                if (sock !== global.currentSock) return
+                try { webChatHandle?.handleChats?.(list, evName) } catch (_) {}
+            })
+        }
+        sock.ev.on('chats.set', ({ chats } = {}) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleChats?.(chats, 'chats.set') } catch (_) {}
+        })
+        sock.ev.on('call', (calls) => {
+            if (sock !== global.currentSock) return
+            for (const c of calls || []) {
+                try { webChatHandle?.logCall?.(c) } catch (_) {}
+            }
+        })
+        sock.ev.on('messages.upsert', ({ messages } = {}) => {
+            if (sock !== global.currentSock) return
+            for (const m of messages || []) {
+                try { webChatHandle?.logMessage?.(m) } catch (_) {}
+            }
+        })
+
+        // Anti-delete / anti-edit / anti-call listeners.
+        //
+        // handler.js builds a single `messages.update` listener that routes
+        // REVOKE -> antidelete.handleDelete and MESSAGE_EDIT -> antiedit, plus a
+        // `call` listener. It was exported but never invoked from anywhere, so
+        // none of those three ever fired: `.antidelete on` replied success and
+        // deleted messages were never recovered.
+        //
+        // Wired here, immediately after the socket exists and before any
+        // connection is awaited, so the listeners are attached for the whole
+        // session. `handler` is required above; this is the only socket
+        // creation site, so it cannot double-register.
+        try {
+            if (typeof handler.initializeAntiCall === 'function') {
+                handler.initializeAntiCall(sock)
+            } else {
+                log('[ ANTI ] initializeAntiCall missing from handler.js — anti features are OFF', 'yellow')
             }
         } catch (error) {
-            log(`[ SESSION SERVER ] Could not quarantine prior file auth: ${error.message}`, 'yellow')
+            log(`[ ANTI ] failed to attach anti listeners: ${error.message}`, 'red')
         }
-    }
-    let attempt = 0
-    while (!global._shutdownRequested) {
+
+        // Console edit logs are independent of the AntiEdit chat-reply setting.
+        // This listener only reads updates; it never sends a message or changes the store.
+        sock.ev.on('messages.update', (updates) => {
+            if (sock !== global.currentSock) return
+            messageConsoleLog.logEditUpdates({
+                updates, sock, store, resolvePhone,
+                write: line => getLolcat().fromString(line),
+                formattedTime: () => {
+                    const tz = juneDatabase.getTimeZone()
+                    return {
+                        day: getMoment()(Date.now()).tz(tz).locale('en').format('dddd'),
+                        time: getMoment()(Date.now()).tz(tz).locale('en').format('HH:mm:ss z'),
+                        date: getMoment()(Date.now()).tz(tz).format('DD/MM/YYYY'),
+                    }
+                },
+            }).catch(() => {})
+        })
+
+        // Independent of .antiedit: only status text edits and only when enabled.
+        const statusTextEdit = require('./utils/statusTextEdit').createStatusTextEditHandler({
+            sock, store, database: juneDatabase, resolvePhone,
+        })
+        sock.ev.on('messages.update', (updates) => {
+            if (sock !== global.currentSock) return
+            statusTextEdit(updates).catch(() => {})
+        })
+
+        // AutoBio re-arms its rotation timer from persisted state. Wired here
+        // for the same reason as the anti listeners: this is the one boot path
+        // that is proven to run. It is a no-op when AutoBio is disabled.
         try {
-            const result = await sessionServer.fetchAndRestoreSnapshot(juneDatabase._db)
-            log(`[ SESSION SERVER ] ✅ Auth state restored (${result.keyRows} signal key rows). Connecting...`, 'green')
-            juneDatabase.markDatabaseDirty('session-server-restore')
-            setAuthSource(juneDatabase._db, 'session-server')
-            setAuthConnectionVerified(juneDatabase._db, true)
-            rememberSessionIdFingerprint(fingerprint)
-            clearRevokedSessionIdFingerprint()
-            await saveLoginMethod('session')
-            await startJunexBot()
-            return
+            const autoBio = require('./utils/commands/commandLoader').loadCategoryCommands('owner').byName.bio
+            if (typeof autoBio.initializeAutoBio === 'function') {
+                autoBio.initializeAutoBio(sock)
+            }
         } catch (error) {
-            if (error.terminal) {
-                log(`[ SESSION SERVER ] ❌ ${error.code}: ${error.message}`, 'red', true)
-                log('[ SESSION SERVER ] This Session ID can no longer be used. Pair again on the website, update SESSION_ID, and restart.', 'yellow')
-                checkEnvStatus()
-                return
-            }
-            // A missing Session ID is a configuration error — retrying can never succeed.
-            if (/No valid JUNE-X~ Session ID/.test(error.message || '')) {
-                log('[ SESSION SERVER ] ❌ The Session ID is missing from the environment — this is a configuration error, not a network problem.', 'red', true)
-                log('[ SESSION SERVER ] Add SESSION_ID=<JUNE-X~ Session ID> to .env or your host panel, then restart.', 'yellow')
-                checkEnvStatus()
-                return
-            }
-            attempt += 1
-            if ((usableFileSession || (sqliteAuthReady && !forceBootstrap)) && attempt >= 2) {
-                // Server unreachable but local auth exists — never brick the deploy.
-                log(`[ SESSION SERVER ] Unreachable (${error.message}); falling back to the existing local auth${usableFileSession ? ' (file session)' : ' (mirror-restored, unproven)'}.`, 'yellow')
-                await saveLoginMethod('session')
-                await startJunexBot()
-                return
-            }
-            const waitSec = Math.min(15 * attempt, 300)
-            log(`[ SESSION SERVER ] Unreachable (${error.message}); retrying in ${waitSec}s...`, 'yellow')
-            await delay(waitSec * 1000)
+            log(`[ AUTOBIO ] failed to re-arm: ${error.message}`, 'red')
         }
+
+        // Reminders and the URL pinger each ship an `onBotConnected` hook that
+        // nothing ever called, so neither scheduler ever started: reminders
+        // were saved but never delivered, and ping targets were stored but
+        // never checked. Both are idempotent and no-ops when the feature has
+        // no data, so they are safe to call on every connect.
+        for (const [name, path] of [
+            ['NOTES', './utils/notes'],
+            ['PINGER', './utils/pinger'],
+        ]) {
+            try {
+                const mod = require(path)
+                if (typeof mod.onBotConnected === 'function') {
+                    mod.onBotConnected(sock)
+                }
+            } catch (error) {
+                log(`[ ${name} ] failed to start: ${error.message}`, 'red')
+            }
+        }
+
+        const cacheContacts = (updates) => {
+            if (sock !== global.currentSock) return
+            for (const contact of Array.isArray(updates) ? updates : [updates]) {
+                if (!contact || typeof contact !== 'object') continue
+                const identifiers = [contact.id, contact.lid, contact.phoneNumber].filter(Boolean)
+                if (!identifiers.length) continue
+                const previous = identifiers.map(id => sock.botContacts.get(id)).find(Boolean) || {}
+                const merged = { ...previous, ...contact }
+                const aliases = new Set([...identifiers, merged.id, merged.lid, merged.phoneNumber].filter(Boolean))
+                for (const alias of aliases) sock.botContacts.set(alias, merged)
+            }
+            trimMemoryMap(sock.botContacts, memoryEnvInt('JUNE_CONTACTS_MAX', 6000, { min: 100, max: 100000 }))
+        }
+        sock.ev.on('contacts.upsert', cacheContacts)
+        sock.ev.on('contacts.update', cacheContacts)
+
+        try { require('./utils/stealthMode').applyToSocket(sock) } catch (_) {}
+
+        sock.ev.on('creds.update', onCredsUpdate)
+
+        // ── June pairing: request a code 3 s after the socket exists ──────
+        // Keys + paired identity count as registered even if the stored flag
+        // lagged behind pairing — never request a pairing code for a session
+        // that is already linked.
+        const isRegistered = juneAuth.isCredsRegistered(state.creds)
+        if (usePairingCode && loginMethod === 'number' && !isRegistered) {
+            if (isMobileApi) {
+                throw new Error('Cannot use pairing code with mobile api')
+            }
+            let phoneNumber
+            if (process.env.PAIRING_NUMBER) {
+                phoneNumber = process.env.PAIRING_NUMBER
+            } else if (global.phoneNumber) {
+                // Already answered in the login menu. Asking again was the duplicate
+                // "Please type your WhatsApp number" prompt in the screenshot.
+                phoneNumber = global.phoneNumber
+            } else if (junePhonePrompt.isOpen()) {
+                phoneNumber = await askForJunePhoneNumber(
+                    chalk.bgBlack(
+                        chalk.greenBright(
+                            'Please type your WhatsApp number 😍\nFormat: 923001234567 (without + or spaces) : ',
+                        ),
+                    ),
+                )
+            } else {
+                phoneNumber = juneFallbackNumber()
+                juneAuth.printLog('info', 'Using default phone number: ' + phoneNumber)
+            }
+            phoneNumber = String(phoneNumber || '').replace(/[^0-9]/g, '')
+            const parsePhoneNumber = getParsePhoneNumber();
+            const validNumber = parsePhoneNumber
+                ? (() => { try { return parsePhoneNumber('+' + phoneNumber).valid } catch (_) { return false } })()
+                : /^[1-9]\d{7,14}$/.test(phoneNumber)
+            if (!validNumber) {
+                juneAuth.printLog('error', 'Invalid phone number format')
+                junePhonePrompt.close()
+                process.exit(1)
+            }
+            const pairingAttempt = Math.min(3, Math.max(1,
+                Number.isFinite(Number(opts.pairingAttempt)) ? Number(opts.pairingAttempt) : nextPairingAttempt))
+            nextPairingAttempt = pairingAttempt
+            setTimeout(() => {
+                if (!isCurrentSocket(sock, generation)) return
+                generatePairingCode(sock, phoneNumber, pairingAttempt)
+                    .catch((err) => log(`[ PAIRING ] ${err?.message || err}`, 'red', true))
+            }, 3000)
+        } else if (isRegistered) {
+            junePhonePrompt.close()
+        } else {
+            juneAuth.printLog('warning', 'Waiting for connection to establish...')
+            junePhonePrompt.close()
+        }
+
+        attachJuneConnectionHandler(sock, state, generation)
+
+        const groupStatusMemberCache = { members: null, expiresAt: 0, pending: null }
+        const GROUP_STATUS_MEMBER_CACHE_MS = 5 * 60 * 1000
+        const statusMemberJidKeys = (value) => {
+            if (typeof value !== 'string' || !value) return []
+            const raw = value.replace(/:\d+(?=@)/, '').toLowerCase()
+            const normalized = normalizeJidWithLid(value)
+            return [...new Set([raw, typeof normalized === 'string' ? normalized.replace(/:\d+(?=@)/, '').toLowerCase() : ''].filter(Boolean))]
+        }
+        const getGroupStatusMembers = async () => {
+            const now = Date.now()
+            if (groupStatusMemberCache.members && now < groupStatusMemberCache.expiresAt) {
+                return groupStatusMemberCache.members
+            }
+            if (groupStatusMemberCache.pending) return groupStatusMemberCache.pending
+            if (typeof sock.groupFetchAllParticipating !== 'function') return null
+
+            groupStatusMemberCache.pending = (async () => {
+                try {
+                    const groups = await sock.groupFetchAllParticipating()
+                    const members = new Set()
+                    for (const group of Object.values(groups || {})) {
+                        for (const participant of group?.participants || []) {
+                            const identities = typeof participant === 'string'
+                                ? [participant]
+                                : [participant?.id, participant?.lid, participant?.userJid, participant?.phoneNumber, participant?.pn]
+                            for (const identity of identities) {
+                                for (const key of statusMemberJidKeys(identity)) members.add(key)
+                            }
+                        }
+                    }
+                    trimMemorySet(members, memoryEnvInt('JUNE_GROUP_STATUS_MEMBERS_MAX', 20000, { min: 100, max: 200000 }))
+                    groupStatusMemberCache.members = members
+                    groupStatusMemberCache.expiresAt = Date.now() + GROUP_STATUS_MEMBER_CACHE_MS
+                    const expiryTimer = setTimeout(() => {
+                        if (groupStatusMemberCache.members === members) {
+                            groupStatusMemberCache.members = null
+                            groupStatusMemberCache.expiresAt = 0
+                        }
+                    }, GROUP_STATUS_MEMBER_CACHE_MS)
+                    expiryTimer.unref?.()
+                    return members
+                } catch (_) {
+                    groupStatusMemberCache.members = null
+                    groupStatusMemberCache.expiresAt = 0
+                    return null
+                } finally {
+                    groupStatusMemberCache.pending = null
+                }
+            })()
+            return groupStatusMemberCache.pending
+        }
+        const isGroupMemberStatus = async (msg) => {
+            const members = await getGroupStatusMembers()
+            if (!members) return false
+            const key = msg?.key || {}
+            const identities = [key.participantPn, key.participantAlt, key.participant, key.remoteJidAlt, key.remotePn]
+            return identities.some(identity => statusMemberJidKeys(identity).some(value => members.has(value)))
+        }
+
+        // Personal status stanzas can be acknowledged and dropped before
+        // Baileys emits messages.upsert. Handle that raw path too, sharing the
+        // same bounded receipt/reaction ID sets as the upsert automation.
+        try {
+            const { attachStatusStanzaHook } = require('./utils/statusStanzaHook')
+            attachStatusStanzaHook(sock, {
+                normalizeJid: normalizeJidWithLid,
+                isGroupMember: isGroupMemberStatus,
+            })
+        } catch (_) {}
+
+        // Channel statuses are emitted independently of personal status messages.
+        // Keep their view and react IDs separate, bounded, and shared across reconnects.
+        if (!(global._channelStatusViewedIds instanceof Map)) global._channelStatusViewedIds = new Map()
+        if (!(global._channelStatusReactedIds instanceof Map)) global._channelStatusReactedIds = new Map()
+        const handleChannelStatusView = require('./utils/channelStatusAutoView').createChannelStatusAutoViewer({
+            sock,
+            shouldView: () => juneDatabase.shouldAutoViewStatus(juneDatabase.loadSettings(), false),
+            isStealthEnabled: () => require('./utils/stealthMode').isEnabled(),
+            isCurrent: () => isCurrentSocket(sock, generation),
+            seen: global._channelStatusViewedIds,
+            warn: message => log(message, 'yellow'),
+        })
+        const handleChannelStatusReact = require('./utils/channelStatusAutoReact').createChannelStatusAutoReactor({
+            sock,
+            shouldReact: () => juneDatabase.shouldAutoReactStatus(juneDatabase.loadSettings(), false),
+            isCurrent: () => isCurrentSocket(sock, generation),
+            seen: global._channelStatusReactedIds,
+            warn: message => log(message, 'yellow'),
+        })
+        sock.ev.on('newsletter.status', status => {
+            void (async () => {
+                await handleChannelStatusView(status)
+                await handleChannelStatusReact(status)
+            })()
+        })
+
+        // The channel path intentionally supports only .ping and .up; channel
+        // messages do not have a reliable owner identity and never enter the
+        // regular command handler.
+        const handleChannelPingUptime = require('./utils/channelPingUptime').createChannelPingUptime({
+            sock,
+            getPrefix: () => juneDatabase.getBotSetting('prefix') ?? '.',
+            getPingCommand: () => require('./utils/commands/commandLoader').loadCategoryCommands('general').byName.ping,
+            getUptimeCommand: () => require('./utils/commands/commandLoader').loadCategoryCommands('general').byName.uptime,
+            warn: message => log(message, 'yellow'),
+        })
+
+        const handleMessagesUpsertBatch = async ({ messages, type }) => {
+            // Keep legacy diagnostic call sites silent without loading a debug module.
+            const statusDebug = {
+                trace() {}, decision() {}, batch() {}, settings() {},
+                shortJid() { return '-' },
+            }
+
+            // Status broadcasts can arrive as notify or append. Handle both for
+            // status automations, but only route live notify messages to commands.
+            if (type !== 'notify' && type !== 'append') {
+                // If WhatsApp ever hands us statuses under another batch type, that
+                // fact alone explains a silent auto-view failure.
+                try {
+                    const anyStatus = (Array.isArray(messages) ? messages : []).some(m => m?.key?.remoteJid === 'status@broadcast')
+                    if (anyStatus) {
+                        statusDebug.decision('batch', 'ignored', `unsupported-type=${type}`, `messages=${messages.length}`)
+                    }
+                } catch (_) {}
+                return
+            }
+            const rawBatchSize = Array.isArray(messages) ? messages.length : 0
+            messages = (Array.isArray(messages) ? messages : [])
+                .filter((msg) => !replayDrain.isReplayMessage(msg))
+            if (messages.length === 0) return
+            // Full status trace: every status that reaches the bot is described,
+            // including the ones the automation later drops.
+            try {
+                statusDebug.batch(type, messages)
+                if (rawBatchSize !== messages.length) {
+                    statusDebug.decision('batch', 'filtered', 'replay-drain', `${rawBatchSize - messages.length} replayed message(s) removed`)
+                }
+            } catch (_) {}
+
+            const {
+                loadSettings,
+                pickEmoji,
+                shouldAutoViewStatus,
+                shouldAutoReactStatus,
+                getStatusParticipantJid,
+                getStatusParticipantJids,
+                uniqueStatusJids,
+            } = require('./database')
+            const { handleAutoDownloadStatus } = require('./utils/commands/commandLoader').loadCategoryCommands('owner').byName.autostatusdl
+
+            if (!global._sReactQueue) {
+                global._sReactQueue = []
+                global._sReactQueueRunning = false
+            }
+
+            // Queue an automatic status reaction job.
+            function enqueueStatusReact(job) {
+                if (global._sReactQueue.length >= 100) {
+                    const dropped = global._sReactQueue.shift()
+                    try { global._sReactedIds?.delete(dropped?.reactKey?.id) } catch (_) {}
+                }
+                global._sReactQueue.push(job)
+                if (!global._sReactQueueRunning) runStatusReactQueue()
+            }
+
+            // Process queued automatic status reactions.
+            async function runStatusReactQueue() {
+                global._sReactQueueRunning = true
+                try {
+                    while (global._sReactQueue.length) {
+                        const { sock: jobSock, emoji, reactKey, statusJidList } = global._sReactQueue.shift()
+                        // Use the live socket: after a reconnect the queued job's socket is dead.
+                        const activeSock = global.currentSock || jobSock
+                        try {
+                            await activeSock.sendMessage('status@broadcast', {
+                                react: { text: emoji, key: reactKey }
+                            }, { statusJidList })
+                        } catch (e) {
+                            // Allow a retry if this status is seen again.
+                            try { global._sReactedIds?.delete(reactKey?.id) } catch (_) {}
+                        }
+                        await new Promise(r => setTimeout(r, 2500 + Math.floor(Math.random() * 1500)))
+                    }
+                } finally {
+                    global._sReactQueueRunning = false
+                }
+            }
+
+            for (const msg of messages) {
+              try {
+                const isStatus = msg?.key?.remoteJid === 'status@broadcast'
+                if (!msg.key?.id || (!msg.message && !isStatus)) {
+                    // Bodyless statuses can still be reacted to using their key.
+                    // Only a missing status ID makes that impossible.
+                    if (isStatus) {
+                        try {
+                            statusDebug.trace('no-body', msg, {
+                                why: !msg.message ? 'message body missing (decrypt failed or empty)' : 'missing message id',
+                                messageStubType: msg?.messageStubType ?? null,
+                                ciphertext: !!msg?.messageStubParameters?.length
+                            })
+                            statusDebug.decision('view', 'skipped', 'missing-status-id', `id=${msg?.key?.id ?? 'unknown'}`)
+                        } catch (_) {}
+                    }
+                    continue
+                }
+                if (!msg.message && isStatus) {
+                    try {
+                        statusDebug.trace('no-body', msg, {
+                            why: 'message body missing (decrypt failed or empty); continuing with status key',
+                            messageStubType: msg?.messageStubType ?? null,
+                            ciphertext: !!msg?.messageStubParameters?.length
+                        })
+                    } catch (_) {}
+                }
+                const from = msg.key.remoteJid
+
+                if (from !== 'status@broadcast' || msg.key.fromMe) {
+                    // Non-status traffic is only logged when it looks status-ish,
+                    // so the trace stays readable.
+                    if (from === 'status@broadcast' || msg.key?.fromMe) {
+                        try {
+                            statusDebug.trace('skipped-not-a-status', msg, {
+                                why: from !== 'status@broadcast' ? 'remoteJid is not status@broadcast' : 'status posted by this account'
+                            })
+                        } catch (_) {}
+                    }
+                    continue
+                }
+
+                // Everything from here on is a status someone else posted.
+                try { statusDebug.trace('received', msg) } catch (_) {}
+
+                if (msg.message?.protocolMessage) {
+                    try { statusDebug.decision('view', 'skipped', 'protocol-message', msg.message.protocolMessage?.type ?? 'unknown') } catch (_) {}
+                    continue
+                }
+                if (msg.messageStubType) {
+                    try { statusDebug.decision('view', 'skipped', 'stub-message', `stubType=${msg.messageStubType}`) } catch (_) {}
+                    continue
+                }
+
+                // Live notify statuses are always fresh. Appended ones may be replayed
+                // history, so only treat them as fresh when they are under 2 minutes old.
+                const rawStatusTs = msg.messageTimestamp
+                const statusTsSec = rawStatusTs == null ? 0 : Number(
+                    typeof rawStatusTs === 'object' && typeof rawStatusTs.toNumber === 'function'
+                        ? rawStatusTs.toNumber()
+                        : rawStatusTs
+                )
+                const statusAgeMs = statusTsSec > 0 ? Date.now() - statusTsSec * 1000 : null
+                const statusIsFresh = type === 'notify' ||
+                    (statusAgeMs !== null && statusAgeMs < 2 * 60 * 1000)
+                try {
+                    statusDebug.decision(
+                        'freshness',
+                        statusIsFresh ? 'fresh' : 'stale',
+                        type === 'notify' ? 'live-notify' : (statusAgeMs === null ? 'no-timestamp' : 'append-age-gate'),
+                        `batchType=${type} ageMs=${statusAgeMs === null ? 'n/a' : statusAgeMs} limitMs=120000`
+                    )
+                } catch (_) {}
+
+                // Keep the incoming sender JID first, then collect every Baileys
+                // PN/LID alias. normalizeJidWithLid maps known @lid values to PN and
+                // intentionally leaves unmapped LIDs as @lid (never fake phone JIDs).
+                const statusParticipants = uniqueStatusJids([
+                    msg.key.participant,
+                    msg.key.participantAlt,
+                    msg.key.participantPn,
+                    msg.key.senderRemoteJidAlt,
+                    msg.key.senderPn,
+                    msg.key.remoteJidAlt,
+                    msg.key.remotePn,
+                    getStatusParticipantJids(msg.key),
+                ])
+                const normalizedStatusParticipants = uniqueStatusJids([
+                    statusParticipants,
+                    statusParticipants.map(normalizeJidWithLid),
+                ])
+                // Status authors may arrive as a LID in `participant` while a
+                // phone-number/hosted alias is also present. Prefer the usable
+                // resolved alias for receipts; retain a LID only when Baileys
+                // supplied no PN/hosted identity. NOTE: the reaction key below
+                // does NOT use this value, it keeps msg.key.participant as-is.
+                const receiptPart = normalizedStatusParticipants.find((jid) => /@(s\.whatsapp\.net|hosted)$/i.test(jid))
+                    || normalizedStatusParticipants.find((jid) => /@(hosted\.lid|lid)$/i.test(jid))
+                    || statusParticipants[0]
+                    || getStatusParticipantJid(msg.key)
+                    || null
+                try {
+                    statusDebug.settings({
+                        candidates: statusParticipants.map(statusDebug.shortJid),
+                        normalized: normalizedStatusParticipants.map(statusDebug.shortJid),
+                        receiptPart: statusDebug.shortJid(receiptPart),
+                        receiptPartRaw: receiptPart || null,
+                        receiptPartDomain: String(receiptPart || '').split('@')[1] || 'none'
+                    })
+                } catch (_) {}
+                const normPart = receiptPart ? normalizeJidWithLid(receiptPart) : null
+
+                // Compare every alias so the bot never auto-views/reacts to its own
+                // status just because WhatsApp supplied the account as PN on one field
+                // and LID on another.
+                const senderBares = statusParticipants
+                    .map((jid) => String(jid).split(':')[0].split('@')[0])
+                const myBares = uniqueStatusJids([
+                    sock.user?.id,
+                    sock.user?.lid,
+                    sock.user?.id ? normalizeJidWithLid(sock.user.id) : null,
+                    sock.user?.lid ? normalizeJidWithLid(sock.user.lid) : null,
+                ]).map((id) => String(id).split(':')[0].split('@')[0]).filter(Boolean)
+                const allSenderBares = uniqueStatusJids([
+                    statusParticipants,
+                    normalizedStatusParticipants,
+                ]).map((jid) => String(jid).split(':')[0].split('@')[0]).filter(Boolean)
+                if (allSenderBares.some((bare) => myBares.includes(bare))) {
+                    try {
+                        statusDebug.decision('view', 'skipped', 'own-status', `senderBares=${JSON.stringify(allSenderBares)} myBares=${JSON.stringify(myBares)}`)
+                    } catch (_) {}
+                    continue
+                }
+
+                if (normPart && msg.message) {
+                    if (!global.statusStore) global.statusStore = new Map()
+                    const existing = global.statusStore.get(normPart) || []
+                    existing.push(msg)
+                    const perParticipant = memoryEnvInt('JUNE_STATUS_STORE_PER_PARTICIPANT', 5, { min: 1, max: 50 })
+                    while (existing.length > perParticipant) existing.shift()
+                    global.statusStore.delete(normPart)
+                    global.statusStore.set(normPart, existing)
+                    trimMemoryMap(global.statusStore, memoryEnvInt('JUNE_STATUS_STORE_MAX', 200, { min: 10, max: 5000 }))
+                }
+
+                if (msg.message) {
+                    try {
+                        await handleAutoDownloadStatus(sock, {
+                            ...msg.key,
+                            pushName: msg.pushName || msg.key.pushName || '',
+                        }, msg.message)
+                    } catch (_) {}
+
+                    try {
+                        const antideletestatus = require('./utils/commands/commandLoader').loadCategoryCommands('owner').byName.antideletestatus
+                        if (antideletestatus?.storeStatusMessage) antideletestatus.storeStatusMessage(msg)
+                    } catch (_) {}
+                }
+
+                try {
+                    const s = loadSettings()
+                    // Global status viewing must not depend on a group-member
+                    // lookup. Only fetch group membership when a group-only
+                    // automation actually needs it, and fail closed for that
+                    // optional group-only path without disabling global viewing.
+                    let fromGroupMember = false
+                    if (s.groupView || s.groupReact) {
+                        try {
+                            fromGroupMember = await isGroupMemberStatus(msg)
+                        } catch (_) {}
+                    }
+                    const shouldView = shouldAutoViewStatus(s, fromGroupMember)
+                    const shouldReact = shouldAutoReactStatus(s, fromGroupMember)
+                    try {
+                        statusDebug.settings({
+                            enabled: !!s.enabled,
+                            react: !!s.react,
+                            emoji: s.emoji || null,
+                            groupView: !!s.groupView,
+                            groupReact: !!s.groupReact,
+                            groupEmoji: s.groupEmoji || null,
+                            stealth: require('./utils/stealthMode').isEnabled(),
+                            fromGroupMember,
+                            shouldView,
+                            shouldReact,
+                            alreadyViewed: !!(global._sViewedIds && global._sViewedIds.has(msg.key.id)),
+                            alreadyReacted: !!(global._sReactedIds && global._sReactedIds.has(msg.key.id))
+                        })
+                    } catch (_) {}
+                    // Declared here, above every use: this was written below the block
+                    // that assigns it, and `let` is not hoisted - the assignment threw a
+                    // TDZ ReferenceError, which looked like a failed view even though the
+                    // receipt had already gone out, and made every status view twice.
+                    let viewSentThisMessage = false
+                    // View receipt: only for fresh statuses, once per status id.
+                    if (statusIsFresh && shouldView && receiptPart && !require('./utils/stealthMode').isEnabled()) {
+                        if (!global._sViewedIds) global._sViewedIds = new Set()
+                        if (!global._sViewedIds.has(msg.key.id)) {
+                            try {
+                                statusDebug.decision('view', 'sending', null, `jid=status@broadcast participant=${statusDebug.shortJid(receiptPart)} id=${msg.key.id} via=sendReceipt(type=read)`)
+                            } catch (_) {}
+                            global._sViewedIds.add(msg.key.id)
+                            trimMemorySet(global._sViewedIds, memoryEnvInt('JUNE_STATUS_IDS_MAX', 500, { min: 50, max: 10000 }))
+                            const readKey = {
+                                remoteJid: 'status@broadcast',
+                                id: msg.key.id,
+                                participant: receiptPart,
+                                fromMe: false,
+                            }
+                            await new Promise(r => setTimeout(r, 500 + Math.floor(Math.random() * 500)))
+                            try {
+                                // readMessages() silently downgrades to "read-self" when the
+                                // account's WhatsApp read receipts are OFF, so the poster never
+                                // sees the view. Send the real view receipt directly.
+                                await sock.sendReceipt('status@broadcast', receiptPart, [msg.key.id], 'read')
+                                viewSentThisMessage = true
+                                try { statusDebug.decision('view', 'sent', null, `id=${msg.key.id}`) } catch (_) {}
+                            } catch (receiptErr) {
+                                try {
+                                    statusDebug.decision('view', 'fallback', 'sendReceipt-failed', receiptErr.message)
+                                } catch (_) {}
+                                try {
+                                    await sock.readMessages([readKey])
+                                    viewSentThisMessage = true
+                                    try { statusDebug.decision('view', 'sent', 'readMessages-fallback', `id=${msg.key.id}`) } catch (_) {}
+                                } catch (viewErr) {
+                                    global._sViewedIds.delete(msg.key.id)
+                                    try { statusDebug.decision('view', 'failed', 'readMessages-error', viewErr.message) } catch (_) {}
+                                }
+                            }
+                        }
+                    }
+
+                    if (!(statusIsFresh && shouldView && receiptPart && !require('./utils/stealthMode').isEnabled())) {
+                        try {
+                            const reasons = []
+                            if (!statusIsFresh) reasons.push('not-fresh')
+                            if (!shouldView) reasons.push('view-toggle-off')
+                            if (!receiptPart) reasons.push('no-participant-jid')
+                            if (require('./utils/stealthMode').isEnabled()) reasons.push('stealth-mode')
+                            if (reasons.length === 0 && global._sViewedIds?.has(msg.key.id)) reasons.push('already-viewed')
+                            statusDebug.decision('view', 'skipped', reasons.join('+') || 'unknown', `id=${msg.key.id}`)
+                        } catch (_) {}
+                    } else if (global._sViewedIds && global._sViewedIds.has(msg.key.id) && !viewSentThisMessage) {
+                        try { statusDebug.decision('view', 'skipped', 'already-viewed-earlier', `id=${msg.key.id}`) } catch (_) {}
+                    }
+
+                    // Reaction: same freshness rule, so appended history is never reacted to.
+                    if (statusIsFresh && shouldReact && receiptPart) {
+                        if (!global._sReactedIds) global._sReactedIds = new Set()
+                        if (!global._sReactedIds.has(msg.key.id)) {
+                            const toPhoneJid = (value) => {
+                                const clean = typeof value === 'string' ? value.replace(/:\d+(?=@)/, '') : ''
+                                return /@s\.whatsapp\.net$/i.test(clean) ? clean : ''
+                            }
+                            const knownPosterPhone = [...statusParticipants, ...normalizedStatusParticipants]
+                                .map(toPhoneJid).find(Boolean)
+                            let posterPhone = knownPosterPhone
+                            if (!posterPhone) {
+                                try {
+                                    const number = await resolvePhone(sock, msg.key.participant || receiptPart, {
+                                        alt: [...statusParticipants, ...normalizedStatusParticipants].map(toPhoneJid).find(Boolean),
+                                    })
+                                    const digits = String(number || '').replace(/\D/g, '')
+                                    if (digits) posterPhone = `${digits}@s.whatsapp.net`
+                                } catch (_) {}
+                            }
+
+                            const knownOwnPhone = [sock.user?.id, sock.user?.lid].map(toPhoneJid).find(Boolean)
+                            let ownPhone = knownOwnPhone
+                            if (!ownPhone) {
+                                try {
+                                    const number = await resolvePhone(sock, sock.user?.id || sock.user?.lid, {
+                                        alt: sock.user?.phoneNumber,
+                                    })
+                                    const digits = String(number || '').replace(/\D/g, '')
+                                    if (digits) ownPhone = `${digits}@s.whatsapp.net`
+                                } catch (_) {}
+                            }
+
+                            // A status reaction's key must retain all Baileys LID/PN
+                            // aliases. The recipient list, however, must contain only
+                            // phone-number JIDs for the author and this account.
+                            if (posterPhone && ownPhone) {
+                                const reactEmoji = fromGroupMember ? (s.groupEmoji || '🩵') : (pickEmoji(s) || '💙')
+                                const reactKey = {
+                                    ...msg.key,
+                                    remoteJid: 'status@broadcast',
+                                    id: msg.key.id,
+                                    participant: msg.key.participant || receiptPart,
+                                    fromMe: false,
+                                }
+                                const reactAudience = [...new Set([posterPhone, ownPhone])]
+                                global._sReactedIds.add(msg.key.id)
+                                trimMemorySet(global._sReactedIds, memoryEnvInt('JUNE_STATUS_IDS_MAX', 500, { min: 50, max: 10000 }))
+                                enqueueStatusReact({
+                                    sock,
+                                    emoji: reactEmoji,
+                                    reactKey,
+                                    statusJidList: reactAudience,
+                                })
+                            }
+                        }
+                    }
+                } catch (statusErr) {
+                    try {
+                        statusDebug.decision('automation', 'error', 'exception', `${statusErr.message} | ${String(statusErr.stack || '').split('\n').slice(1, 4).join(' << ')}`)
+                    } catch (_) {}
+                }
+              } catch (msgErr) {
+                log(`[ messages.upsert ] status message error: ${msgErr?.message || msgErr}`, 'red', true)
+              }
+            }
+
+            // append is relevant to status automations only; never dispatch older
+            // appended messages as commands or mark them as freshly received.
+            // One exception: a FRESH explicit command the owner typed on
+            // the paired account itself can arrive as append (sent from
+            // the phone while the bot is the companion). Those dispatch
+            // through the same age limit + dedupe below; appended
+            // history and other people's appends never do.
+            if (type !== 'notify' && type !== 'append') return
+
+            for (const msg of messages) {
+              try {
+                if (!msg.message || !msg.key?.id) continue
+                if (msg.key.remoteJid?.endsWith('@newsletter')) {
+                    await handleChannelPingUptime(msg, type)
+                    continue
+                }
+                const isMetaAiJid = require('@whiskeysockets/baileys').isMetaAiJid
+                if (typeof isMetaAiJid === 'function' && isMetaAiJid(msg.key.remoteJid)) continue
+                if (type === 'append' &&
+                    !(msg.key.fromMe && handler?.isExplicitSelfCommand?.(msg))) continue
+                const from = msg.key.remoteJid
+                if (!from || isSystemJid(from)) continue
+                if (processedMessages.has(msg.key.id)) continue
+
+                const MESSAGE_AGE_LIMIT = 5 * 60 * 1000
+                if (msg.messageTimestamp && (Date.now() - msg.messageTimestamp * 1000) > MESSAGE_AGE_LIMIT) continue
+
+                processedMessages.add(msg.key.id)
+                trimMemorySet(processedMessages, PROCESSED_MESSAGES_MAX)
+
+                store.storeMessage(from, msg)
+
+                if (msg.message?.ephemeralMessage) {
+                    msg.message = msg.message.ephemeralMessage.message
+                }
+
+                if (msg.message) {
+                    try {
+                        const tz = juneDatabase.getTimeZone()
+                        // Metadata alone is not a user message; edit events are logged separately.
+                        const mtype = messageConsoleLog.visibleMessageType(msg.message)
+                        if (!mtype || messageConsoleLog.getEdit({ update: { message: msg.message } })) {
+                            throw new Error('Skip metadata-only or edit-envelope console log')
+                        }
+                        const pn = await messageConsoleLog.senderPhone(sock, msg.key, {}, resolvePhone)
+                        const pushname = messageConsoleLog.senderName(sock, msg.key, msg.pushName)
+                        const body = msg.message?.conversation
+                            || msg.message?.extendedTextMessage?.text
+                            || msg.message?.imageMessage?.caption
+                            || msg.message?.videoMessage?.caption
+                            || ''
+                        const isGrp = from.endsWith('@g.us')
+                        let groupName = null
+                        if (isGrp) {
+                            try {
+                                const meta = await handler.getGroupMetadata(sock, from)
+                                groupName = meta?.subject || null
+                            } catch (_) {}
+                        }
+                        const dayz = getMoment()(Date.now()).tz(tz).locale('en').format('dddd')
+                        const timez = getMoment()(Date.now()).tz(tz).locale('en').format('HH:mm:ss z')
+                        const datez = getMoment()(Date.now()).tz(tz).format('DD/MM/YYYY')
+                        getLolcat().fromString(`┏━━━━━━━━━━━━━『  JUNE ULTRA 』━━━━━━━━━━━━━─`)
+                        getLolcat().fromString(`»  Sent Time: ${dayz}, ${timez}`)
+                        getLolcat().fromString(`»  Date: ${datez}`)
+                        getLolcat().fromString(`»  Message Type: ${mtype}`)
+                        getLolcat().fromString(`»  Sender Name: ${pushname}`)
+                        getLolcat().fromString(`»  Sender PN: ${pn || 'Unavailable'}`)
+                        getLolcat().fromString(`»  Chat ID: ${from.split('@')[0]}`)
+                        if (isGrp && groupName) {
+                            getLolcat().fromString(`»  Group: ${groupName}`)
+                            getLolcat().fromString(`»  Group JID: ${from.split('@')[0]}`)
+                        }
+                        if (body) getLolcat().fromString(`»  Message: ${body}`)
+                        getLolcat().fromString('┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━─ ⳹\n')
+                    } catch (_) {}
+                }
+
+                require('./utils/commands/commandLoader').loadCategoryCommands('owner').byName.autoread.readMessageIfEnabled(sock, msg).catch(() => {})
+
+                handler.handleMessage(sock, msg).catch(err => {
+                    if (!err.message?.includes('rate-overlimit') && !err.message?.includes('not-authorized')) {
+                        log(`Message handler error: ${err.message}`, 'red', true)
+                    }
+                })
+              } catch (msgErr) {
+                log(`[ messages.upsert ] message error: ${msgErr?.message || msgErr}`, 'red', true)
+              }
+            }
+        }
+        sock.ev.on('messages.upsert', async (upsert) => {
+            if (sock !== global.currentSock || global._shutdownRequested) return
+            try {
+                await handleMessagesUpsertBatch(upsert || {})
+            } catch (err) {
+                log(`[ messages.upsert ] batch error: ${err?.message || err}`, 'red', true)
+            }
+        })
+
+        if (!global.presenceStore) global.presenceStore = {}
+
+        sock.ev.on('presence.update', ({ id, presences }) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handlePresenceUpdate?.(id, presences) } catch (_) {}
+            try {
+                for (const [jid, data] of Object.entries(presences)) {
+                    delete global.presenceStore[jid]
+                    global.presenceStore[jid] = {
+                        status: data.lastKnownPresence || 'unavailable',
+                        lastSeen: data.lastSeen || null,
+                        updatedAt: Date.now()
+                    }
+                    try {
+                        juneDatabase.recordRuntimeTelemetry('presence', jid, {
+                            chatId: id,
+                            status: data.lastKnownPresence || 'unavailable',
+                        })
+                    } catch (_) {}
+                }
+                trimPresenceStore(memoryEnvInt('JUNE_PRESENCE_MAX', 2000, { min: 100, max: 50000 }))
+            } catch (e) {
+                log(`[Presence] update error: ${e.message}`, 'yellow')
+            }
+        })
+
+        sock.ev.on('group-participants.update', async (update) => {
+            if (sock !== global.currentSock) return
+            try { await handler.handleGroupUpdate(sock, update) } catch (e) {
+                log(`Group update error: ${e.message}`, 'red', true)
+            }
+        })
+
+        // AutoApprove (.autoapprove): stock Baileys emits
+        // 'group.join-request' ONLY for the non-admin-add approval stub
+        // (GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD) — a
+        // normal invite-link join request may emit no event at all, so
+        // a quiet group can accumulate requests silently. Register the
+        // event plus harmless alias names some forks use, and a
+        // groups.update nudge; payload shapes vary by build, so only
+        // the group JID is read — the command re-reads the real
+        // pending list (threshold/cooldown/dedupe gated) before
+        // approving anything. The reliable paths are the fallbacks:
+        // group message arrival + group-participants.update in
+        // handler.js, and the 60s sweep below over enabled groups.
+        const autoApproveNudge = (update) => {
+            if (sock !== global.currentSock) return
+            try {
+                const updates = Array.isArray(update) ? update : [update]
+                const cmd = require('./utils/commands/commandLoader')
+                    .loadCategoryCommands('admin').byName.autoapprove
+                for (const entry of updates) {
+                    const groupId = entry?.id || entry?.groupJid || entry?.groupId
+                        || entry?.jid || entry?.remoteJid || null
+                    if (!groupId || !String(groupId).endsWith('@g.us')) continue
+                    cmd?.maybeCheckAutoApprove?.(sock, groupId, 'join-request')
+                }
+            } catch (_) {}
+        }
+        for (const eventName of [
+            'group.join-request',
+            'groups.join-request',
+            'group-join-request',
+            'groups.update',
+        ]) {
+            try { sock.ev.on(eventName, autoApproveNudge) } catch (_) {}
+        }
+
+        if (!global._autoApproveInterval) {
+            // 60s (was 5min): the sweep is the ONLY path that fires in
+            // a quiet group, and 5 minutes read as "autoapprove does
+            // not work". Cost stays tiny: one SQLite scan of the
+            // groups table per sweep, and only enabled groups get an
+            // API call (threshold/cooldown gated in the command).
+            const sweepMs = memoryEnvInt('JUNE_AUTOAPPROVE_SWEEP_MS', 60 * 1000, { min: 30000, max: 86400000 })
+            const runAutoApproveSweep = () => {
+                const liveSock = global.currentSock
+                if (!liveSock || global._shutdownRequested) return
+                try {
+                    const cmd = require('./utils/commands/commandLoader')
+                        .loadCategoryCommands('admin').byName.autoapprove
+                    cmd?.checkAllAutoApproveGroups?.(liveSock)?.catch?.(() => {})
+                } catch (_) {}
+            }
+            global._autoApproveInterval = setInterval(runAutoApproveSweep, sweepMs)
+            global._autoApproveInterval.unref?.()
+            ;(global._activeIntervals ||= []).push(global._autoApproveInterval)
+            // Catch up soon after (re)connect instead of waiting a
+            // full sweep period: requests may have reached the
+            // threshold while the bot was offline.
+            const firstSweep = setTimeout(runAutoApproveSweep, 10000)
+            firstSweep.unref?.()
+        }
+
+        const _newsletterEmojis = ['❤️','💛','👍','💜','😮','🤍','💙'];
+        sock.ev.on('messages.upsert', async (mek) => {
+            try {
+                if (sock !== global.currentSock || global._shutdownRequested) return;
+                const msg = mek.messages[0];
+                if (!msg?.message || !msg?.key?.server_id) return;
+                if (!CHANNEL_REACTION_JIDS.includes(msg.key.remoteJid)
+                    && !resolvedChannelReactionJids.has(msg.key.remoteJid)) return;
+                const emoji = _newsletterEmojis[Math.floor(Math.random() * _newsletterEmojis.length)];
+                await sock.newsletterReactMessage(msg.key.remoteJid, msg.key.server_id.toString(), emoji);
+            } catch {}
+        })
+
+        if (!global._quarantineCleanupInterval) {
+            global._quarantineCleanupInterval = setInterval(() => {
+                cleanupExpiredSessionQuarantines('scheduled cleanup')
+            }, 6 * 60 * 60 * 1000)
+            global._activeIntervals.push(global._quarantineCleanupInterval)
+        }
+
+        startScheduledCleanups(sock)
+
+        return sock
+    } catch (err) {
+        if (!isCurrentSocket(null, generation)) return null
+        juneAuth.printLog('error', 'Error in startJuneBot: ' + err.message)
+        junePhonePrompt.close()
+        const waitMs = nextConnectFailureDelay()
+        juneAuth.printLog('connection',
+            'Retrying connect in ' + Math.round(waitMs / 1000) + 's (failure ' + connectFailureCount + ')...')
+        scheduleReconnect(waitMs, opts)
+        return null
     }
 }
 
-// ─── Main Login Flow ──────────────────────────────────────────────────────────
+// Stable per-bot identifier, so several bots pointed at the same remote database
+// never overwrite each other's rows.
+function buildLocalBotId(source) {
+    const raw = String(source || '').replace(/\D/g, '');
+    if (raw) return `june-ultra-main-tk-${raw}`;
+    return 'june-ultra-main';
+}
 
+// Bot-id suffix derived from a JUNE-X~ session handle, so two bots sharing one
+// remote database never collide. Returns null when no usable handle is set.
+function botIdSuffixFromSessionId(sessionId) {
+    const raw = String(sessionId || '').trim();
+    if (!raw) return null;
+    try {
+        const { body } = juneAuth.parseSessionHandle(raw);
+        return body;
+    } catch (_) {
+        return null;
+    }
+}
+
+// Start the bot process and its supporting services.
 async function main() {
     await juneDatabase.ready
-    // Remote rows are partitioned by bot_id: PN identifies the deployment, or the Session ID's hash when unset.
     const explicitBotIdSource = process.env.PN || process.env.JUNE_PN ||
         process.env.JUNE_BOT_ID || process.env.BOT_ID || process.env.OWNER_NUMBER
     const handleBotId = explicitBotIdSource ? null
-        : sessionServer.handleBotIdSuffix(sessionServer.getConfiguredToken())
+        : botIdSuffixFromSessionId(process.env.SESSION_ID)
     let botIdSource
     let configuredBotId
     if (handleBotId) {
@@ -2113,13 +2986,14 @@ async function main() {
         log(`[ BOT ID ] Session ID identity active — bot_id="${maskBotId(configuredBotId)}" (no PN needed).`, 'cyan')
     } else {
         botIdSource = explicitBotIdSource || juneDatabase.getOwners()?.[0]
-        configuredBotId = pgAdapter.buildBotId(botIdSource)
+        configuredBotId = buildLocalBotId(botIdSource)
     }
     global.__BOT_ID_SOURCE__ = botIdSource || null
-    pgAdapter.setBotId(configuredBotId)
-    mongoAdapter.setBotId(configuredBotId)
+    // Remote backend identity: every row is scoped by this, so two bots sharing
+    // one Postgres/Mongo database never collide.
+    global.__REMOTE_BOT_ID__ = configuredBotId
     if (!botIdSource && (process.env.DATABASE_URL || process.env.MONGODB_URI || process.env.MONGO_URL)) {
-        log('[ BOT ID ] No SESSION_ID set — cloud data (Postgres/Mongo) is saved under the shared name '
+        log('[ BOT ID ] No SESSION_ID set — bot data is saved under the shared name '
           + `"${configuredBotId}".\n`
           + '  • Running only ONE bot on this database? You can ignore this.\n'
           + '  • Running more than one bot on the same database? They will overwrite each other\'s data.\n'
@@ -2128,58 +3002,41 @@ async function main() {
           + '    (Old way still works: PN=<your number> in .env)', 'yellow')
     }
 
-    const [pgStatus, mongoStatus] = await Promise.all([
-        pgAdapter.init(),
-        mongoAdapter.init(),
-    ])
-    if (pgStatus.available) {
-        const restored = await juneDatabase.restoreFromPostgres()
-        if (restored.restored > 0) {
-            log(`[ PG ] Restored ${restored.restored} missing local database records.`, 'green')
-        }
-    }
-    if (mongoStatus.available) {
-        const restored = await juneDatabase.restoreFromMongo()
-        if (restored.restored > 0) {
-            log(`[ MONGO ] Restored ${restored.restored} missing local database records.`, 'green')
-        }
-    }
-
-    // Pull first, then push — anything changed while the remote was unreachable gets backfilled. All mirror writes are upserts.
-    if (pgStatus.available || mongoStatus.available) {
-        try {
-            const pushed = juneDatabase.backfillRemote()
-            if (pushed.pushed > 0) {
-                log(`[ SYNC ] Backfilled ${pushed.pushed} records to the remote mirror.`, 'cyan')
+    // Optional remote mirror. No URL configured means the local no-op adapter and
+    // SQLite stays the only store; otherwise Postgres/Mongo come up here and any
+    // scoped rows are pulled back into SQLite before the socket opens.
+    try {
+        await juneDatabase.initRemoteStore()
+        const remote = juneDatabase.getRemoteStatus()
+        if (remote.configured) {
+            if (remote.available) {
+                log(`[ DB ] ${remote.name} mirror connected.`, 'green')
+                const restored = await juneDatabase.restoreFromRemote()
+                if (restored.restored > 0) {
+                    log(`[ DB ] Restored ${restored.restored} records from the ${remote.name} mirror.`, 'green')
+                }
+                const backfilled = juneDatabase.backfillRemote()
+                if (backfilled.pushed > 0) {
+                    log(
+                        `[ SYNC ] Backfilled ${backfilled.pushed} local records to the ${remote.name} mirror ` +
+                        `(${backfilled.botSettings} settings, ${backfilled.groups} groups, ${backfilled.moderators} sudo).`,
+                        'green'
+                    )
+                }
+            } else {
+                log(`[ DB ] ${remote.name} mirror unavailable (${remote.lastError || 'unknown'}) — continuing on SQLite.`, 'yellow')
             }
-        } catch (e) {
-            log(`[ SYNC ] Backfill skipped: ${e.message}`, 'yellow')
         }
+    } catch (error) {
+        log(`[ DB ] Remote mirror skipped: ${error.message}`, 'yellow')
     }
 
-    // Disaster recovery: if local auth is missing entirely, restore the direct remote auth state first.
-    if (!hasVerifiedSQLiteAuth(juneDatabase._db) && !hasUsableFileSession()) {
-        const authRecovery = await juneDatabase.restoreRemoteAuthState()
-        if (authRecovery.restored) {
-            // Mirror-restored keys are unproven — must never shortcut Session Server bootstrap or auto-revoke.
-            setAuthSource(juneDatabase._db, 'mirror-restore')
-            setAuthConnectionVerified(juneDatabase._db, false)
-            log(`[ AUTH MIRROR ] Restored ${authRecovery.source} auth state (${authRecovery.keyRows} key rows).`)
-        } else if (authRecovery.error) {
-            log('[ AUTH MIRROR ] Remote auth state was unavailable or invalid.', 'yellow')
-        }
-    }
-    if (hasVerifiedSQLiteAuth(juneDatabase._db)) {
-        if (juneDatabase.scheduleRemoteAuthMirror('startup')) {
-            log('[ AUTH MIRROR ] External auth state mirror scheduled.', 'cyan')
-        }
-    }
+    // No remote auth mirror participates in the connection flow.
 
     await applyPersistedRuntimeSettings()
     if (!handler) handler = require('./handler')
     diskManager.start()
 
-    // Re-read SESSION_ID from .env each time main() runs, so recursive calls after logout see the latest value.
     const _freshSessionID = readSessionIDFromEnv()
     if (_freshSessionID) process.env.SESSION_ID = _freshSessionID
 
@@ -2190,225 +3047,58 @@ async function main() {
 
     cleanupExpiredSessionQuarantines('startup')
 
-    // SESSION_ID is a provisioning/recovery source only — never an unconditional override for verified SQLite auth.
     const envSessionID = process.env.SESSION_ID?.trim() || ''
     const hasValidEnvSessionID = Boolean(
         envSessionID && SESSION_ID_PREFIX_RE.test(envSessionID)
     )
-    const sqliteAuthReady = hasVerifiedSQLiteAuth(juneDatabase._db)
-    const currentSessionFingerprint = hasValidEnvSessionID
-        ? fingerprintSessionId(envSessionID)
-        : null
-    const storedSessionFingerprints = [
-        getSessionIdFingerprint(juneDatabase._db),
-    ].filter(Boolean)
-    const revokedSessionFingerprints = [
-        getSessionIdRevokedFingerprint(juneDatabase._db),
-    ].filter(Boolean)
-    const sameSessionId = Boolean(
-        currentSessionFingerprint && storedSessionFingerprints.includes(currentSessionFingerprint)
-    )
-    const sessionIdChanged = Boolean(
-        currentSessionFingerprint &&
-        storedSessionFingerprints.length > 0 &&
-        !sameSessionId
-    )
-    const sessionIdRevoked = Boolean(
-        currentSessionFingerprint && revokedSessionFingerprints.includes(currentSessionFingerprint)
-    )
-    const usableFileSession = hasUsableFileSession()
+    // ── June: prepareSession() then connectSocket()
+    //
+    // June has exactly one rule here: valid local credentials win and the session
+    // server is never contacted; otherwise a configured SESSION_ID is downloaded into
+    // ./session/creds.json. No login menu, no fingerprints, no SQLite snapshot, no
+    // remote auth mirror.
+    // Login method first: option 1 sets SESSION_ID, so it has to be resolved before
+    // prepareSession() decides where credentials come from.
+    await resolveLoginMethod()
 
-    log(`[ SESSION_ID ] ${hasValidEnvSessionID ? 'Configured (redacted)' : '(none)'}`, 'cyan')
-
-    // Session ID input diagnostics — presence only, never raw values.
-    {
-        const _ssId = String(process.env.SESSION_ID || '').trim()
-        const _ssValid = sessionServer.isJuneHandle(_ssId)
-        const _ssFlag = /^(1|true|yes|on)$/i.test(String(process.env.JUNE_FORCE_SESSION_BOOTSTRAP || ''))
-        if (_ssId) {
-            if (!_ssValid) log('[ SESSION SERVER ] SESSION_ID: INVALID FORMAT (must be JUNE-X~ + 4-20 letters/digits — check quotes/spaces)', 'yellow')
-        } else if (_ssFlag) {
-            log('[ SESSION SERVER ] JUNE_FORCE_SESSION_BOOTSTRAP is set but no SESSION_ID is configured — the flag has no effect.', 'yellow')
-        } else if (String(process.env.JUNE_SESSION_SERVER_URL || '').trim()) {
-            log('[ SESSION SERVER ] Server URL set but no SESSION_ID configured.', 'yellow')
-        }
+    const configuredSessionId = String(process.env.SESSION_ID || '').trim()
+    log(`[ SESSION_ID ] ${configuredSessionId ? 'Configured' : '(none)'}`, 'cyan')
+    if (!usePairingCode) {
+        log(`[ LOGIN ] method: ${loginMethod}`, 'cyan')
     }
 
-    if (sessionIdRevoked) {
-        log('[ SESSION_ID ] This session was logged out by WhatsApp. Add a fresh JUNE-X~ Session ID as SESSION_ID, then restart.', 'red', true)
-        checkEnvStatus()
-        return
+    juneAuth.printLog('info', 'Starting JUNE MD BOT...')
+    const sessionReady = await prepareSession()
+    // prepareSession() answers "are there usable credentials now?". A session
+    // login that fails — handle rejected, server down, unknown ID — used to fall
+    // straight through to connectSocket() with an empty ./session, which Baileys
+    // opens as an unregistered socket: QR mode nobody can scan, timeouts, and an
+    // endless reconnect loop that looked like a network fault rather than a bad
+    // SESSION_ID. Stop here instead. Pairing logins (number/QR) have no session
+    // yet by definition, so they connect as before.
+    if (loginMethod === 'session' && !sessionReady) {
+        juneAuth.printLog('error', 'No usable session: SESSION_ID could not be loaded. Not connecting.')
+        juneAuth.printLog('info', 'Pair again for a new JUNE-X~ ID, or clear SESSION_ID from .env to link a number.')
+        junePhonePrompt.close()
+        process.exit(1)
     }
+    await delay(3000)
+    connectSocket().catch((error) => {
+        juneAuth.printLog('error', 'Fatal error: ' + error.message)
+        junePhonePrompt.close()
+        process.exit(1)
+    })
 
-    // A fingerprint mismatch is a warning, not permission to destroy a usable file session; JUNE_FORCE_SESSION_BOOTSTRAP=true forces a replace.
-    if (sessionServer.isJuneHandle(envSessionID)) {
-        await connectViaSessionServer({
-            sessionId: envSessionID,
-            fingerprint: currentSessionFingerprint,
-            sqliteAuthReady,
-            forceBootstrap: /^(1|true|yes|on)$/i.test(String(process.env.JUNE_FORCE_SESSION_BOOTSTRAP || '')),
-            usableFileSession,
-        })
-        checkEnvStatus()
-        return
-    }
-
-    const forceSessionBootstrap = /^(1|true|yes|on)$/i.test(
-        String(process.env.JUNE_FORCE_SESSION_BOOTSTRAP || '')
-    )
-    const shouldBootstrapFromSessionId = hasValidEnvSessionID && (
-        forceSessionBootstrap ||
-        (!sqliteAuthReady && !usableFileSession)
-    )
-
-    if (shouldBootstrapFromSessionId) {
-        global.SESSION_ID = envSessionID
-        const replacingFileSession =
-            (forceSessionBootstrap && sessionExists()) ||
-            (!usableFileSession && sessionExists())
-
-        if (replacingFileSession) {
-            const reason = forceSessionBootstrap
-                ? 'a forced SESSION_ID bootstrap'
-                : 'an unusable existing file session'
-            log(`[ SESSION_ID ] Applying ${reason} — preserving prior file auth first.`, 'yellow')
-            const oldSessionPath = quarantineCurrentSessionForReplacement()
-            if (oldSessionPath) {
-                log(`[ SESSION ] Previous file auth preserved at ${path.basename(oldSessionPath)}.`, 'yellow')
-            }
-        } else {
-            log('[ SESSION_ID MODE ] No usable local auth found — bootstrapping from SESSION_ID.', 'white')
-        }
-
-        if (!sessionExists()) {
-            log('[ SESSION_ID ] Writing creds.json from SESSION_ID...', 'magenta')
-            await fs.promises.mkdir(sessionDir, { recursive: true })
-            try {
-                await downloadSessionData()
-                if (!hasUsableFileSession()) {
-                    throw new Error('creds.json was not written or is invalid after SESSION_ID bootstrap')
-                }
-                log('[ SESSION_ID ] ✅ Session bootstrap saved successfully.', 'green')
-            } catch (e) {
-                log(`[ SESSION_ID ] ❌ Failed to bootstrap session: ${e.message}`, 'red', true)
-                log('Retrying in 5 seconds...', 'yellow')
-                await delay(5000)
-                return main()
-            }
-        }
-
-        invalidateSQLiteAuth(
-            juneDatabase._db,
-            forceSessionBootstrap ? 'session-id-forced-bootstrap' : 'session-id-bootstrap'
-        )
-        rememberSessionIdFingerprint(currentSessionFingerprint)
-        clearRevokedSessionIdFingerprint()
-        await saveLoginMethod('session')
-        log('[ SESSION_ID ] Connecting...', 'cyan')
-        await startJunexBot()
-        checkEnvStatus()
-        return
-    }
-
-    if (hasValidEnvSessionID && sqliteAuthReady) {
-        if (revokedSessionFingerprints.length > 0 && !sessionIdRevoked) {
-            clearRevokedSessionIdFingerprint()
-        }
-        if (!sameSessionId) {
-            rememberSessionIdFingerprint(currentSessionFingerprint)
-            log('[ AUTH ] Linked the existing verified SQLite auth to the configured SESSION_ID fingerprint.', 'cyan')
-        }
-        log('[ AUTH ] Verified SQLite auth found; SESSION_ID is retained only as a recovery backup.', 'green')
-    } else if (hasValidEnvSessionID && usableFileSession) {
-        // Adopt the usable file session instead of quarantining it if fingerprint metadata is absent.
-        if (!sameSessionId && currentSessionFingerprint) {
-            if (sessionIdChanged) {
-                log('[ SESSION_ID ] Configured fingerprint differs; retaining usable file auth. Set JUNE_FORCE_SESSION_BOOTSTRAP=true only for an intentional replacement.', 'yellow')
-            }
-            const saved = rememberSessionIdFingerprint(currentSessionFingerprint)
-            if (saved) {
-                log('[ SESSION_ID ] Existing file auth adopted; fingerprint recorded in SQLite.', 'green')
-            }
-        }
-        if (revokedSessionFingerprints.length > 0 && !sessionIdRevoked) {
-            clearRevokedSessionIdFingerprint()
-        }
-        await saveLoginMethod('session')
-        log('[ SESSION_ID ] Existing usable file session retained; rebuilding SQLite auth if needed.', 'cyan')
-    } else {
-        log('[ SESSION_ID ] No SESSION_ID in .env — checking for a saved session...', 'yellow')
-    }
-
-    // Integrity check on stored session
-    await checkSessionIntegrityAndClean()
-
-    // Use existing stored session if valid
-    if (sessionExists()) {
-        log('[ SESSION_ID ] Saved session found — continuing with it.', 'green')
-        await startJunexBot()
-        checkEnvStatus()
-        return
-    }
-
-    // A verified SQLite auth state is complete on its own.
-    if (hasVerifiedSQLiteAuth(juneDatabase._db)) {
-        log('[ AUTH ] Verified SQLite auth found; starting without session files.', 'green')
-        await saveLoginMethod('session')
-        await startJunexBot()
-        checkEnvStatus()
-        return
-    }
-
-    // Legacy fallback for databases created before complete auth storage.
-    const restoredFromDB = await restoreSessionFromDB()
-    if (restoredFromDB) {
-        await saveLoginMethod('session')
-        await startJunexBot()
-        checkEnvStatus()
-        return
-    }
-
-    // No SESSION_ID and no stored session — show the interactive login menu.
-    log(chalk.black.bgYellowBright('[ LOGIN ] No SESSION_ID found and no stored session. Launching login menu...'), 'white')
-    const loginMethod = await getLoginMethod()
-    if (loginMethod === 'session') {
-        if (sessionServer.isJuneHandle(global.SESSION_ID)) {
-            await connectViaSessionServer({
-                sessionId: String(global.SESSION_ID).trim(),
-                fingerprint: fingerprintSessionId(String(global.SESSION_ID).trim()),
-                sqliteAuthReady: hasVerifiedSQLiteAuth(juneDatabase._db),
-                forceBootstrap: true,
-                usableFileSession: false,
-            })
-            checkEnvStatus()
-            return
-        }
-        try {
-            await downloadSessionData()
-            if (!sessionExists()) {
-                throw new Error('Session file was not written — SESSION_ID may be corrupt or expired.')
-            }
-            log('[ LOGIN ] ✅ Session ID accepted. Connecting...', 'green')
-        } catch (e) {
-            log(`[ LOGIN ] ❌ Failed to load session: ${e.message}`, 'red', true)
-            log('Please check your SESSION_ID and try again. Retrying in 5 seconds...', 'yellow')
-            await delay(5000)
-            return main()
-        }
-    }
-    await startJunexBot()
     checkEnvStatus()
 }
 
-// ─── Keep-Alive HTTP Server ────────────────────────────────────────────────────
-
+// Start the lightweight keep-alive HTTP server.
 function startKeepAliveServer() {
     const express   = require('express');
     const http      = require('http');
     const app       = express();
     const START_TIME = Date.now();
 
-    // Read-only status dashboard — server-rendered, no client JS, auto-refreshes.
     app.get('/', (req, res) => {
         const uptimeMs = Date.now() - START_TIME;
         const totalSeconds = Math.floor(uptimeMs / 1000);
@@ -2426,12 +3116,13 @@ function startKeepAliveServer() {
         const platform = detectPlatform();
         const connected = global.botState === 'connected';
         const botNum = global.currentSock?.user?.id?.split(':')[0];
-        const loggedOut = global.juneLoggedOut === true;
-        const statusLabel = loggedOut ? 'LOGGED OUT' : (connected ? 'OPERATIONAL • ACTIVE' : (global.botState === 'connecting' ? 'CONNECTING' : 'OFFLINE'));
-        const statusColor = connected ? '#00ffe0' : (global.botState === 'connecting' ? '#ffb703' : '#e94560');
-        const loggedOutBanner = loggedOut
-            ? '<div class="card" style="border-color:rgba(233,69,96,.65);box-shadow:0 0 24px rgba(233,69,96,.35)"><div class="card-title">⚠️ SESSION ENDED</div><div class="card-value small" style="color:#e94560">LOGGED OUT</div><div class="card-sub">inject a new session (SESSION_ID) or pair manually in the terminal, then restart the bot</div></div>'
-            : ';';
+        const statusLabel = connected ? 'OPERATIONAL • ACTIVE' : (global.botState === 'connecting' ? 'CONNECTING' : 'OFFLINE');
+        const statusColor = connected ? '#04120b' : (global.botState === 'connecting' ? '#ffb703' : '#e94560');
+
+        const rssMB = Math.round(process.memoryUsage().rss / (1024 * 1024));
+        const memPct = Math.min(100, Math.round((rssMB / 512) * 100));
+        const maskedNum = botNum ? `+${botNum.slice(0, 3)}******${botNum.slice(-3)}` : statusLabel;
+        const nairobiTime = new Date().toLocaleString('en-GB', { timeZone: 'Africa/Nairobi', dateStyle: 'medium', timeStyle: 'medium' });
 
         res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -2441,177 +3132,162 @@ function startKeepAliveServer() {
   <meta http-equiv="refresh" content="10">
   <title>June-X Ultra — Dashboard</title>
   <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&family=JetBrains+Mono:wght@400;600&display=swap');
-    * { margin: 0; padding: 0; box-sizing: border-box; }
+    * { margin:0; padding:0; box-sizing:border-box; }
     body {
-      background: radial-gradient(circle at 20% 30%, #0a0f1e, #03060c);
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-      color: #e2f0ff;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 2rem;
-      position: relative;
-      overflow-x: hidden;
+      /* Floating-plate stage: darker page, glow pooled behind the plate.
+         Auto margins on the plate center it both ways yet let a
+         taller-than-viewport plate scroll naturally instead of
+         clipping its top on short screens. */
+      min-height:100vh; min-height:100dvh; padding:2rem 1.25rem;
+      font-family:system-ui,-apple-system,'Segoe UI',sans-serif;
+      color:#eafff3; overflow-x:hidden;
+      background:
+        radial-gradient(760px 460px at 50% 42%, rgba(37,211,102,.22), transparent 65%),
+        radial-gradient(560px 380px at 78% 88%, rgba(212,175,55,.14), transparent 65%),
+        radial-gradient(520px 340px at 18% 8%, rgba(37,211,102,.12), transparent 65%),
+        linear-gradient(160deg,#020a05,#000 72%);
+      display:flex;
     }
-    body::before {
-      content: '';
-      position: fixed;
-      top: 0; left: 0;
-      width: 100%; height: 100%;
-      background-image: radial-gradient(2px 2px at 20px 30px, #00ffe0, rgba(0,0,0,0)), radial-gradient(1px 1px at 80px 140px, #ff6b35, rgba(0,0,0,0)), radial-gradient(3px 3px at 260px 80px, #00aaff, rgba(0,0,0,0));
-      background-size: 200px 200px, 180px 180px, 220px 220px;
-      background-repeat: no-repeat;
-      opacity: 0.3;
-      pointer-events: none;
-      animation: drift 60s linear infinite;
+    .plate {
+      margin:auto; width:100%; max-width:880px; min-width:0;
+      padding:2.4rem 2.2rem 2rem; border-radius:28px;
+      background:linear-gradient(160deg, rgba(12,42,26,.88), rgba(3,16,9,.94) 72%);
+      -webkit-backdrop-filter:blur(14px) saturate(1.25);
+      backdrop-filter:blur(14px) saturate(1.25);
+      border:1px solid rgba(212,175,55,.30);
+      box-shadow:
+        0 34px 90px rgba(0,0,0,.72),
+        0 14px 34px rgba(0,0,0,.55),
+        0 0 0 1px rgba(37,211,102,.16),
+        0 0 64px rgba(37,211,102,.16),
+        0 0 130px rgba(212,175,55,.10),
+        inset 0 1px 0 rgba(255,255,255,.09),
+        inset 0 0 48px rgba(37,211,102,.06);
     }
-    @keyframes drift {
-      0% { background-position: 0 0, 0 0, 0 0; }
-      100% { background-position: 400px 400px, 300px 300px, 500px 500px; }
-    }
-    .wrapper { max-width: 500px; width: 100%; z-index: 2; position: relative; }
-    .header { text-align: center; margin-bottom: 2.5rem; }
+    .header { text-align:center; margin-bottom:1.6rem; }
     .bot-name {
-      font-family: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace;
-      font-size: 2.5rem;
-      font-weight: 700;
-      background: linear-gradient(135deg, #00ffe0, #ff6b35);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-      text-shadow: 0 0 20px rgba(0,255,224,0.3);
-      letter-spacing: -0.02em;
-      display: inline-block;
-      animation: glitch 3s infinite;
+      font-size:clamp(2rem,8vw,2.6rem); font-weight:800; letter-spacing:.5px;
+      background:linear-gradient(90deg,#25d366,#d4af37);
+      -webkit-background-clip:text; background-clip:text; color:transparent;
     }
-    @keyframes glitch {
-      0%, 100% { transform: skew(0deg, 0deg); opacity: 1; }
-      95% { transform: skew(0deg, 0deg); opacity: 1; }
-      96% { transform: skew(2deg, 1deg); opacity: 0.8; text-shadow: -2px 0 #ff6b35, 2px 0 #00ffe0; }
-      97% { transform: skew(-1deg, -0.5deg); opacity: 0.9; }
-    }
-    .tagline { font-size: 0.8rem; letter-spacing: 4px; text-transform: uppercase; color: #7f9eb5; margin-top: 0.5rem; }
+    .tagline { color:#9fd8b4; letter-spacing:4px; font-size:.75rem; text-transform:uppercase; margin-top:.4rem; }
     .status-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      background: rgba(0,255,224,0.1);
-      border-radius: 60px;
-      padding: 0.4rem 1.5rem;
-      margin-top: 1.2rem;
-      font-size: 0.75rem;
-      font-weight: 500;
-      letter-spacing: 1px;
-      backdrop-filter: blur(4px);
+      display:inline-flex; align-items:center; gap:.55rem; margin-top:1rem;
+      padding:.45rem 1.2rem; border-radius:999px; font-size:.8rem; font-weight:700; letter-spacing:1px;
+      color:#04120b; background:linear-gradient(90deg,#25d366,#d4af37);
     }
-    .dot {
-      width: 10px; height: 10px;
-      background: ${statusColor};
-      border-radius: 50%;
-      box-shadow: 0 0 8px ${statusColor};
-      animation: pulse 1.4s infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.4; transform: scale(0.8); }
-    }
-    .dashboard-grid { display: flex; flex-direction: column; align-items: center; gap: 1.5rem; margin-bottom: 2rem; }
+    .dot { width:10px; height:10px; border-radius:50%; background:${statusColor}; box-shadow:0 0 0 3px rgba(0,0,0,.25); animation:pulse 1.4s infinite; }
+    @keyframes pulse { 50% { opacity:.35; } }
+    .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; }
     .card {
-      width: 100%; max-width: 400px;
-      background: rgba(10, 20, 28, 0.65);
-      backdrop-filter: blur(12px);
-      border: 1px solid rgba(0, 255, 224, 0.2);
-      border-radius: 0;
-      padding: 1.5rem;
-      transition: transform 0.2s ease, border-color 0.2s;
-      box-shadow: 0 0 15px rgba(0, 255, 224, 0.2), 0 8px 20px rgba(0,0,0,0.2);
-      text-align: center;
-      position: relative;
-      overflow: hidden;
+      min-width:0;
+      background:rgba(6,26,16,.82); border:1px solid rgba(37,211,102,.35);
+      border-radius:18px; padding:1.2rem; text-align:center;
+      box-shadow:0 12px 30px rgba(0,0,0,.45), inset 0 1px 0 rgba(212,175,55,.25);
     }
-    .card::before, .card::after {
-      content: '';
-      position: absolute;
-      width: 50px; height: 50px;
-      pointer-events: none;
-      transition: 0.3s;
-    }
-    .card::before { top: 0; left: 0; border-top: 2px solid #00ffe0; border-left: 2px solid #00ffe0; border-radius: 0 0 20px 0; box-shadow: -2px -2px 12px rgba(0,255,224,0.5); }
-    .card::after  { bottom: 0; right: 0; border-bottom: 2px solid #ff6b35; border-right: 2px solid #ff6b35; border-radius: 20px 0 0 0; box-shadow: 2px 2px 12px rgba(255,107,53,0.5); }
-    .card:hover::before { border-top-color: #ff6b35; border-left-color: #ff6b35; box-shadow: -2px -2px 18px #ff6b35; }
-    .card:hover::after  { border-bottom-color: #00ffe0; border-right-color: #00ffe0; box-shadow: 2px 2px 18px #00ffe0; }
-    .card:hover { transform: translateY(-4px); border-color: rgba(0, 255, 224, 0.6); box-shadow: 0 0 25px rgba(0,255,224,0.3), 0 15px 30px rgba(0,0,0,0.3); }
-    .card-title { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 2px; color: #6c8ea0; margin-bottom: 0.75rem; display: flex; align-items: center; justify-content: center; gap: 0.5rem; }
-    .card-value { font-family: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace; font-size: 1.6rem; font-weight: 600; color: #00ffe0; text-shadow: 0 0 6px rgba(0,255,224,0.3); line-height: 1.2; word-break: break-word; }
-    .card-value.small { font-size: 1.2rem; }
-    .card-sub { font-size: 0.65rem; color: #8aaec0; margin-top: 0.6rem; border-top: 1px dashed rgba(0,255,224,0.2); padding-top: 0.6rem; }
-    .footer { text-align: center; margin-top: 2rem; font-size: 0.7rem; color: #5a7c8c; letter-spacing: 1px; text-transform: uppercase; }
-    .footer strong { color: #00ffe0; }
-    .refresh-note { text-align: center; font-size: 0.65rem; margin-top: 1rem; opacity: 0.6; }
-    @media (max-width: 480px) {
-      body { padding: 1rem; }
-      .bot-name { font-size: 1.8rem; }
-      .card-value { font-size: 1.3rem; }
-      .card-value.small { font-size: 1rem; }
-      .card { max-width: 100%; }
+    .card-title { color:#d4af37; font-size:.7rem; font-weight:700; letter-spacing:2px; text-transform:uppercase; margin-bottom:.6rem; }
+    .card-value { color:#25d366; font-size:1.45rem; font-weight:800; word-break:break-word; }
+    .card-value.small { font-size:1.05rem; color:#eafff3; }
+    .card-sub { color:#8fb99d; font-size:.7rem; margin-top:.55rem; }
+    .bar { height:10px; border-radius:999px; background:rgba(255,255,255,.12); overflow:hidden; margin-top:.7rem; }
+    .bar-fill { height:100%; width:${memPct}%; border-radius:999px; background:linear-gradient(90deg,#25d366,#d4af37,#e94560); }
+    .footer { text-align:center; color:#8fb99d; font-size:.72rem; letter-spacing:1px; text-transform:uppercase; margin-top:1.6rem; }
+    .footer strong { color:#d4af37; }
+    .refresh-note { text-align:center; color:#5f826c; font-size:.68rem; margin-top:.6rem; }
+    @media (max-width:560px) {
+      /* Plate still floats: ~14px of page shows on every side, never edge-to-edge. */
+      body { padding:14px; }
+      .plate { padding:1.5rem 1rem 1.3rem; border-radius:22px; }
+      .grid { grid-template-columns:minmax(0,1fr); gap:.8rem; }
+      .header { margin-bottom:1.2rem; }
     }
   </style>
 </head>
 <body>
-<div class="wrapper">
-  ${loggedOutBanner}
+<main class="plate">
   <div class="header">
     <div class="bot-name">June-X Ultra</div>
-    <div class="tagline">Autonomous Bot Matrix</div>
-    <div class="status-badge">
-      <span class="dot"></span> ${statusLabel}
-    </div>
+    <div class="tagline">✧ Connected ✧</div>
+    <div class="status-badge"><span class="dot"></span> ${statusLabel}</div>
   </div>
-  <div class="dashboard-grid">
+  <div class="grid">
     <div class="card">
-      <div class="card-title">🖥️ PLATFORM</div>
+      <div class="card-title">📶 Connection</div>
+      <div class="card-value small">${connected ? maskedNum : statusLabel}</div>
+      <div class="card-sub">WhatsApp session</div>
+    </div>
+    <div class="card">
+      <div class="card-title">🖥️ Platform</div>
       <div class="card-value small">${platform}</div>
       <div class="card-sub">deployment environment</div>
     </div>
     <div class="card">
-      <div class="card-title">⏱ UPTIME</div>
+      <div class="card-title">⏱ Uptime</div>
       <div class="card-value">${uptimeStr}</div>
       <div class="card-sub">continuous runtime</div>
     </div>
     <div class="card">
-      <div class="card-title">📅 DATE</div>
-      <div class="card-value small">${dateStr}</div>
-      <div class="card-sub">local server date</div>
+      <div class="card-title">🧠 Memory</div>
+      <div class="card-value">${rssMB} MB</div>
+      <div class="bar"><div class="bar-fill"></div></div>
+      <div class="card-sub">${memPct}% of 512 MB</div>
     </div>
     <div class="card">
-      <div class="card-title">📶 CONNECTION</div>
-      <div class="card-value small">${connected ? `+${botNum}` : statusLabel}</div>
-      <div class="card-sub">whatsapp session</div>
+      <div class="card-title">📅 Time (Africa/Nairobi)</div>
+      <div class="card-value small">${nairobiTime}</div>
+      <div class="card-sub">${dateStr}</div>
+    </div>
+    <div class="card">
+      <div class="card-title">⚡ Version</div>
+      <div class="card-value">v${juneDatabase.VERSION}</div>
+      <div class="card-sub">June-X Ultra</div>
     </div>
   </div>
-  <div class="footer">
-    ⚡ Powered by <strong>supreme</strong> &nbsp;|&nbsp; June-X Ultra
-  </div>
+  <div class="footer">Powered by <strong>supreme</strong> | June-X Ultra</div>
   <div class="refresh-note">⟳ dashboard auto-refreshes every 10 seconds</div>
-</div>
+</main>
 </body>
 </html>`);
     });
 
     app.get('/health', (req, res) => res.status(200).send('OK'));
 
+    let healthDetailsCache = null;
+    let healthDetailsCacheAt = 0;
     app.get('/health/details', async (req, res) => {
+        const healthToken = String(process.env.JUNE_HEALTH_TOKEN || '');
+        if (healthToken) {
+            const supplied = String(req.get('x-health-token') || req.query.token || '');
+            if (supplied !== healthToken) return res.status(401).json({ ok: false, error: 'unauthorized' });
+        }
+        if (healthDetailsCache && Date.now() - healthDetailsCacheAt < 30000) {
+            return res.json(healthDetailsCache);
+        }
         try {
             const databaseHealth = juneDatabase.getDatabaseHealth();
-            const authStats = getSQLiteAuthStats(juneDatabase._db);
+            // Auth is multi-file in the resolved session directory, so report that state
+            // instead of the (now unused) SQLite auth store.
+            const _credsFile = path.join(juneAuth.SESSION_DIR, 'creds.json');
+            let _fileCreds = null;
+            try { _fileCreds = JSON.parse(fs.readFileSync(_credsFile, 'utf8')); } catch (_) {}
+            const _keyFiles = (() => {
+                try { return fs.readdirSync(juneAuth.SESSION_DIR).filter(f => f !== 'creds.json' && f.endsWith('.json')); }
+                catch (_) { return []; }
+            })();
+            const authStats = {
+                verified: Boolean(_fileCreds && _fileCreds.noiseKey && _fileCreds.signedIdentityKey && _fileCreds.signedPreKey),
+                hasCreds: Boolean(_fileCreds),
+                totalKeys: _keyFiles.length,
+                byType: [],
+                pendingFileMigration: false,
+                invalidReason: null,
+                source: 'session-files',
+            };
             let antiDelete = null;
             try {
-                antiDelete = require('./commands/owner/antidelete').getStoreStats();
+                antiDelete = require('./utils/commands/commandLoader').loadCategoryCommands('owner').byName.antidelete.getStoreStats();
             } catch (_) {}
-            res.json({
+            const healthPayload = {
                 ok: databaseHealth.ok === true &&
                     (!databaseHealth.backupExists || databaseHealth.backupValid === true),
                 botState: global.botState || 'unknown',
@@ -2625,14 +3301,13 @@ function startKeepAliveServer() {
                     integrity: databaseHealth.lastIntegrityCheck,
                     maintenance: databaseHealth.maintenance,
                     remoteSync: databaseHealth.remoteSync,
-                    authMirror: databaseHealth.authMirror,
-                    postgres: databaseHealth.postgres,
-                    mongo: databaseHealth.mongo,
+                    remote: (() => { try { return juneDatabase.getRemoteStatus() } catch (_) { return null } })(),
                 },
                 stability: {
                     replayDrain: replayDrain.getStats(),
                 },
                 auth: {
+                    sessionDir: juneAuth.SESSION_DIR,
                     verified: authStats.verified,
                     hasCreds: authStats.hasCreds,
                     totalKeys: authStats.totalKeys,
@@ -2654,70 +3329,95 @@ function startKeepAliveServer() {
                         };
                     })(),
                 },
-            });
+            };
+            healthDetailsCache = healthPayload;
+            healthDetailsCacheAt = Date.now();
+            res.json(healthPayload);
         } catch (error) {
             res.status(503).json({ ok: false, error: error.message });
         }
     });
 
-    // ── Web Chat UI: owner can read/send WhatsApp messages from a browser ──
     try {
-        webChatHandle = require('./utils/webChat').attachChatUI(app, {
-            getSock: () => global.currentSock || null,
-            getBotState: () => global.botState || 'unknown',
+        const { attachChatUI } = require('./utils/webChat');
+        webChatHandle = attachChatUI(app, {
+            getSock: () => global.currentSock,
+            getBotState: () => global.botState,
             store,
             log,
         });
     } catch (e) {
-        log('[ WEB ] Chat UI unavailable:', e.message, 'red');
+        log(`[ WEB ] Failed to attach chat UI: ${e.message}`, 'yellow');
     }
 
-    // Optional HTTPS for the web chat. Phone browsers only allow the camera on HTTPS pages.
-    // Set WEB_TLS_CERT and WEB_TLS_KEY to the PEM files of a real certificate. Without them the server stays on HTTP.
-    let webTls = null;
-    if (process.env.WEB_TLS_CERT && process.env.WEB_TLS_KEY) {
+    // Optional HTTPS when WEB_TLS_CERT and WEB_TLS_KEY are set (e.g. phone
+    // browsers require HTTPS for camera/mic access).
+    let server;
+    let useHttps = false;
+    const tlsCert = process.env.WEB_TLS_CERT;
+    const tlsKey = process.env.WEB_TLS_KEY;
+    if (tlsCert && tlsKey && fs.existsSync(tlsCert) && fs.existsSync(tlsKey)) {
         try {
-            webTls = {
-                cert: fs.readFileSync(process.env.WEB_TLS_CERT),
-                key: fs.readFileSync(process.env.WEB_TLS_KEY),
-            };
+            const https = require('https');
+            server = https.createServer({
+                cert: fs.readFileSync(tlsCert),
+                key: fs.readFileSync(tlsKey),
+            }, app);
+            useHttps = true;
+            log('[ WEB ] HTTPS enabled', 'green');
         } catch (e) {
-            log('[ WEB ] HTTPS disabled, could not read the certificate files:', e.message, 'red');
+            log(`[ WEB ] TLS load failed (${e.message}), falling back to HTTP`, 'yellow');
+            server = http.createServer(app);
         }
+    } else {
+        server = http.createServer(app);
     }
-    const server = webTls ? require('https').createServer(webTls, app) : http.createServer(app);
-    const webScheme = webTls ? 'https' : 'http';
 
-    // Pterodactyl exposes the primary allocation as SERVER_PORT; other hosts
-    // (Render/Koyeb/Heroku) use PORT. Bind whichever the platform provides.
-    const PORTS_TO_TRY = process.env.SERVER_PORT
-        ? [parseInt(process.env.SERVER_PORT, 10)]
-        : process.env.PORT
-            ? [parseInt(process.env.PORT, 10)]
-            : [5000, 3000, 8000, 4000];
+    const rawPort = String(process.env.PORT || process.env.SERVER_PORT || '').trim();
+    const parsedPort = /^\d+$/.test(rawPort) ? Number(rawPort) : NaN;
+    const validPort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535;
+    if (rawPort && !validPort) {
+        log(`[ PORT ] Invalid PORT "${rawPort}"; falling back to default ports.`, 'yellow');
+    }
+    const PORTS_TO_TRY = validPort ? [parsedPort] : [5000, 3000, 8000, 4000];
 
     let portIndex = 0;
 
+    // Bind the keep-alive server to an available port.
     function tryListen() {
-        if (portIndex >= PORTS_TO_TRY.length) return;
+        if (portIndex >= PORTS_TO_TRY.length) {
+            log('[ PORT ] Keep-alive server could not bind any port; continuing without it.', 'yellow');
+            return;
+        }
         const PORT = PORTS_TO_TRY[portIndex];
-        server.listen(PORT, '0.0.0.0');
-
-        server.once('listening', () => {
-            log(`[ WEB ] listening on 0.0.0.0:${PORT} (${webScheme}) — open /chat`, 'cyan');
-            const selfPingUrl = process.env.APP_URL || `${webScheme}://localhost:${PORT}/health`;
-            const pingLib = selfPingUrl.startsWith('https') ? require('https') : http;
-            setInterval(() => {
-                pingLib.get(selfPingUrl, { rejectUnauthorized: false }, (r) => {}).on('error', () => {});
+        const onListening = () => {
+            server.removeListener('error', onError);
+            const proto = useHttps ? 'https' : 'http';
+            log(`[ WEB ] Chat UI listening on ${proto}://0.0.0.0:${PORT}/chat`, 'cyan');
+            const selfPingUrl = process.env.APP_URL || `${proto}://localhost:${PORT}/health`;
+            const selfPingTimer = setInterval(() => {
+                if (selfPingUrl.startsWith('https://')) {
+                    require('https').get(selfPingUrl, { rejectUnauthorized: false }, (r) => { r.resume(); }).on('error', () => {});
+                } else {
+                    http.get(selfPingUrl, (r) => { r.resume(); }).on('error', () => {});
+                }
             }, 4 * 60 * 1000);
-        });
-
-        server.once('error', (err) => {
-            if (err.code === 'EADDRINUSE') {
-                portIndex++;
-                tryListen();
-            }
-        });
+            selfPingTimer.unref?.();
+        };
+        const onError = (err) => {
+            server.removeListener('error', onError);
+            server.removeListener('listening', onListening);
+            log(`[ PORT ] Could not bind ${PORT} (${err.code || err.message}); trying next port.`, 'yellow');
+            portIndex++;
+            tryListen();
+        };
+        server.once('listening', onListening);
+        server.once('error', onError);
+        try {
+            server.listen(PORT, '0.0.0.0');
+        } catch (err) {
+            onError(err);
+        }
     }
 
     tryListen();
@@ -2729,6 +3429,7 @@ let keepAliveServer = null
 global.__JUNE_SHUTDOWN = async () => {
     if (global._shutdownPromise) return global._shutdownPromise
     global._shutdownRequested = true
+    socketGeneration += 1
     global._shutdownPromise = (async () => {
         log('[ SHUTDOWN ] Gracefully stopping June-X...', 'yellow')
         if (global._reconnectTimer) {
@@ -2740,9 +3441,9 @@ global.__JUNE_SHUTDOWN = async () => {
         try { global._envWatcher?.close?.() } catch (_) {}
         try { diskManager?.stop?.() } catch (_) {}
         try { stopScheduledCleanups() } catch (_) {}
-        // Anti-delete and group stats keep small in-memory debounce queues; flush both before closing SQLite.
         try { global.__JUNE_FLUSH_ANTIDELETE?.() } catch (_) {}
         try { global.__JUNE_FLUSH_GROUP_STATS?.() } catch (_) {}
+        try { flushMessageSecretStore() } catch (_) {}
         try {
             const sock = global.currentSock
             if (sock?.ws?.close) sock.ws.close()
@@ -2757,9 +3458,6 @@ global.__JUNE_SHUTDOWN = async () => {
     return global._shutdownPromise
 }
 
-// ─── Standard stop signals ───────────────────────────────────────────────────
-// SIGTERM (panel "Stop") / SIGINT (Ctrl-C) → run the same graceful routine
-// above, then exit 0 (clean stop: no "crashed state", DB properly closed).
 for (const juneSignal of ['SIGINT', 'SIGTERM']) {
     process.on(juneSignal, () => {
         global.__JUNE_SHUTDOWN()
@@ -2770,9 +3468,10 @@ for (const juneSignal of ['SIGINT', 'SIGTERM']) {
 
 keepAliveServer = startKeepAliveServer();
 
-// ─── Boot ──────────────────────────────────────────────────────────────────────
-
-main().catch(err => log(`Fatal error: ${err.message}`, 'red', true))
+main().catch(err => {
+    log(`Fatal error: ${err?.message || err}`, 'red', true)
+    process.exit(1)
+})
 
 process.on('uncaughtException', (err) => {
     if (err.code === 'ENOSPC' || err.errno === -28) {
