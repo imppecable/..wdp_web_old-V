@@ -182,6 +182,35 @@ export async function autoLoadInitialHistory() {
   }
 }
 
+async function requestRemoteHistory(btn) {
+  if (!state.currentJid || state.fetchingRemoteHistory) return;
+  const jid = state.currentJid;
+  state.fetchingRemoteHistory = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Requesting from phone…';
+  }
+  try {
+    await postJson('/api/chat/fetch-history', { jid, count: 50 });
+    toast('Requested older messages from your phone');
+    setTimeout(() => {
+      if (state.currentJid === jid) {
+        state.hasMore = true;
+        loadOlder().finally(() => {
+          state.fetchingRemoteHistory = false;
+          renderMessages(false);
+        });
+      } else {
+        state.fetchingRemoteHistory = false;
+      }
+    }, 2500);
+  } catch (err) {
+    state.fetchingRemoteHistory = false;
+    toast(err.message || 'Could not request older messages');
+    renderMessages(false);
+  }
+}
+
 /* ── Keyed Message Reconciliation ───────────────────────────────────────── */
 function rowSignature(m, cont) {
   return JSON.stringify([
@@ -212,6 +241,23 @@ export function renderMessages(scrollToBottomIfNear = true) {
     e2e = el('div', 'e2e-notice', '🔒 Messages are end-to-end encrypted through your linked WhatsApp session.');
   }
   desired.push(e2e);
+
+  if (!state.hasMore && items.length > 0 && state.connected && !state.readOnly) {
+    let fetchWrap = box.querySelector('.fetch-history-wrap');
+    if (!fetchWrap) {
+      fetchWrap = el('div', 'fetch-history-wrap');
+      const btn = el('button', 'fetch-history-btn', 'Load older messages from phone');
+      btn.type = 'button';
+      btn.addEventListener('click', () => requestRemoteHistory(btn));
+      fetchWrap.appendChild(btn);
+    }
+    const fbtn = fetchWrap.querySelector('.fetch-history-btn');
+    if (fbtn) {
+      fbtn.disabled = state.fetchingRemoteHistory;
+      fbtn.textContent = state.fetchingRemoteHistory ? 'Requesting from phone…' : 'Load older messages from phone';
+    }
+    desired.push(fetchWrap);
+  }
 
   if (!items.length) {
     let empty = box.querySelector('.list-empty');

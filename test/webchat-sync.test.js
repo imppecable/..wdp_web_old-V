@@ -1,0 +1,367 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const express = require('express');
+process.env.WEB_PASSWORD = process.env.WEB_PASSWORD || 'sync-test-password';
+const { createWebChatStore } = require('../utils/webChatStore');
+const { attachChatUI } = require('../utils/webChat');
+const { createMessageStore } = require('../utils/messageStore');
+
+function makeJidMap() {
+    const lidToPn = new Map();
+    const pnToLid = new Map();
+    return {
+        link(a, b) {
+            if (!a || !b) return;
+            if (a.endsWith('@lid') && b.endsWith('@s.whatsapp.net')) {
+                lidToPn.set(a, b);
+                pnToLid.set(b, a);
+            } else if (b.endsWith('@lid') && a.endsWith('@s.whatsapp.net')) {
+                lidToPn.set(b, a);
+                pnToLid.set(a, b);
+            }
+        },
+        canonical(j) {
+            return lidToPn.get(j) || j;
+        },
+        related(j) {
+            const c = lidToPn.get(j) || j;
+            const l = pnToLid.get(c);
+            return l ? [c, l] : [c];
+        },
+        enrich(list) {
+            return list;
+        },
+    };
+}
+
+function makeMsg({ id, jid, text, ts, fromMe = false, pushName = '', participant }) {
+    return {
+        key: { id, remoteJid: jid, fromMe, ...(participant ? { participant } : {}) },
+        message: { conversation: text },
+        messageTimestamp: ts,
+        pushName,
+    };
+}
+
+async function startHarness({ sockRef, botStateRef = { value: 'connected' }, dbDir } = {}) {
+    const dir = dbDir || fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-sync-'));
+    const chatStore = createWebChatStore({
+        dbPath: path.join(dir, 'webchat.db'),
+        phonebookPath: path.join(dir, 'phonebook.json'),
+        log: () => {},
+    });
+    await chatStore.ready;
+    const store = createMessageStore();
+    const jidMap = makeJidMap();
+    const password = process.env.WEB_PASSWORD;
+
+    const app = express();
+    const handle = attachChatUI(app, {
+        getSock: () => sockRef?.current ?? null,
+        getBotState: () => botStateRef.value,
+        store,
+        chatStore,
+        jidMap,
+        log: () => {},
+    });
+
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    let cookie;
+    try {
+        const loginRes = await fetch(`${base}/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password }),
+        });
+        const sc = loginRes.headers.get('set-cookie');
+        if (!sc) throw new Error(`login failed (${loginRes.status})`);
+        cookie = sc.split(';')[0];
+    } catch (err) {
+        await new Promise((r) => server.close(r));
+        chatStore.close();
+        if (!dbDir) fs.rmSync(dir, { recursive: true, force: true });
+        throw err;
+    }
+
+    return {
+        dir,
+        base,
+        cookie,
+        handle,
+        chatStore,
+        store,
+        jidMap,
+        async get(urlPath) {
+            const r = await fetch(`${base}${urlPath}`, { headers: { cookie } });
+            return r.json();
+        },
+        async post(urlPath, body = {}) {
+            const r = await fetch(`${base}${urlPath}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', cookie },
+                body: JSON.stringify(body),
+            });
+            return { status: r.status, json: await r.json() };
+        },
+        async cleanup(keepDir = false) {
+            await new Promise((r) => server.close(r));
+            chatStore.close();
+            if (!keepDir) fs.rmSync(dir, { recursive: true, force: true });
+        },
+    };
+}
+
+test('handleHistorySync syncs chats without messages, LID->PN names, unread counts, archived, pinned & muted', async (t) => {
+    const ME_PN = '2348158109977@s.whatsapp.net';
+    const RACHY_PN = '2348011112222@s.whatsapp.net';
+    const RACHY_LID = '79000111222333@lid';
+    const HOPE_PN = '2348033334444@s.whatsapp.net';
+    const ARCH_PN = '2348055556666@s.whatsapp.net';
+    const GRP = '120363000000123456@g.us';
+    const sockRef = {
+        current: {
+            user: { id: '2348158109977:12@s.whatsapp.net', name: '@Impeccable01' },
+            authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', name: '@Impeccable01' } } },
+        },
+    };
+    const ctx = await startHarness({ sockRef });
+    t.after(() => ctx.cleanup());
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const futureMuteSec = nowSec + 7200;
+
+    ctx.handle.handleHistorySync({
+        syncType: 0, // INITIAL_BOOTSTRAP
+        progress: 100,
+        lidPnMappings: [{ lid: RACHY_LID, pn: RACHY_PN }],
+        contacts: [
+            { id: RACHY_LID, name: 'Rachy' },
+            { id: HOPE_PN, notify: 'Hope' },
+        ],
+        chats: [
+            { id: RACHY_LID, conversationTimestamp: nowSec - 60, unreadCount: 5, pinned: nowSec },
+            { id: HOPE_PN, conversationTimestamp: nowSec - 120, unreadCount: 0, muteEndTime: futureMuteSec },
+            { id: ARCH_PN, name: 'Old Client', conversationTimestamp: nowSec - 3600, archived: true, unreadCount: 2 },
+            { id: GRP, name: 'J.X.O Squad', conversationTimestamp: nowSec - 30, unreadCount: 3 },
+        ],
+        messages: [
+            makeMsg({ id: 'M-RACHY-1', jid: RACHY_LID, text: 'See you tonight!', ts: nowSec - 60, pushName: 'Rachy' }),
+            makeMsg({ id: 'M-ME-1', jid: ME_PN, text: 'CONNECTED', ts: nowSec - 10, fromMe: true }),
+        ],
+    });
+
+    const data = await ctx.get('/api/chats?limit=200');
+    assert.equal(data.ok, true);
+    const byJid = new Map(data.chats.map((c) => [c.jid, c]));
+
+    // 1. LID chat collapsed into canonical PN with real saved name, pinned first, and exact WhatsApp unread count
+    assert.equal(byJid.has(RACHY_LID), false, 'LID alias must collapse to canonical PN');
+    const rachy = byJid.get(RACHY_PN);
+    assert.ok(rachy, 'Rachy chat present');
+    assert.equal(rachy.name, 'Rachy');
+    assert.equal(rachy.pinned, true);
+    assert.equal(rachy.unread, 5);
+    assert.equal(rachy.preview, 'See you tonight!');
+    assert.equal(data.chats[0].jid, RACHY_PN, 'Pinned chat sorts first');
+
+    // 2. Chat with NO messages in payload still appears with push name & muted flag
+    const hope = byJid.get(HOPE_PN);
+    assert.ok(hope, 'Message-less chat from INITIAL_BOOTSTRAP is visible');
+    assert.equal(hope.name, 'Hope');
+    assert.equal(hope.muted, true);
+    assert.equal(hope.unread, 0);
+
+    // 3. Archived chat without messages is visible with archived=true & unread=2
+    const arch = byJid.get(ARCH_PN);
+    assert.ok(arch, 'Archived chat present');
+    assert.equal(arch.name, 'Old Client');
+    assert.equal(arch.archived, true);
+    assert.equal(arch.unread, 2);
+
+    // 4. Group without messages appears with real subject & unread=3
+    const grp = byJid.get(GRP);
+    assert.ok(grp, 'Group chat present');
+    assert.equal(grp.name, 'J.X.O Squad');
+    assert.equal(grp.isGroup, true);
+    assert.equal(grp.unread, 3);
+
+    // 5. New incoming message increments synced unread (5 -> 6), then opening chat resets to 0
+    ctx.handle.logMessage(makeMsg({ id: 'M-RACHY-2', jid: RACHY_PN, text: 'Are you there?', ts: nowSec - 5 }));
+    const afterIncoming = (await ctx.get('/api/chats?limit=200')).chats.find((c) => c.jid === RACHY_PN);
+    assert.equal(afterIncoming.unread, 6);
+
+    await ctx.get(`/api/messages?jid=${encodeURIComponent(RACHY_PN)}`);
+    const afterRead = (await ctx.get('/api/chats?limit=200')).chats.find((c) => c.jid === RACHY_PN);
+    assert.equal(afterRead.unread, 0);
+
+    // 6. Own chat keeps "@Impeccable01 (You)" even when socket is temporarily null during reconnect
+    const meOnline = byJid.get(ME_PN);
+    assert.equal(meOnline.name, '@Impeccable01 (You)');
+    sockRef.current = null;
+    const meReconnecting = (await ctx.get('/api/chats?limit=200')).chats.find((c) => c.jid === ME_PN);
+    assert.equal(meReconnecting.name, '@Impeccable01 (You)');
+});
+
+test('bootstrapChats & POST /api/sync hydrate groups, contacts & archived chats on already-paired sessions', async (t) => {
+    const GRP1 = '120363000000999111@g.us';
+    const GRP2 = '120363000000999222@g.us';
+    const ARCH_PN = '2348099998888@s.whatsapp.net';
+    const resetVersions = [];
+    const syncedCollections = [];
+
+    let handleRef = null;
+    const sockRef = {
+        current: {
+            user: { id: '2348158109977:12@s.whatsapp.net', name: '@Impeccable01' },
+            authState: {
+                creds: { me: { id: '2348158109977:12@s.whatsapp.net', name: '@Impeccable01' } },
+                keys: {
+                    async set(data) {
+                        if (data['app-state-sync-version']) {
+                            resetVersions.push(...Object.keys(data['app-state-sync-version']));
+                        }
+                    },
+                },
+            },
+            async groupFetchAllParticipating() {
+                return {
+                    [GRP1]: { id: GRP1, subject: 'Dev Team', creation: 1730000000, participants: [] },
+                    [GRP2]: { id: GRP2, subject: 'Family', creation: 1730005000, participants: [] },
+                };
+            },
+            async resyncAppState(cols) {
+                syncedCollections.push(...cols);
+                if (cols.includes('critical_unblock_low')) {
+                    handleRef.handleContacts([{ id: ARCH_PN, name: 'Hifey' }], 'event');
+                }
+                if (cols.includes('regular_high')) {
+                    handleRef.handleChats([{ id: ARCH_PN, archived: true, unreadCount: -1 }], 'chats.update');
+                }
+            },
+        },
+    };
+
+    const ctx = await startHarness({ sockRef });
+    handleRef = ctx.handle;
+    t.after(() => ctx.cleanup());
+
+    const res = await ctx.post('/api/sync', {});
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.groupsSynced, 2);
+    assert.ok(resetVersions.includes('critical_unblock_low'), 'resets app-state version to request snapshot');
+    assert.ok(syncedCollections.includes('critical_unblock_low'));
+    assert.ok(syncedCollections.includes('regular_high'));
+
+    const chats = (await ctx.get('/api/chats?limit=200')).chats;
+    const byJid = new Map(chats.map((c) => [c.jid, c]));
+    assert.equal(byJid.get(GRP1)?.name, 'Dev Team');
+    assert.equal(byJid.get(GRP2)?.name, 'Family');
+    assert.equal(byJid.get(ARCH_PN)?.name, 'Hifey');
+    assert.equal(byJid.get(ARCH_PN)?.archived, true);
+    assert.equal(byJid.get(ARCH_PN)?.unread, 1);
+});
+
+test('POST /api/chat/fetch-history calls sock.fetchMessageHistory with oldest indexed anchor', async (t) => {
+    const DM = '2348077776666@s.whatsapp.net';
+    const calls = [];
+    const sockRef = {
+        current: {
+            user: { id: '2348158109977:12@s.whatsapp.net', name: '@Impeccable01' },
+            async fetchMessageHistory(count, key, ts) {
+                calls.push({ count, key, ts });
+                return 'PDO-REQ-1';
+            },
+        },
+    };
+    const ctx = await startHarness({ sockRef });
+    t.after(() => ctx.cleanup());
+
+    ctx.handle.logMessage(makeMsg({ id: 'OLD-1', jid: DM, text: 'first', ts: 1700000100 }));
+    ctx.handle.logMessage(makeMsg({ id: 'NEW-2', jid: DM, text: 'second', ts: 1700000500 }));
+
+    const res = await ctx.post('/api/chat/fetch-history', { jid: DM, count: 40 });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.requestId, 'PDO-REQ-1');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].count, 40);
+    assert.equal(calls[0].key.id, 'OLD-1');
+    assert.equal(calls[0].ts, 1700000100000);
+});
+
+test('notifyStatus pushes live SSE status event immediately', async (t) => {
+    const botStateRef = { value: 'connecting' };
+    const ctx = await startHarness({ botStateRef });
+    t.after(() => ctx.cleanup());
+
+    const ac = new AbortController();
+    const sseRes = await fetch(`${ctx.base}/api/events`, {
+        headers: { cookie: ctx.cookie },
+        signal: ac.signal,
+    });
+    assert.equal(sseRes.status, 200);
+
+    const reader = sseRes.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+
+    // Consume initial retry header
+    const first = await reader.read();
+    buf += dec.decode(first.value, { stream: true });
+
+    botStateRef.value = 'connected';
+    ctx.handle.notifyStatus('connected');
+
+    const second = await reader.read();
+    buf += dec.decode(second.value, { stream: true });
+    ac.abort();
+
+    assert.match(buf, /event:\s*status/);
+    assert.match(buf, /"botState":"connected"/);
+});
+
+test('synced chat directory, push names & unread counts persist across restarts', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-sync-persist-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const DM = '2348066665555@s.whatsapp.net';
+    const GRP = '120363000000777888@g.us';
+
+    const ctx1 = await startHarness({ dbDir: dir });
+    ctx1.handle.handleHistorySync({
+        syncType: 4, // PUSH_NAME
+        contacts: [{ id: DM, notify: 'Amaka Push' }],
+    });
+    ctx1.handle.handleHistorySync({
+        syncType: 0, // INITIAL_BOOTSTRAP
+        chats: [
+            { id: DM, conversationTimestamp: 1735000000, unreadCount: 4 },
+            { id: GRP, name: 'Persistent Group', conversationTimestamp: 1735000100, archived: true },
+        ],
+        messages: [],
+    });
+    await ctx1.cleanup(true);
+
+    // Cold restart on the same DB directory (empty in-memory store!)
+    const ctx2 = await startHarness({ dbDir: dir });
+    t.after(() => ctx2.cleanup(true));
+    const chats = (await ctx2.get('/api/chats?limit=200')).chats;
+    const byJid = new Map(chats.map((c) => [c.jid, c]));
+
+    assert.equal(byJid.get(DM)?.name, 'Amaka Push');
+    assert.equal(byJid.get(DM)?.unread, 4);
+    assert.equal(byJid.get(GRP)?.name, 'Persistent Group');
+    assert.equal(byJid.get(GRP)?.archived, true);
+});
+

@@ -39,16 +39,19 @@ function buildChatRow(c) {
   const row2 = el('div', 'chat-row2');
   const previewEl = el('span', 'chat-preview');
   const badges = el('span', 'chat-badges');
+  const muteEl = el('span', 'mute-ico');
+  muteEl.innerHTML = iconHtml('muted');
+  muteEl.hidden = true;
   const pinEl = el('span', 'pin-ico');
   pinEl.innerHTML = iconHtml('pin');
   const unreadEl = el('span', 'unread-pill');
-  badges.append(pinEl, unreadEl);
+  badges.append(muteEl, pinEl, unreadEl);
   row2.append(previewEl, badges);
 
   col.append(row1, row2);
   item.append(av, col);
 
-  const entry = { wrap, item, av, nameEl, timeEl, previewEl, pinEl, unreadEl, leftAct, rightAct, data: c };
+  const entry = { wrap, item, av, nameEl, timeEl, previewEl, muteEl, pinEl, unreadEl, leftAct, rightAct, data: c };
 
   item.addEventListener('click', () => {
     if (wrap.classList.contains('open-left') || wrap.classList.contains('open-right')) {
@@ -83,6 +86,7 @@ function patchChatRow(entry, c) {
   const prevStr = c.preview || '';
   if (entry.previewEl.textContent !== prevStr) entry.previewEl.textContent = prevStr;
 
+  entry.muteEl.hidden = !c.muted;
   entry.pinEl.hidden = !c.pinned;
   entry.unreadEl.hidden = unread <= 0;
   if (unread > 0) {
@@ -198,7 +202,7 @@ export async function loadChats(force = false) {
   if (loadChatsInFlight) return loadChatsInFlight;
   loadChatsInFlight = (async () => {
     try {
-      const r = await api('/api/chats?limit=100');
+      const r = await api('/api/chats?limit=200');
       const next = r.chats || [];
       const sig = JSON.stringify(next);
       const changed = sig !== lastChatsSig;
@@ -214,6 +218,63 @@ export async function loadChats(force = false) {
     } catch (_) {}
   })().finally(() => { loadChatsInFlight = null; });
   return loadChatsInFlight;
+}
+
+export async function triggerSync() {
+  if (state.syncing) return;
+  state.syncing = true;
+  const btn = $('sync-btn');
+  if (btn) btn.classList.add('spinning');
+  renderChats();
+  try {
+    const r = await postJson('/api/sync', {});
+    await loadChats(true);
+    const g = Number(r.groupsSynced) || 0;
+    const c = Number(r.contactsCount) || 0;
+    const ch = Number(r.chatsCount) || state.chats.length;
+    toast(`Synced ${ch} chats, ${g} groups & ${c} contacts`);
+  } catch (err) {
+    toast(err.message || 'Sync failed');
+  } finally {
+    state.syncing = false;
+    if (btn && !state.syncInfo?.running) btn.classList.remove('spinning');
+    renderChats();
+  }
+}
+
+function buildSyncHint() {
+  const card = el('div', 'sync-hint');
+  const head = el('div', 'sync-hint-head');
+  const busy = state.syncing || !!state.syncInfo?.running;
+  head.appendChild(el('span', 'sync-hint-title', busy ? 'Syncing WhatsApp chats…' : 'Sync your WhatsApp chats'));
+  const close = el('button', 'sync-hint-close');
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Dismiss');
+  close.innerHTML = iconHtml('close');
+  close.addEventListener('click', () => {
+    state.syncHintDismissed = true;
+    renderChats();
+  });
+  head.appendChild(close);
+  card.appendChild(head);
+
+  const body = el(
+    'div',
+    '',
+    busy
+      ? 'Fetching your groups, saved contact names, and archived/pinned chats…'
+      : 'Tap Sync now to pull your groups, saved contacts & archived chats. For full past 1-on-1 message previews & unread counts (like web.whatsapp.com), re-link your session once so your phone pushes initial chat history.'
+  );
+  card.appendChild(body);
+
+  const actions = el('div', 'sync-hint-actions');
+  const btn = el('button', 'sync-hint-btn', busy ? 'Syncing…' : 'Sync now');
+  btn.type = 'button';
+  btn.disabled = busy;
+  btn.addEventListener('click', () => triggerSync());
+  actions.appendChild(btn);
+  card.appendChild(actions);
+  return card;
 }
 
 function updateTotalUnreadBadge() {
@@ -286,6 +347,10 @@ export function renderChats() {
       }
       desiredNodes.push(entry.wrap);
     }
+  }
+
+  if (state.chats.length <= 2 && state.connected && !state.syncHintDismissed && state.chatFilter === 'all' && !state.showArchived) {
+    desiredNodes.push(buildSyncHint());
   }
 
   // Reconcile DOM nodes in-place without destroying unchanged keyed rows

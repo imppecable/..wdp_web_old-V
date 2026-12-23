@@ -1577,13 +1577,20 @@ async function generatePairingCode(sock, number, attempt = 1) {
 // finishes are still covered by chatPatch's resync-and-retry-once.
 function scheduleAppStateResync(sock, generation) {
     if (sock.__juneAppStateResyncStarted) return
-    if (typeof sock.resyncAppState !== 'function') return
     sock.__juneAppStateResyncStarted = true
     const timer = setTimeout(() => {
         if (!isCurrentSocket(sock, generation)) return
-        ensureAppStateSynced(sock)
-            .then(() => log('[ APP-STATE ] synced', 'green'))
-            .catch((err) => log(`[ APP-STATE ] sync failed: ${err?.message || err}`, 'yellow'))
+        const appStateTask = typeof sock.resyncAppState === 'function'
+            ? ensureAppStateSynced(sock)
+                .then(() => log('[ APP-STATE ] synced', 'green'))
+                .catch((err) => log(`[ APP-STATE ] sync failed: ${err?.message || err}`, 'yellow'))
+            : Promise.resolve()
+        appStateTask.finally(() => {
+            if (!isCurrentSocket(sock, generation)) return
+            try {
+                webChatHandle?.bootstrapChats?.(sock, { forceAppStateSnapshot: false })?.catch?.(() => {})
+            } catch (_) {}
+        })
     }, 3000)
     timer.unref?.()
 }
@@ -1628,6 +1635,10 @@ function attachJuneConnectionHandler(sock, state, generation) {
             juneAuth.printLog('success', 'June Bot connected successfully!')
             global.botState = 'connected'
             global.connectedAt = Date.now()
+            try {
+                webChatHandle?.rememberMe?.(sock.authState?.creds?.me || sock.user)
+                webChatHandle?.notifyStatus?.('connected')
+            } catch (_) {}
             replayDrain.markConnectionOpen()
             scheduleAppStateResync(sock, generation)
             global.phoneNumber = null
@@ -1783,6 +1794,7 @@ function attachJuneConnectionHandler(sock, state, generation) {
                     (lastDisconnect?.error?.message ? ' - ' + lastDisconnect.error.message : ''),
             )
             global.botState = 'connecting'
+            try { webChatHandle?.notifyStatus?.('connecting') } catch (_) {}
 
             if (statusCode === 405) {
                 juneAuth.invalidateWaWebVersion()
@@ -1818,6 +1830,7 @@ function attachJuneConnectionHandler(sock, state, generation) {
                 // 440 connectionReplaced / 403 forbidden / 411 multideviceMismatch:
                 // reconnecting only fights the other session or repeats a refusal.
                 global.botState = 'disconnected'
+                try { webChatHandle?.notifyStatus?.('disconnected') } catch (_) {}
                 invalidateCurrentSocket(sock)
                 endSocketQuietly(sock, 'terminal disconnect ' + statusCode)
                 juneAuth.printLog('error', 'Terminal disconnect (' + statusCode + '); not reconnecting. Fix the cause and restart manually.')
@@ -1939,6 +1952,10 @@ async function connectSocketOnce(generation, opts = {}) {
             onCredsUpdate()
         }
         const credsRegistered = juneAuth.isCredsRegistered(state.creds)
+        const hasCompletedInitialSync = Number(state.creds?.accountSyncCounter || 0) > 0
+        const syncFullHistory = !/^(0|false|no|off)$/i.test(String(process.env.JUNE_SYNC_FULL_HISTORY ?? 'true').trim())
+        const syncDeepHistory = /^(1|true|yes|on)$/i.test(String(process.env.JUNE_SYNC_DEEP_HISTORY ?? 'false').trim())
+        const preferWebBrowser = /^(web|chrome|desktop)$/i.test(String(process.env.JUNE_BROWSER_PROFILE || '').trim())
         const stealthEnabled = (() => {
             try { return require('./utils/stealthMode').isEnabled() } catch (_) { return false }
         })()
@@ -1948,16 +1965,22 @@ async function connectSocketOnce(generation, opts = {}) {
             endSocketQuietly(global.currentSock, 'replaced by new socket')
             global.currentSock = null
         }
+        if (global.botState !== 'connected') {
+            global.botState = 'connecting'
+            try { webChatHandle?.notifyStatus?.('connecting') } catch (_) {}
+        }
         const sock = makeWASocket({
             // Baileys 7 reads `version`; `waVersion` is supplied alongside it so
             // the resolved live version is actually used while the shape matches June.
             waVersion,
             version: waVersion,
             logger: pino({ level: 'silent' }),
-            // WhatsApp delivers view-once media more reliably to an Android
-            // companion. Keep the desktop identity while pairing because
-            // Android identity can interfere with pairing-code flows.
-            browser: credsRegistered
+            // Keep the Chrome Web identity while pairing AND during the initial
+            // post-link history sync (accountSyncCounter === 0) so WhatsApp pushes
+            // INITIAL_BOOTSTRAP + RECENT + PUSH_NAME chats like web.whatsapp.com.
+            // Once initial sync completes, switch to Android companion for reliable
+            // view-once media delivery (unless JUNE_BROWSER_PROFILE=web).
+            browser: (credsRegistered && hasCompletedInitialSync && !preferWebBrowser)
                 ? (typeof Browsers.android === 'function'
                     ? Browsers.android('13')
                     : Browsers.macOS('Chrome'))
@@ -1978,12 +2001,16 @@ async function connectSocketOnce(generation, opts = {}) {
             // that partial creds.update events used to send.
             markOnlineOnConnect: false,
             generateHighQualityLinkPreview: true,
-            // Full history sync stays off (512MB); app-state collections are
-            // synced separately after open (scheduleAppStateResync) and on
-            // demand in chatPatch. appStateMacVerification stays at Baileys'
-            // default (off) — verifying every patch/snapshot MAC costs CPU on
-            // a small instance and is not what blocks chatModify.
-            syncFullHistory: false,
+            // Request WhatsApp Web initial/recent/push-name chat history sync on
+            // fresh links so WebChat populates chats, contact names, previews, and
+            // unread counts like official web.whatsapp.com. Multi-year FULL (type 2)
+            // stays off by default to protect 512MB instances unless
+            // JUNE_SYNC_DEEP_HISTORY=1 is explicitly enabled.
+            syncFullHistory,
+            shouldSyncHistoryMessage: (histNotification) => {
+                if (histNotification?.syncType === 2) return syncDeepHistory
+                return true
+            },
             getMessage: async (key) => {
                 let stored = store.getMessageForKey?.(key)
                 if (!stored?.message) {
@@ -2020,6 +2047,24 @@ async function connectSocketOnce(generation, opts = {}) {
         sock.ev.on('messaging-history.set', (payload) => {
             if (sock !== global.currentSock) return
             try { webChatHandle?.handleHistorySync?.(payload) } catch (_) {}
+        })
+        sock.ev.on('messaging-history.status', (st) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleHistoryStatus?.(st) } catch (_) {}
+        })
+        sock.ev.on('groups.upsert', (list) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleGroups?.(list, 'groups.upsert') } catch (_) {}
+        })
+        sock.ev.on('groups.update', (list) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleGroups?.(list, 'groups.update') } catch (_) {}
+        })
+        sock.ev.on('creds.update', (creds) => {
+            if (sock !== global.currentSock) return
+            if (creds?.me) {
+                try { webChatHandle?.rememberMe?.(creds.me) } catch (_) {}
+            }
         })
         sock.ev.on('lid-mapping.update', (mapping) => {
             if (sock !== global.currentSock) return

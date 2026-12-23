@@ -1589,3 +1589,79 @@
   .sheet-card { max-width: 100%; border-right: 0; }
   .popover-panel { max-width: none; }
 }
+
+/* ── Sync Button, Muted Icon, Sync Hint & On-Demand Phone History ───────── */
+@keyframes waSpin {
+  to { transform: rotate(360deg); }
+}
+.icon-btn.spinning svg {
+  animation: waSpin 0.9s linear infinite;
+}
+.mute-ico {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+}
+.sync-hint {
+  margin: 10px 12px 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  line-height: 1.42;
+}
+.sync-hint-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.sync-hint-title {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 0.85rem;
+}
+.sync-hint-close {
+  color: var(--text-muted);
+  padding: 2px;
+  border-radius: 50%;
+  display: inline-flex;
+}
+.sync-hint-close:hover { color: var(--text-primary); }
+.sync-hint-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.sync-hint-btn {
+  padding: 6px 13px;
+  border-radius: 18px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.sync-hint-btn:hover { background: var(--accent-hover); }
+.sync-hint-btn:disabled { opacity: 0.6; cursor: default; }
+
+.fetch-history-wrap {
+  display: flex;
+  justify-content: center;
+  margin: 4px 0 8px;
+}
+.fetch-history-btn {
+  padding: 6px 14px;
+  border-radius: 18px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fetch-history-btn:hover { background: var(--bg-hover); }
+.fetch-history-btn:disabled { opacity: 0.6; cursor: default; }
+

@@ -37,6 +37,10 @@ export const state = {
   botState: 'connecting',
   myNumber: null,
   sseConnected: false,
+  syncing: false,
+  syncInfo: null,
+  syncHintDismissed: false,
+  fetchingRemoteHistory: false,
 
   chats: [],
   updates: null,

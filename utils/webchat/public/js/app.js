@@ -4,7 +4,7 @@ import { api, postJson, createEventStream } from './api.js';
 import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice } from './state.js';
-import { initChatList, loadChats, renderChats, highlightActiveChat, loadUpdates, renderUpdates, loadCalls, renderCalls } from './chatList.js';
+import { initChatList, loadChats, renderChats, highlightActiveChat, triggerSync, loadUpdates, renderUpdates, loadCalls, renderCalls } from './chatList.js';
 import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
@@ -16,12 +16,19 @@ syncThemeIcons();
 async function loadStatus() {
   try {
     const s = await api('/api/status');
+    const prevConnected = state.connected;
+    const prevSyncRunning = !!state.syncInfo?.running;
     state.botState = s.botState || 'unknown';
     state.connected = s.botState === 'connected';
     state.myNumber = s.number || null;
+    state.syncInfo = s.sync || null;
 
     const loggedOut = s.loggedOut === true || s.botState === 'logged_out';
     $('logged-out').hidden = !loggedOut;
+
+    const isSyncing = state.syncing || !!s.sync?.running;
+    const syncBtn = $('sync-btn');
+    if (syncBtn) syncBtn.classList.toggle('spinning', isSyncing);
 
     const dot = $('conn-dot');
     const txt = $('conn-text');
@@ -29,13 +36,17 @@ async function loadStatus() {
       dot.className = 'conn-dot ' + (loggedOut ? 'offline' : (state.connected ? 'online' : ''));
     }
     if (txt) {
-      txt.textContent = loggedOut
-        ? 'Logged out'
-        : state.connected
-          ? (s.number ? '+' + s.number : 'Connected')
-          : String(s.botState || 'connecting…');
+      if (loggedOut) txt.textContent = 'Logged out';
+      else if (state.connected && isSyncing) txt.textContent = 'Syncing chats…';
+      else if (state.connected) txt.textContent = s.number ? '+' + s.number : 'Connected';
+      else if (state.botState === 'connecting') txt.textContent = 'Connecting…';
+      else if (state.botState === 'disconnected') txt.textContent = 'Offline';
+      else txt.textContent = String(state.botState || 'Connecting…');
     }
     updateComposerState();
+    if (state.chats.length <= 2 && (prevConnected !== state.connected || prevSyncRunning !== !!s.sync?.running)) {
+      renderChats();
+    }
   } catch (_) {}
 }
 
@@ -181,6 +192,7 @@ async function doLogout() {
 
 $('logout')?.addEventListener('click', doLogout);
 $('mobile-logout-btn')?.addEventListener('click', doLogout);
+$('sync-btn')?.addEventListener('click', () => triggerSync());
 $('lo-reload')?.addEventListener('click', () => window.location.reload());
 
 /* ── Mobile Keyboard VisualViewport Stability ───────────────────────────── */
