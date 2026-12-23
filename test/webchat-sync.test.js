@@ -497,5 +497,147 @@ test('resolveBrowserProfile keeps consistent Chrome Web identity across restarts
     assert.equal(juneAuth.formatDisconnectDetail({}), '');
 });
 
+test('chat list parity: outgoing ticks, reaction previews, Meta AI richResponse, group leave stubs, @ mentions, invisible names & phantom DM filter', async (t) => {
+    const SAMSON = '2348055551111@s.whatsapp.net';
+    const WIFEY = '2348055552222@s.whatsapp.net';
+    const ISRAEL = '2348055553333@s.whatsapp.net';
+    const ZEROW = '2348055554444@s.whatsapp.net';
+    const BLANK_NAME = '2348055556666@s.whatsapp.net';
+    const PHANTOM_LID = '153133468623014@lid';
+    const JXO = '120363999000111222@g.us';
+    const META_AI = '13135550002@s.whatsapp.net';
+    const ctx = await startHarness();
+    t.after(() => ctx.cleanup());
+
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    ctx.handle.handleHistorySync({
+        syncType: 4, // PUSH_NAME
+        contacts: [
+            { id: ZEROW, notify: 'zerow' },
+            { id: BLANK_NAME, notify: '\u3164\u2800' }, // invisible Hangul Filler + Braille Blank!
+        ],
+    });
+
+    ctx.handle.handleHistorySync({
+        syncType: 0, // INITIAL_BOOTSTRAP
+        chats: [
+            { id: SAMSON, name: 'Samson', conversationTimestamp: nowSec - 10, unreadCount: 0 },
+            { id: WIFEY, name: 'Wifey', conversationTimestamp: nowSec - 20, unreadCount: 0 },
+            { id: JXO, name: 'J.X.O', conversationTimestamp: nowSec - 30, unreadCount: 8, unreadMentionCount: 2 },
+            { id: META_AI, conversationTimestamp: nowSec - 40, unreadCount: 0 },
+            { id: ISRAEL, name: 'Israel', conversationTimestamp: nowSec - 50, unreadCount: 0 },
+            { id: BLANK_NAME, name: '\u3164', conversationTimestamp: nowSec - 60, unreadCount: 0 },
+            // Phantom contact-only & raw LID threads with timestamp but 0 messages/preview/unread
+            { id: ZEROW, conversationTimestamp: nowSec - 35, unreadCount: 0 },
+            { id: PHANTOM_LID, conversationTimestamp: nowSec - 36, unreadCount: 0 },
+        ],
+        messages: [
+            // Outgoing SERVER_ACK (single grey tick)
+            {
+                key: { id: 'S1', remoteJid: SAMSON, fromMe: true },
+                message: { conversation: 'Everywhere kponmo na' },
+                messageTimestamp: nowSec - 10,
+                status: 2,
+            },
+            // Outgoing READ sticker (blue double tick + sticker media icon)
+            {
+                key: { id: 'W1', remoteJid: WIFEY, fromMe: true },
+                message: { stickerMessage: { mimetype: 'image/webp' } },
+                messageTimestamp: nowSec - 20,
+                status: 4,
+            },
+            // Group photo followed by "~zerow left." stub notification
+            {
+                key: { id: 'J1', remoteJid: JXO, fromMe: false, participant: SAMSON },
+                message: { imageMessage: { caption: 'JUNEX HOSTING', mimetype: 'image/jpeg' } },
+                messageTimestamp: nowSec - 35,
+            },
+            {
+                key: { id: 'J2', remoteJid: JXO, fromMe: false },
+                message: null,
+                messageStubType: 32, // GROUP_PARTICIPANT_LEAVE
+                messageStubParameters: [ZEROW],
+                messageTimestamp: nowSec - 30,
+            },
+            // Meta AI outgoing "hi" + richResponseMessage reply
+            {
+                key: { id: 'M1', remoteJid: META_AI, fromMe: true },
+                message: { conversation: 'hi' },
+                messageTimestamp: nowSec - 45,
+                status: 4,
+            },
+            {
+                key: { id: 'M2', remoteJid: '13135550002@bot', fromMe: false },
+                message: {
+                    botForwardedMessage: {
+                        message: {
+                            richResponseMessage: {
+                                submessages: [{ messageText: 'Hi! You dey greet me again, abi?' }],
+                            },
+                        },
+                    },
+                },
+                messageTimestamp: nowSec - 40,
+            },
+            // Message with embedded ✅ reaction from owner
+            {
+                key: { id: 'I1', remoteJid: ISRAEL, fromMe: false },
+                message: { conversation: '.metaai hi' },
+                messageTimestamp: nowSec - 50,
+                reactions: [
+                    { key: { remoteJid: ISRAEL, fromMe: true, id: 'RX1' }, text: '✅', senderTimestampMs: (nowSec - 48) * 1000 },
+                ],
+            },
+            // Real message on invisible-name contact -> must fall back to phone number, never blank!
+            {
+                key: { id: 'B1', remoteJid: BLANK_NAME, fromMe: false },
+                message: { conversation: 'hello' },
+                messageTimestamp: nowSec - 60,
+                pushName: '\u3164',
+            },
+        ],
+    });
+
+    const data = await ctx.get('/api/chats?limit=250');
+    const byJid = new Map(data.chats.map((c) => [c.jid, c]));
+
+    // 1. Outgoing ticks & sticker media kind
+    assert.equal(byJid.get(SAMSON)?.lastFromMe, true);
+    assert.equal(byJid.get(SAMSON)?.lastStatus, 2);
+    assert.equal(byJid.get(WIFEY)?.lastFromMe, true);
+    assert.equal(byJid.get(WIFEY)?.lastStatus, 4);
+    assert.equal(byJid.get(WIFEY)?.lastMediaKind, 'sticker');
+
+    // 2. Group leave stub + @ mention badge
+    assert.equal(byJid.get(JXO)?.preview, '~zerow left.');
+    assert.equal(byJid.get(JXO)?.unreadMentions, 2);
+    assert.equal(byJid.get(JXO)?.lastFromMe, false);
+
+    // 3. Meta AI label + richResponseMessage merged across @s.whatsapp.net and @bot
+    assert.equal(byJid.get(META_AI)?.name, 'Meta AI');
+    assert.equal(byJid.get(META_AI)?.preview, 'Hi! You dey greet me again, abi?');
+
+    // 4. Reaction preview ("You reacted ✅ to: \".metaai hi\"") with no outgoing tick
+    assert.equal(byJid.get(ISRAEL)?.preview, 'You reacted ✅ to: ".metaai hi"');
+    assert.equal(byJid.get(ISRAEL)?.isReactionPreview, true);
+    assert.equal(byJid.get(ISRAEL)?.lastFromMe, false);
+
+    // Removing the reaction restores the original message preview
+    ctx.handle.handleReactions([{
+        key: { id: 'I1', remoteJid: ISRAEL },
+        reaction: { text: '', key: { remoteJid: ISRAEL, fromMe: true } },
+    }]);
+    const afterUnreact = new Map((await ctx.get('/api/chats?limit=250')).chats.map((c) => [c.jid, c]));
+    assert.equal(afterUnreact.get(ISRAEL)?.preview, '.metaai hi');
+    assert.equal(afterUnreact.get(ISRAEL)?.isReactionPreview, false);
+
+    // 5. Invisible Unicode name falls back cleanly to phone number; phantom empty DMs suppressed
+    assert.equal(byJid.get(BLANK_NAME)?.name, '2348055556666');
+    assert.equal(byJid.has(ZEROW), false);
+    assert.equal(byJid.has(PHANTOM_LID), false);
+});
+
+
 
 

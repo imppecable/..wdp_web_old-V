@@ -16,7 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const { openWebChatDb } = require('./webchat/sqliteDriver');
-const { messageText, msgTs, digits, unwrapMessage } = require('./webChatText');
+const { messageText, msgTs, digits, unwrapMessage, cleanDisplayName } = require('./webChatText');
 
 const MAX_ROWS = 500000;
 const RETENTION_MS = 365 * 24 * 60 * 60 * 1000; // keep a year of history, like WhatsApp
@@ -80,14 +80,19 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             manual_unread INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS webchat_chats (
-            chat_jid     TEXT PRIMARY KEY,
-            name         TEXT,
-            is_group     INTEGER NOT NULL DEFAULT 0,
-            last_ts      INTEGER NOT NULL DEFAULT 0,
-            preview      TEXT,
-            unread_count INTEGER NOT NULL DEFAULT 0,
-            mute_end     INTEGER NOT NULL DEFAULT 0,
-            updated_ts   INTEGER NOT NULL DEFAULT 0
+            chat_jid        TEXT PRIMARY KEY,
+            name            TEXT,
+            is_group        INTEGER NOT NULL DEFAULT 0,
+            last_ts         INTEGER NOT NULL DEFAULT 0,
+            preview         TEXT,
+            unread_count    INTEGER NOT NULL DEFAULT 0,
+            mute_end        INTEGER NOT NULL DEFAULT 0,
+            updated_ts      INTEGER NOT NULL DEFAULT 0,
+            last_from_me    INTEGER NOT NULL DEFAULT 0,
+            last_msg_id     TEXT,
+            last_media      TEXT,
+            unread_mentions INTEGER NOT NULL DEFAULT 0,
+            last_reaction   TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_webchat_chats_ts ON webchat_chats(last_ts DESC);
     `);
@@ -107,6 +112,11 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_meta ADD COLUMN quoted TEXT',
         'ALTER TABLE webchat_meta ADD COLUMN extra TEXT',
         'ALTER TABLE webchat_messages ADD COLUMN deleted INTEGER DEFAULT 0',
+        'ALTER TABLE webchat_chats ADD COLUMN last_from_me INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE webchat_chats ADD COLUMN last_msg_id TEXT',
+        'ALTER TABLE webchat_chats ADD COLUMN last_media TEXT',
+        'ALTER TABLE webchat_chats ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE webchat_chats ADD COLUMN last_reaction TEXT',
     ]) {
         try { db.exec(sql); } catch (_) {}
     }
@@ -169,28 +179,38 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     const updateTextStmt = db.prepare('UPDATE webchat_messages SET text = ? WHERE chat_jid = ? AND msg_id = ?');
     const markDeletedStmt = db.prepare('UPDATE webchat_messages SET deleted = 1 WHERE chat_jid = ? AND msg_id = ?');
     const upsertChatInsertStmt = db.prepare(
-        `INSERT OR IGNORE INTO webchat_chats (chat_jid, name, is_group, last_ts, preview, unread_count, mute_end, updated_ts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT OR IGNORE INTO webchat_chats
+            (chat_jid, name, is_group, last_ts, preview, unread_count, mute_end, updated_ts, last_from_me, last_msg_id, last_media, unread_mentions)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const upsertChatUpdateStmt = db.prepare(
         `UPDATE webchat_chats SET
             name = CASE WHEN ? IS NOT NULL AND ? <> '' THEN ? ELSE name END,
             is_group = CASE WHEN ? = 1 THEN 1 ELSE is_group END,
-            last_ts = CASE WHEN ? > last_ts THEN ? ELSE last_ts END,
+            last_from_me = CASE WHEN ? >= 0 AND ? >= last_ts THEN ? ELSE last_from_me END,
+            last_msg_id = CASE WHEN ? IS NOT NULL AND ? <> '' AND ? >= last_ts THEN ? ELSE last_msg_id END,
+            last_media = CASE WHEN ? >= 0 AND ? >= last_ts THEN ? ELSE last_media END,
             preview = CASE
                 WHEN ? IS NOT NULL AND ? <> '' AND ? >= last_ts THEN ?
                 WHEN (preview IS NULL OR preview = '') AND ? IS NOT NULL AND ? <> '' THEN ?
                 ELSE preview
             END,
+            last_ts = CASE WHEN ? > last_ts THEN ? ELSE last_ts END,
             unread_count = CASE WHEN ? >= 0 THEN ? ELSE unread_count END,
+            unread_mentions = CASE WHEN ? >= 0 THEN ? ELSE unread_mentions END,
             mute_end = CASE WHEN ? >= 0 THEN ? ELSE mute_end END,
             updated_ts = ?
          WHERE chat_jid = ?`
     );
-    const clearChatUnreadStmt = db.prepare('UPDATE webchat_chats SET unread_count = 0 WHERE chat_jid = ?');
+    const clearChatUnreadStmt = db.prepare('UPDATE webchat_chats SET unread_count = 0, unread_mentions = 0 WHERE chat_jid = ?');
+    const incMentionStmt = db.prepare('UPDATE webchat_chats SET unread_mentions = unread_mentions + 1 WHERE chat_jid = ?');
+    const getLastReactionStmt = db.prepare('SELECT last_reaction FROM webchat_chats WHERE chat_jid = ?');
+    const setLastReactionStmt = db.prepare('UPDATE webchat_chats SET last_reaction = ?, updated_ts = ? WHERE chat_jid = ?');
+    const updatePreviewByMsgStmt = db.prepare('UPDATE webchat_chats SET preview = ?, updated_ts = ? WHERE chat_jid = ? AND last_msg_id = ?');
     const deleteChatStmt = db.prepare('DELETE FROM webchat_chats WHERE chat_jid = ?');
     const listChatsStmt = db.prepare(
-        `SELECT chat_jid, name, is_group, last_ts, preview, unread_count, mute_end
+        `SELECT chat_jid, name, is_group, last_ts, preview, unread_count, mute_end,
+                last_from_me, last_msg_id, last_media, unread_mentions, last_reaction
            FROM webchat_chats
           WHERE chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast' AND chat_jid NOT LIKE '%@broadcast'
           ORDER BY last_ts DESC, updated_ts DESC
@@ -207,6 +227,16 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         phonebook = JSON.parse(fs.readFileSync(phonebookPath, 'utf8')) || {};
     } catch (_) {}
     let phonebookDirty = false;
+    for (const [k, v] of Object.entries(phonebook)) {
+        const cleaned = cleanDisplayName(v?.name || '');
+        if (!cleaned) {
+            delete phonebook[k];
+            phonebookDirty = true;
+        } else if (cleaned !== v.name) {
+            phonebook[k] = { ...v, name: cleaned };
+            phonebookDirty = true;
+        }
+    }
 
     function savePhonebook() {
         if (!phonebookDirty) return;
@@ -220,21 +250,22 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     setInterval(savePhonebook, 30 * 1000).unref?.();
 
     /* ── message index ─────────────────────────────────────────────────── */
-    function logMessage(msg) {
+    function logMessage(msg, opts) {
         try {
             if (!msg?.key?.id || !msg?.key?.remoteJid) return;
             const jid = msg.key.remoteJid;
             // Reactions are not messages. They update the reacted-to message's meta
             // (webchat_meta.reactions), so they must never become rows of their own.
             if (unwrapMessage(msg.message || {}).reactionMessage) return;
-            const text = messageText(msg);
+            const text = messageText(msg, opts);
             if (!text) return;
+            const push = cleanDisplayName(msg.pushName || '');
             insertStmt.run(
                 jid,
                 String(msg.key.id),
                 msg.key.fromMe ? 1 : 0,
                 msg.key.participant || jid,
-                msg.pushName || '',
+                push,
                 text,
                 msgTs(msg) || Date.now()
             );
@@ -245,11 +276,11 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 saveRaw(jid, String(msg.key.id), msgTs(msg) || Date.now(), msg);
             }
             // Phonebook: remember the WhatsApp profile name of everyone who DMs us.
-            if (!msg.key.fromMe && msg.pushName && !msg.key.participant) {
+            if (!msg.key.fromMe && push && !msg.key.participant) {
                 const num = digits(jid);
                 // A saved contact name (from the address book) always wins over a profile name.
-                if (num && !phonebook[num]?.saved && phonebook[num]?.name !== msg.pushName) {
-                    phonebook[num] = { name: msg.pushName, updated: Date.now() };
+                if (num && !phonebook[num]?.saved && phonebook[num]?.name !== push) {
+                    phonebook[num] = { name: push, updated: Date.now() };
                     phonebookDirty = true;
                 }
             }
@@ -462,7 +493,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     // Saved contact name from WhatsApp's address book (contacts.upsert / contacts.update).
     function setContactName(jid, name) {
         const num = digits(jid);
-        const clean = String(name || '').trim();
+        const clean = cleanDisplayName(name);
         if (!num || !clean) return;
         if (phonebook[num]?.saved && phonebook[num].name === clean) return;
         phonebook[num] = { name: clean, saved: true, updated: Date.now() };
@@ -472,7 +503,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     // Profile push name (PUSH_NAME history sync or contacts.update): never overwrites a saved address-book name.
     function setPushName(jid, name) {
         const num = digits(jid);
-        const clean = String(name || '').trim();
+        const clean = cleanDisplayName(name);
         if (!num || !clean) return;
         if (phonebook[num]?.saved) return;
         if (phonebook[num]?.name === clean) return;
@@ -495,14 +526,20 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         try {
             const jid = String(chat?.jid || '').trim();
             if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) return;
-            const name = typeof chat.name === 'string' ? chat.name.trim() : '';
+            const name = cleanDisplayName(chat.name);
             const isGroup = (chat.isGroup === true || jid.endsWith('@g.us')) ? 1 : 0;
             const lastTs = normTsMs(chat.lastTs);
             const preview = typeof chat.preview === 'string' ? chat.preview.slice(0, 140) : '';
             const unread = (typeof chat.unreadCount === 'number' && Number.isFinite(chat.unreadCount) && chat.unreadCount >= 0)
                 ? Math.floor(chat.unreadCount) : -1;
+            const unreadMentions = (typeof chat.unreadMentions === 'number' && Number.isFinite(chat.unreadMentions) && chat.unreadMentions >= 0)
+                ? Math.floor(chat.unreadMentions) : -1;
             const muteEnd = (chat.muteEnd != null && chat.muteEnd !== -1)
                 ? normTsMs(chat.muteEnd) : -1;
+            const lastFromMe = typeof chat.lastFromMe === 'boolean' ? (chat.lastFromMe ? 1 : 0) : -1;
+            const lastMsgId = typeof chat.lastMsgId === 'string' && chat.lastMsgId ? chat.lastMsgId : null;
+            const hasMediaFlag = 'lastMedia' in chat && chat.lastMedia !== undefined;
+            const lastMediaVal = hasMediaFlag ? (chat.lastMedia || null) : null;
             const now = Date.now();
             upsertChatInsertStmt.run(
                 jid,
@@ -512,15 +549,23 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 preview || null,
                 unread >= 0 ? unread : 0,
                 muteEnd >= 0 ? muteEnd : 0,
-                now
+                now,
+                lastFromMe >= 0 ? lastFromMe : 0,
+                lastMsgId,
+                lastMediaVal,
+                unreadMentions >= 0 ? unreadMentions : 0
             );
             upsertChatUpdateStmt.run(
                 name || null, name || null, name || null,
                 isGroup,
-                lastTs, lastTs,
+                lastFromMe, lastTs, lastFromMe >= 0 ? lastFromMe : 0,
+                lastMsgId, lastMsgId, lastTs, lastMsgId,
+                hasMediaFlag ? 1 : -1, lastTs, lastMediaVal,
                 preview || null, preview || null, lastTs, preview || null,
                 preview || null, preview || null, preview || null,
+                lastTs, lastTs,
                 unread, unread,
+                unreadMentions, unreadMentions,
                 muteEnd, muteEnd,
                 now,
                 jid
@@ -528,16 +573,75 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         } catch (_) {}
     }
 
+    function setLastReaction(chatJid, reaction) {
+        try {
+            const jid = String(chatJid || '').trim();
+            if (!jid || !reaction?.emoji) return;
+            const ts = normTsMs(reaction.ts) || Date.now();
+            const existingRow = getLastReactionStmt.get(jid);
+            const existing = parseJson(existingRow?.last_reaction, null);
+            if (existing && (existing.ts || 0) > ts) return;
+            const payload = {
+                emoji: String(reaction.emoji).slice(0, 16),
+                fromMe: !!reaction.fromMe,
+                sender: String(reaction.sender || ''),
+                senderName: cleanDisplayName(reaction.senderName || ''),
+                msgId: String(reaction.msgId || ''),
+                targetText: String(reaction.targetText || '').slice(0, 90),
+                ts,
+            };
+            if (!existingRow) {
+                upsertChat({ jid, isGroup: jid.endsWith('@g.us'), lastTs: ts });
+            }
+            setLastReactionStmt.run(JSON.stringify(payload), Date.now(), jid);
+        } catch (_) {}
+    }
+
+    function clearLastReactionIfMatch(chatJid, msgId, sender) {
+        try {
+            const jid = String(chatJid || '').trim();
+            if (!jid) return;
+            const existingRow = getLastReactionStmt.get(jid);
+            const existing = parseJson(existingRow?.last_reaction, null);
+            if (!existing) return;
+            if (existing.msgId === String(msgId || '') && (!sender || existing.sender === String(sender))) {
+                setLastReactionStmt.run(null, Date.now(), jid);
+            }
+        } catch (_) {}
+    }
+
+    function incrementUnreadMentions(chatJid) {
+        try {
+            const jid = String(chatJid || '').trim();
+            if (!jid) return;
+            incMentionStmt.run(jid);
+        } catch (_) {}
+    }
+
+    function updateChatPreviewForMsg(chatJid, msgId, newText) {
+        try {
+            const jid = String(chatJid || '').trim();
+            const text = String(newText || '').slice(0, 140);
+            if (!jid || !msgId || !text) return;
+            updatePreviewByMsgStmt.run(text, Date.now(), jid, String(msgId));
+        } catch (_) {}
+    }
+
     function listChats(limit = 500) {
         try {
             return listChatsStmt.all(limit).map((r) => ({
                 chatJid: r.chat_jid,
-                name: r.name || '',
+                name: cleanDisplayName(r.name || ''),
                 isGroup: r.is_group === 1,
                 lastTs: r.last_ts || 0,
                 preview: r.preview || '',
                 unreadCount: Math.max(0, r.unread_count || 0),
+                unreadMentions: Math.max(0, r.unread_mentions || 0),
                 muteEnd: r.mute_end || 0,
+                lastFromMe: r.last_from_me === 1,
+                lastMsgId: r.last_msg_id || '',
+                lastMedia: r.last_media || null,
+                lastReaction: parseJson(r.last_reaction, null),
             }));
         } catch (_) { return []; }
     }
@@ -572,7 +676,15 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     }
 
     function phonebookName(jid) {
-        return phonebook[digits(jid)]?.name || null;
+        const name = phonebook[digits(jid)]?.name;
+        return cleanDisplayName(name) || null;
+    }
+
+    function phonebookEntry(jid) {
+        const entry = phonebook[digits(jid)];
+        if (!entry) return null;
+        const name = cleanDisplayName(entry.name);
+        return name ? { name, saved: !!entry.saved } : null;
     }
 
     // Last WhatsApp display name seen for a sender address (LID or PN).
@@ -788,10 +900,15 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         countSince,
         senderName,
         phonebookName,
+        phonebookEntry,
         setContactName,
         setPushName,
         phonebookSize,
         upsertChat,
+        setLastReaction,
+        clearLastReactionIfMatch,
+        incrementUnreadMentions,
+        updateChatPreviewForMsg,
         listChats,
         deleteChat,
         chatCount,

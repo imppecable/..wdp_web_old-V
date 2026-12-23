@@ -117,14 +117,15 @@ export function createAvatar(jid, name, sizeClass = '') {
 
 export function updateAvatar(box, jid, name) {
   const key = String(jid || '');
-  const label = avatarInitial(name);
   const isGroup = key.endsWith('@g.us');
+  const label = isGroup ? '' : avatarInitial(name);
 
-  if (box.dataset.jid === key && box.dataset.label === label) {
+  if (box.dataset.jid === key && box.dataset.label === label && box.dataset.isGroup === (isGroup ? '1' : '0')) {
     return; // Already rendered identically — zero DOM churn!
   }
   box.dataset.jid = key;
   box.dataset.label = label;
+  box.dataset.isGroup = isGroup ? '1' : '0';
   box.style.background = avatarColor(key || name);
   box.textContent = '';
 
@@ -133,7 +134,7 @@ export function updateAvatar(box, jid, name) {
   } else {
     const ic = el('span');
     ic.innerHTML = iconHtml(isGroup ? 'group' : 'chats');
-    ic.style.opacity = '0.88';
+    ic.style.opacity = '0.9';
     box.appendChild(ic);
   }
 

@@ -51,21 +51,213 @@ const STATUS = {
     PLAYED: 5,
 };
 
-// Unwrap ephemeral / view-once / document-with-caption wrappers.
+const STATUS_NAMES = {
+    ERROR: 0,
+    PENDING: 1,
+    SERVER_ACK: 2,
+    DELIVERY_ACK: 3,
+    READ: 4,
+    PLAYED: 5,
+};
+
+function normalizeStatus(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 5) return Math.floor(raw);
+    if (typeof raw === 'string') {
+        const key = raw.trim().toUpperCase();
+        if (key in STATUS_NAMES) return STATUS_NAMES[key];
+        const num = Number(key);
+        if (Number.isFinite(num) && num >= 0 && num <= 5) return Math.floor(num);
+    }
+    return null;
+}
+
+// Strip invisible Unicode fillers (Hangul Filler U+3164, Braille Blank U+2800,
+// zero-width spaces/marks, bidi/format controls) so contacts whose profile name
+// is an invisible character never render as completely blank chat rows.
+const INVISIBLE_EDGE_RE = /^[\s\u00A0\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180E\u2000-\u200F\u2028-\u202F\u205F-\u206F\u2800\u3000\u3164\uFEFF\uFFA0]+|[\s\u00A0\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180E\u2000-\u200F\u2028-\u202F\u205F-\u206F\u2800\u3000\u3164\uFEFF\uFFA0]+$/g;
+const INVISIBLE_ALL_RE = /[\s\u00A0\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180E\u2000-\u200F\u2028-\u202F\u205F-\u206F\u2800\u3000\u3164\uFEFF\uFFA0\p{Cc}\p{Cf}]+/gu;
+
+function cleanDisplayName(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.replace(INVISIBLE_EDGE_RE, '').trim();
+    if (!trimmed || trimmed === '~') return '';
+    const visible = trimmed.replace(INVISIBLE_ALL_RE, '');
+    if (!visible || visible === '~') return '';
+    return trimmed;
+}
+
+// Unwrap ephemeral / view-once / document-with-caption / bot / group-status wrappers.
 function unwrapMessage(m) {
     let inner = m || {};
-    for (let i = 0; i < 5 && inner; i++) {
+    for (let i = 0; i < 6 && inner; i++) {
         const next =
             inner.ephemeralMessage?.message ||
             inner.viewOnceMessage?.message ||
             inner.viewOnceMessageV2?.message ||
             inner.viewOnceMessageV2Extension?.message ||
             inner.documentWithCaptionMessage?.message ||
-            inner.editedMessage?.message;
+            inner.editedMessage?.message ||
+            inner.botForwardedMessage?.message ||
+            inner.botInvokeMessage?.message ||
+            inner.associatedChildMessage?.message ||
+            inner.groupStatusMessage?.message ||
+            inner.groupStatusMessageV2?.message;
         if (!next) break;
         inner = next;
     }
     return inner;
+}
+
+function collectUnifiedText(node, out, depth = 0) {
+    if (!node || depth > 8 || out.length >= 20) return;
+    if (typeof node === 'string') return;
+    if (Array.isArray(node)) {
+        for (const item of node) collectUnifiedText(item, out, depth + 1);
+        return;
+    }
+    if (typeof node !== 'object') return;
+    for (const key of ['messageText', 'text', 'markdown', 'content', 'body']) {
+        const v = node[key];
+        if (typeof v === 'string' && v.trim()) out.push(v.trim());
+    }
+    for (const v of Object.values(node)) {
+        if (v && typeof v === 'object') collectUnifiedText(v, out, depth + 1);
+    }
+}
+
+// Extract text from Meta AI AIRichResponseMessage payloads.
+function extractRichResponseText(rich) {
+    if (!rich || typeof rich !== 'object') return '';
+    const parts = [];
+    if (Array.isArray(rich.submessages)) {
+        for (const sub of rich.submessages) {
+            if (!sub || typeof sub !== 'object') continue;
+            if (typeof sub.messageText === 'string' && sub.messageText.trim()) {
+                parts.push(sub.messageText.trim());
+            }
+            if (Array.isArray(sub.codeMetadata?.codeBlocks)) {
+                const code = sub.codeMetadata.codeBlocks.map((b) => b?.codeContent || '').join('').trim();
+                if (code) parts.push(code);
+            }
+            if (typeof sub.latexMetadata?.text === 'string' && sub.latexMetadata.text.trim()) {
+                parts.push(sub.latexMetadata.text.trim());
+            }
+        }
+    }
+    if (!parts.length && rich.unifiedResponse?.data) {
+        try {
+            const raw = Buffer.from(rich.unifiedResponse.data).toString('utf8');
+            const parsed = JSON.parse(raw);
+            collectUnifiedText(parsed, parts, 0);
+        } catch (_) {}
+    }
+    return parts.join('\n').trim();
+}
+
+const STUB_TYPE_NAMES = {
+    REVOKE: 1,
+    GROUP_CREATE: 20,
+    GROUP_CHANGE_SUBJECT: 21,
+    GROUP_CHANGE_ICON: 22,
+    GROUP_CHANGE_INVITE_LINK: 23,
+    GROUP_CHANGE_DESCRIPTION: 24,
+    GROUP_PARTICIPANT_ADD: 27,
+    GROUP_PARTICIPANT_REMOVE: 28,
+    GROUP_PARTICIPANT_PROMOTE: 29,
+    GROUP_PARTICIPANT_DEMOTE: 30,
+    GROUP_PARTICIPANT_INVITE: 31,
+    GROUP_PARTICIPANT_LEAVE: 32,
+    CALL_MISSED_VOICE: 40,
+    CALL_MISSED_VIDEO: 41,
+    CALL_MISSED_GROUP_VOICE: 45,
+    CALL_MISSED_GROUP_VIDEO: 46,
+};
+
+function stubCodeOf(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string') {
+        const up = raw.trim().toUpperCase();
+        if (up in STUB_TYPE_NAMES) return STUB_TYPE_NAMES[up];
+        const n = Number(up);
+        if (Number.isFinite(n)) return n;
+    }
+    return NaN;
+}
+
+function parseStubActor(param, resolveName) {
+    if (!param) return { label: '', isPush: false };
+    let raw = String(param).trim();
+    let jid = '';
+    let embeddedName = '';
+    if (raw.startsWith('{') && raw.endsWith('}')) {
+        try {
+            const parsed = JSON.parse(raw);
+            jid = String(parsed.pn || parsed.phoneNumber || parsed.id || parsed.lid || '').trim();
+            embeddedName = cleanDisplayName(parsed.displayName || parsed.name || parsed.notify || '');
+        } catch (_) {}
+    } else if (raw.includes('@')) {
+        jid = raw;
+    } else {
+        embeddedName = cleanDisplayName(raw);
+    }
+    if (jid && typeof resolveName === 'function') {
+        const info = resolveName(jid);
+        if (info && typeof info === 'object' && info.name) {
+            return { label: cleanDisplayName(info.name), isPush: !!info.isPush };
+        }
+        if (typeof info === 'string' && cleanDisplayName(info)) {
+            return { label: cleanDisplayName(info), isPush: false };
+        }
+    }
+    if (embeddedName) return { label: embeddedName, isPush: true };
+    if (jid) return { label: jid.split('@')[0].split(':')[0], isPush: false };
+    return { label: '', isPush: false };
+}
+
+// Human-readable text for WhatsApp WebMessageInfo.messageStubType notifications
+// (e.g. "~zerow left." on group leave). Silent encryption/verification stubs
+// return '' so they never pollute chat previews or create empty chats.
+function formatStubText(msg, resolveName) {
+    if (!msg || msg.messageStubType == null) return '';
+    const code = stubCodeOf(msg.messageStubType);
+    const params = Array.isArray(msg.messageStubParameters) ? msg.messageStubParameters : [];
+    const first = parseStubActor(params[0] || msg?.participant || msg?.key?.participant, resolveName);
+    const who = first.label ? (first.isPush && !first.label.startsWith('~') ? `~${first.label}` : first.label) : '';
+    switch (code) {
+        case 32: // GROUP_PARTICIPANT_LEAVE
+            return msg.key?.fromMe ? 'You left.' : (who ? `${who} left.` : 'A participant left.');
+        case 27: // GROUP_PARTICIPANT_ADD
+        case 31: // GROUP_PARTICIPANT_INVITE
+            return who ? `${who} joined` : 'A participant joined';
+        case 28: // GROUP_PARTICIPANT_REMOVE
+            return who ? `${who} was removed` : 'A participant was removed';
+        case 29: // GROUP_PARTICIPANT_PROMOTE
+            return who ? `${who} is now an admin` : 'Group admin updated';
+        case 30: // GROUP_PARTICIPANT_DEMOTE
+            return who ? `${who} is no longer an admin` : 'Group admin updated';
+        case 20: // GROUP_CREATE
+            return 'Created this group';
+        case 21: // GROUP_CHANGE_SUBJECT
+            return params[0] ? `Changed the group name to "${cleanDisplayName(String(params[0])) || String(params[0]).trim()}"` : 'Changed the group name';
+        case 22: // GROUP_CHANGE_ICON
+            return "Changed this group's icon";
+        case 23: // GROUP_CHANGE_INVITE_LINK
+            return 'Reset the group invite link';
+        case 24: // GROUP_CHANGE_DESCRIPTION
+            return 'Changed the group description';
+        case 40: // CALL_MISSED_VOICE
+            return '📞 Missed voice call';
+        case 41: // CALL_MISSED_VIDEO
+            return '📞 Missed video call';
+        case 45: // CALL_MISSED_GROUP_VOICE
+            return '📞 Missed group voice call';
+        case 46: // CALL_MISSED_GROUP_VIDEO
+            return '📞 Missed group video call';
+        case 1: // REVOKE
+            return 'This message was deleted';
+        default:
+            return '';
+    }
 }
 
 // Mathematical Bold Italic letters (𝑻𝒉𝒆 𝒎𝒆𝒔𝒔𝒂𝒈𝒆), used for June's own notices.
@@ -112,16 +304,49 @@ const NOTICE_TEXT = {
     edited: boldItalic('The message above was edited but June x got you covered') + ' ✏️',
 };
 
-function messageText(msg) {
-    if (!msg || !msg.message) return '';
+function messageText(msg, opts) {
+    if (!msg) return '';
+    if (!msg.message) {
+        return msg.messageStubType != null ? formatStubText(msg, opts?.resolveName) : '';
+    }
     const inner = unwrapMessage(msg.message);
     if (inner.conversation) return String(inner.conversation);
     if (inner.extendedTextMessage?.text) return String(inner.extendedTextMessage.text);
+    if (inner.richResponseMessage) {
+        const richText = extractRichResponseText(inner.richResponseMessage);
+        if (richText) return richText;
+    }
+    if (inner.ptvMessage) return '🎬 Video note';
+    if (inner.eventMessage) {
+        const evName = cleanDisplayName(inner.eventMessage.name || '');
+        return evName ? `📅 ${evName}` : '📅 Event';
+    }
+    if (inner.albumMessage) return '🖼️ Album';
     for (const [key, label] of Object.entries(MEDIA_LABELS)) {
         if (inner[key]) {
             const caption = inner[key].caption;
             return caption ? `${label}: ${caption}` : label;
         }
+    }
+    if (inner.interactiveMessage) {
+        const im = inner.interactiveMessage;
+        const txt = im.body?.text || im.header?.title || im.footer?.text || '';
+        if (String(txt).trim()) return String(txt).trim();
+    }
+    if (inner.buttonsMessage) {
+        const bm = inner.buttonsMessage;
+        const txt = bm.contentText || bm.caption || '';
+        if (String(txt).trim()) return String(txt).trim();
+    }
+    if (inner.templateMessage) {
+        const tm = inner.templateMessage;
+        const txt = tm.hydratedTemplate?.hydratedContentText || tm.hydratedFourRowTemplate?.hydratedContentText || '';
+        if (String(txt).trim()) return String(txt).trim();
+    }
+    if (inner.listMessage) {
+        const lm = inner.listMessage;
+        const txt = lm.description || lm.title || '';
+        if (String(txt).trim()) return String(txt).trim();
     }
     if (inner.callLogMessage) {
         const c = inner.callLogMessage;
@@ -135,8 +360,23 @@ function messageText(msg) {
         return '⚙️ System message';
     }
     if (secretEditOf(inner)) return NOTICE_TEXT.edited;
-    if (msg.messageStubType != null) return '⚙️ Notification';
+    if (msg.messageStubType != null) return formatStubText(msg, opts?.resolveName);
     return '· Unsupported message ·';
+}
+
+// Media kind for chat-list preview icons (distinguishes voice notes from music audio).
+function mediaKindOf(msg) {
+    if (!msg || !msg.message) return null;
+    const inner = unwrapMessage(msg.message);
+    if (inner.imageMessage || inner.albumMessage) return 'image';
+    if (inner.videoMessage || inner.ptvMessage) return 'video';
+    if (inner.audioMessage) return inner.audioMessage.ptt ? 'ptt' : 'audio';
+    if (inner.stickerMessage) return 'sticker';
+    if (inner.documentMessage) return 'document';
+    if (inner.locationMessage || inner.liveLocationMessage) return 'location';
+    if (inner.contactMessage || inner.contactsArrayMessage) return 'contact';
+    if (inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3) return 'poll';
+    return null;
 }
 
 // Find downloadable media in an (already unwrapped) message body.
@@ -353,8 +593,13 @@ module.exports = {
     MEDIA_LABELS,
     DEFAULT_MIME,
     STATUS,
+    normalizeStatus,
+    cleanDisplayName,
     unwrapMessage,
+    extractRichResponseText,
+    formatStubText,
     messageText,
+    mediaKindOf,
     extractMedia,
     msgTs,
     digits,

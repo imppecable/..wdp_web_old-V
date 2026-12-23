@@ -37,21 +37,33 @@ function buildChatRow(c) {
   row1.append(nameEl, timeEl);
 
   const row2 = el('div', 'chat-row2');
+  const previewWrap = el('span', 'chat-preview-wrap');
+  const tickEl = el('span', 'chat-tick');
+  tickEl.hidden = true;
+  const mediaEl = el('span', 'chat-media-ico');
+  mediaEl.hidden = true;
   const previewEl = el('span', 'chat-preview');
+  previewWrap.append(tickEl, mediaEl, previewEl);
+
   const badges = el('span', 'chat-badges');
   const muteEl = el('span', 'mute-ico');
   muteEl.innerHTML = iconHtml('muted');
   muteEl.hidden = true;
   const pinEl = el('span', 'pin-ico');
   pinEl.innerHTML = iconHtml('pin');
+  const mentionEl = el('span', 'mention-ico', '@');
+  mentionEl.hidden = true;
   const unreadEl = el('span', 'unread-pill');
-  badges.append(muteEl, pinEl, unreadEl);
-  row2.append(previewEl, badges);
+  badges.append(muteEl, pinEl, mentionEl, unreadEl);
+  row2.append(previewWrap, badges);
 
   col.append(row1, row2);
   item.append(av, col);
 
-  const entry = { wrap, item, av, nameEl, timeEl, previewEl, muteEl, pinEl, unreadEl, leftAct, rightAct, data: c };
+  const entry = {
+    wrap, item, av, nameEl, timeEl, tickEl, mediaEl, previewEl,
+    muteEl, pinEl, mentionEl, unreadEl, leftAct, rightAct, data: c,
+  };
 
   item.addEventListener('click', () => {
     if (wrap.classList.contains('open-left') || wrap.classList.contains('open-right')) {
@@ -68,6 +80,73 @@ function buildChatRow(c) {
   return entry;
 }
 
+const INVISIBLE_NAME_RE = /[\s\u00A0\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180E\u2000-\u200F\u2028-\u202F\u205F-\u206F\u2800\u3000\u3164\uFEFF\uFFA0]+/g;
+
+const MEDIA_PREFIX_RULES = [
+  { re: /^🖼️\s*(Photo|Album)(?::\s*)?/u, kind: 'image', fallback: 'Photo' },
+  { re: /^🎬\s*(Video note|Video)(?::\s*)?/u, kind: 'video', fallback: 'Video' },
+  { re: /^🎵\s*Audio(?::\s*)?/u, kind: 'audio', fallback: 'Audio' },
+  { re: /^🩹\s*Sticker(?::\s*)?/u, kind: 'sticker', fallback: 'Sticker' },
+  { re: /^📄\s*Document(?::\s*)?/u, kind: 'document', fallback: 'Document' },
+  { re: /^📍\s*(Live location|Location)(?::\s*)?/u, kind: 'location', fallback: 'Location' },
+  { re: /^👤\s*(Contacts|Contact)(?::\s*)?/u, kind: 'contact', fallback: 'Contact' },
+  { re: /^📊\s*(Poll vote|Poll)(?::\s*)?/u, kind: 'poll', fallback: 'Poll' },
+];
+
+const MEDIA_ICON_MAP = {
+  image: 'mediaPhoto',
+  video: 'mediaVideo',
+  audio: 'mediaAudio',
+  ptt: 'mediaVoice',
+  sticker: 'mediaSticker',
+  document: 'mediaDoc',
+  location: 'mediaLocation',
+  contact: 'mediaContact',
+  poll: 'mediaPoll',
+};
+
+function formatPreviewForRow(c) {
+  let text = String(c.preview || '');
+  let kind = c.lastMediaKind || null;
+  if (!c.isReactionPreview && text) {
+    for (const rule of MEDIA_PREFIX_RULES) {
+      const m = rule.re.exec(text);
+      if (m) {
+        if (!kind) kind = rule.kind;
+        const rest = text.slice(m[0].length).trim();
+        text = rest || (kind === 'ptt' ? 'Voice message' : (m[1] || rule.fallback));
+        break;
+      }
+    }
+  }
+  return { text, icon: kind ? (MEDIA_ICON_MAP[kind] || '') : '' };
+}
+
+function patchTick(tickEl, c) {
+  const show = Boolean(c.lastFromMe && !c.isReactionPreview && c.preview);
+  tickEl.hidden = !show;
+  if (!show) return;
+  const st = c.lastStatus;
+  let icon = 'tick1';
+  let cls = 'chat-tick';
+  if (st === 0) {
+    icon = 'alert';
+    cls = 'chat-tick err';
+  } else if (st === 1) {
+    icon = 'clock';
+  } else if (st === 3) {
+    icon = 'tick2';
+  } else if (st === 4 || st === 5) {
+    icon = 'tick2';
+    cls = 'chat-tick read';
+  }
+  if (tickEl.className !== cls) tickEl.className = cls;
+  if (tickEl.dataset.icon !== icon) {
+    tickEl.dataset.icon = icon;
+    tickEl.innerHTML = iconHtml(icon);
+  }
+}
+
 function patchChatRow(entry, c) {
   entry.data = c;
   const active = c.jid === state.currentJid;
@@ -75,19 +154,33 @@ function patchChatRow(entry, c) {
 
   entry.item.classList.toggle('active', active);
   entry.item.classList.toggle('has-unread', unread > 0);
-  updateAvatar(entry.av, c.jid, c.name || c.number);
 
-  const displayName = c.name || c.number || c.jid.split('@')[0];
+  const rawName = String(c.name || '');
+  const hasVisibleName = rawName.replace(INVISIBLE_NAME_RE, '').length > 0;
+  const displayName = hasVisibleName ? rawName : (c.number || c.jid.split('@')[0]);
+  updateAvatar(entry.av, c.jid, displayName);
   if (entry.nameEl.textContent !== displayName) entry.nameEl.textContent = displayName;
 
   const tStr = fmtChatTime(c.lastTs);
   if (entry.timeEl.textContent !== tStr) entry.timeEl.textContent = tStr;
 
-  const prevStr = c.preview || '';
-  if (entry.previewEl.textContent !== prevStr) entry.previewEl.textContent = prevStr;
+  patchTick(entry.tickEl, c);
+
+  const prev = formatPreviewForRow(c);
+  if (prev.icon) {
+    entry.mediaEl.hidden = false;
+    if (entry.mediaEl.dataset.icon !== prev.icon) {
+      entry.mediaEl.dataset.icon = prev.icon;
+      entry.mediaEl.innerHTML = iconHtml(prev.icon);
+    }
+  } else {
+    entry.mediaEl.hidden = true;
+  }
+  if (entry.previewEl.textContent !== prev.text) entry.previewEl.textContent = prev.text;
 
   entry.muteEl.hidden = !c.muted;
   entry.pinEl.hidden = !c.pinned;
+  entry.mentionEl.hidden = !(Number(c.unreadMentions) > 0 && unread > 0);
   entry.unreadEl.hidden = unread <= 0;
   if (unread > 0) {
     const label = unread > 99 ? '99+' : String(unread);
