@@ -316,9 +316,31 @@ function attachChatSwipe(wrap, item) {
 /* ── Load & Render Chats ────────────────────────────────────────────────── */
 let lastChatsSig = '';
 let loadChatsInFlight = null;
+let queuedChatsReload = false;
+let queuedChatsForce = false;
+
+export function applyLiveChatStatus(jid, msgId, nextStatus) {
+  if (!jid || typeof nextStatus !== 'number' || !Array.isArray(state.chats)) return false;
+  const c = state.chats.find((x) => x.jid === jid);
+  if (!c || !c.lastFromMe || c.blocked) return false;
+  if (msgId && c.lastMsgId && c.lastMsgId !== String(msgId)) return false;
+  if (c.lastStatus != null && nextStatus !== 0 && nextStatus <= c.lastStatus) return false;
+  c.lastStatus = nextStatus;
+  lastChatsSig = '';
+  if (!state.searchQuery.trim() && !state.swiping && !document.querySelector('.swipe-wrap.open-left, .swipe-wrap.open-right')) {
+    renderChats();
+  }
+  return true;
+}
 
 export async function loadChats(force = false) {
-  if (loadChatsInFlight) return loadChatsInFlight;
+  if (loadChatsInFlight) {
+    queuedChatsReload = true;
+    if (force) queuedChatsForce = true;
+    return loadChatsInFlight;
+  }
+  queuedChatsReload = false;
+  queuedChatsForce = false;
   loadChatsInFlight = (async () => {
     try {
       const r = await api('/api/chats?limit=250');
@@ -335,7 +357,15 @@ export async function loadChats(force = false) {
       state.chatsDirty = false;
       renderChats();
     } catch (_) {}
-  })().finally(() => { loadChatsInFlight = null; });
+  })().finally(() => {
+    loadChatsInFlight = null;
+    if (queuedChatsReload) {
+      const nextForce = queuedChatsForce;
+      queuedChatsReload = false;
+      queuedChatsForce = false;
+      loadChats(nextForce);
+    }
+  });
   return loadChatsInFlight;
 }
 

@@ -155,6 +155,9 @@ function bindSelectBar() {
 export function resetThreadDom() {
   rowNodes.clear();
   unreadBelowCount = 0;
+  queuedReload = false;
+  queuedReloadForce = false;
+  lastMemorySig = '';
   stopActiveAudio();
   closeMenus();
   const box = $('messages');
@@ -195,16 +198,64 @@ function pendingRows(all) {
 
 /* ── Load Messages & Older History ──────────────────────────────────────── */
 let lastMemorySig = '';
+let queuedReload = false;
+let queuedReloadForce = false;
+const liveStatuses = new Map(); // msgId -> highest status seen via SSE (overlays stale in-flight fetches)
+
+export function applyLiveStatusUpdate(jid, msgId, nextStatus) {
+  if (!msgId || typeof nextStatus !== 'number') return false;
+  const id = String(msgId);
+  const prevCached = liveStatuses.get(id);
+  if (prevCached == null || (nextStatus === 0 && prevCached !== 0) || nextStatus > prevCached) {
+    liveStatuses.set(id, nextStatus);
+    if (liveStatuses.size > 300) {
+      liveStatuses.delete(liveStatuses.keys().next().value);
+    }
+  }
+  if (!state.currentJid) return false;
+  let patched = false;
+  for (const list of [state.memory, state.history]) {
+    if (!Array.isArray(list)) continue;
+    for (const m of list) {
+      if (!m || m.id !== id || !m.fromMe) continue;
+      if (m.status == null || (nextStatus === 0 && m.status !== 0) || nextStatus > m.status) {
+        m.status = nextStatus;
+        patched = true;
+      }
+    }
+  }
+  if (patched) {
+    lastMemorySig = '';
+    renderMessages(false);
+  }
+  return patched;
+}
 
 export async function loadMessages(force = false) {
-  if (!state.currentJid || state.loadingJid === state.currentJid) return;
+  if (!state.currentJid) return;
+  if (state.loadingJid === state.currentJid) {
+    // Never drop an SSE receipt/message refresh that arrives while a fetch is in flight;
+    // run one trailing refresh as soon as the current request completes.
+    queuedReload = true;
+    if (force) queuedReloadForce = true;
+    return;
+  }
   const jid = state.currentJid;
   state.loadingJid = jid;
+  queuedReload = false;
+  queuedReloadForce = false;
   try {
     const r = await api(`/api/messages?jid=${encodeURIComponent(jid)}&limit=200`);
     if (jid !== state.currentJid) return;
 
     const msgs = r.messages || [];
+    for (const m of msgs) {
+      if (!m || !m.fromMe || !m.id) continue;
+      const liveSt = liveStatuses.get(m.id);
+      if (typeof liveSt === 'number' && (m.status == null || liveSt > m.status)) {
+        m.status = liveSt;
+      }
+    }
     const blocked = !!r.blocked;
     const isBusiness = !!r.isBusiness;
     const suspended = !!r.suspended;
@@ -243,6 +294,12 @@ export async function loadMessages(force = false) {
     if (!unchanged) renderMessages(true);
   } catch (_) {} finally {
     if (state.loadingJid === jid) state.loadingJid = null;
+    if (queuedReload && state.currentJid === jid) {
+      const nextForce = queuedReloadForce;
+      queuedReload = false;
+      queuedReloadForce = false;
+      loadMessages(nextForce);
+    }
   }
 }
 

@@ -4,8 +4,8 @@ import { api, postJson, createEventStream } from './api.js';
 import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice } from './state.js';
-import { initChatList, loadChats, renderChats, highlightActiveChat, triggerSync, loadUpdates, renderUpdates, loadCalls, renderCalls } from './chatList.js';
-import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup } from './messages.js';
+import { initChatList, loadChats, renderChats, highlightActiveChat, triggerSync, loadUpdates, renderUpdates, loadCalls, renderCalls, applyLiveChatStatus } from './chatList.js';
+import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup, applyLiveStatusUpdate } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
@@ -351,12 +351,22 @@ function scheduleChatsRefresh() {
 const sse = createEventStream({
   onConnection: (open) => { state.sseConnected = open; },
   message: (payload) => {
+    const su = payload?.statusUpdate;
+    if (su?.id && typeof su.status === 'number') {
+      applyLiveChatStatus(payload.jid, su.id, su.status);
+      applyLiveStatusUpdate(payload.jid, su.id, su.status);
+    }
     scheduleChatsRefresh();
     if (!state.currentJid || !payload?.jid || payload.jid === state.currentJid) {
       scheduleMessagesRefresh();
     }
   },
   chats: (payload) => {
+    const su = payload?.statusUpdate;
+    if (su?.id && typeof su.status === 'number') {
+      applyLiveChatStatus(payload.jid, su.id, su.status);
+      applyLiveStatusUpdate(payload.jid, su.id, su.status);
+    }
     scheduleChatsRefresh();
     if (payload?.blocklist && state.currentJid) scheduleMessagesRefresh();
   },

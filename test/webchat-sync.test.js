@@ -2698,6 +2698,98 @@ test('Blocklist live sync: LID-only/device-suffixed blocklist.update unblock and
     }
 });
 
+test('Raw CB:receipt handler (type=inactive, multi-child batched <list><item/>, safety guards) & alias/retry messageStore lookup', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-raw-receipt-'));
+    const BIZ_PN = '2348066667777@s.whatsapp.net';
+    const ME_PN = '2348000000000@s.whatsapp.net';
+    const baseSec = Math.floor(Date.now() / 1000) - 60;
+    let seq = 0;
+
+    const mockSock = {
+        user: { id: `${ME_PN.split('@')[0]}:1@s.whatsapp.net`, name: 'Me' },
+        authState: { creds: { me: { id: ME_PN, name: 'Me' } } },
+        async sendMessage(jid, payload) {
+            const id = `RAW_${++seq}`;
+            return {
+                key: { id, remoteJid: jid, fromMe: true },
+                message: { conversation: payload.text || '' },
+                messageTimestamp: baseSec + seq * 5,
+            };
+        },
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    try {
+        // Send 4 rapid messages like 😬, Hmm, Ok, Test 401
+        const r1 = await ctx.post('/api/send', { jid: BIZ_PN, text: 'Hmm' });
+        const r2 = await ctx.post('/api/send', { jid: BIZ_PN, text: 'Ok' });
+        const r3 = await ctx.post('/api/send', { jid: BIZ_PN, text: 'Test 401' });
+        const r4 = await ctx.post('/api/send', { jid: BIZ_PN, text: 'Still pending retry' });
+
+        // Also seed an incoming message from recipient
+        ctx.handle.logMessage({
+            key: { id: 'IN_SHARP', remoteJid: BIZ_PN, fromMe: false },
+            message: { conversation: 'Sharp' },
+            messageTimestamp: baseSec,
+        });
+
+        // 1. type="inactive" from recipient's backgrounded WhatsApp Business device -> DELIVERY_ACK (3)
+        const u1 = ctx.handle.handleRawReceipt({
+            tag: 'receipt',
+            attrs: { from: `${BIZ_PN.split('@')[0]}:0@s.whatsapp.net`, id: r1.json.id, type: 'inactive', t: String(baseSec + 20) },
+        });
+        assert.equal(u1, 1);
+
+        // 2. Batched receipt where <list> is content[1] (preceded by another node) plus direct <item/>
+        const u2 = ctx.handle.handleRawReceipt({
+            tag: 'receipt',
+            attrs: { from: `${BIZ_PN.split('@')[0]}:2@s.whatsapp.net`, id: r2.json.id, t: String(baseSec + 25) },
+            content: [
+                { tag: 'device-identity', attrs: {} },
+                { tag: 'list', attrs: {}, content: [{ tag: 'item', attrs: { id: r3.json.id } }] },
+            ],
+        });
+        assert.equal(u2, 2);
+
+        // 3. Safety guards: retry receipt & own-device inactive/read-self MUST NOT upgrade r4
+        ctx.handle.handleRawReceipt({
+            tag: 'receipt',
+            attrs: { from: BIZ_PN, id: r4.json.id, type: 'retry', t: String(baseSec + 30) },
+        });
+        ctx.handle.handleRawReceipt({
+            tag: 'receipt',
+            attrs: { from: `${ME_PN.split('@')[0]}:5@s.whatsapp.net`, recipient: BIZ_PN, id: r4.json.id, type: 'inactive', t: String(baseSec + 31) },
+        });
+        ctx.handle.handleRawReceipt({
+            tag: 'receipt',
+            attrs: { from: `${ME_PN.split('@')[0]}:5@s.whatsapp.net`, recipient: BIZ_PN, id: r4.json.id, type: 'read-self', t: String(baseSec + 32) },
+        });
+        // Incoming message receipt must not turn IN_SHARP into an outgoing tick
+        ctx.handle.handleRawReceipt({
+            tag: 'receipt',
+            attrs: { from: BIZ_PN, id: 'IN_SHARP', type: 'read', t: String(baseSec + 33) },
+        });
+
+        const res = await ctx.get(`/api/messages?jid=${encodeURIComponent(BIZ_PN)}`);
+        const byId = new Map(res.messages.map((m) => [m.id, m]));
+        assert.equal(byId.get(r1.json.id)?.status, 3, 'type=inactive from recipient upgrades Hmm to ✓✓ (3)');
+        assert.equal(byId.get(r2.json.id)?.status, 3, 'batched receipt attrs.id upgrades Ok to ✓✓ (3)');
+        assert.equal(byId.get(r3.json.id)?.status, 3, 'batched receipt content[1] <list><item/> upgrades Test 401 to ✓✓ (3)');
+        assert.equal(byId.get(r4.json.id)?.status, 2, 'retry & own-device inactive/read-self do NOT falsely upgrade r4');
+        assert.equal(byId.get('IN_SHARP')?.status, null, 'incoming message never gets outgoing status');
+
+        // 4. messageStore retry lookup: device-suffixed key & cross-LID getMessageById both succeed
+        const { createMessageStore } = require('../utils/messageStore');
+        const ms = createMessageStore();
+        ms.storeMessage(BIZ_PN, { key: { id: 'RETRY_1', remoteJid: BIZ_PN, fromMe: true }, message: { conversation: 'Hmm' } });
+        assert.equal(ms.getMessageForKey({ id: 'RETRY_1', remoteJid: `${BIZ_PN.split('@')[0]}:0@s.whatsapp.net` })?.message?.conversation, 'Hmm');
+        assert.equal(ms.getMessageById('RETRY_1')?.message?.conversation, 'Hmm');
+    } finally {
+        await ctx.cleanup(true);
+    }
+});
+
+
 
 
 

@@ -724,12 +724,29 @@ function attachChatUI(app, deps) {
     function recordStatusMeta(chatJid, msgId, rawStatus) {
         const st = normalizeStatus(rawStatus);
         const canon = canonicalChat(chatJid);
-        if (st == null || !canon || !msgId) return;
+        if (st == null || !canon || !msgId) return false;
         const id = String(msgId);
         const prev = chatStore.getMsgMeta(canon, id)?.status;
-        if (prev == null || st === STATUS.ERROR || st > prev) {
+        if (prev == null || (st === STATUS.ERROR && prev !== STATUS.ERROR) || st > prev) {
             chatStore.setMsgMeta(canon, id, { status: st });
+            return true;
         }
+        return false;
+    }
+
+    function isKnownIncomingMsg(targets, msgId) {
+        const id = String(msgId || '');
+        if (!id) return false;
+        const jm = getJidMap();
+        for (const t of targets || []) {
+            for (const rj of jm.related(t)) {
+                const m = store?.messages?.get(rj)?.get(id);
+                if (m) return m.key?.fromMe === false;
+                const idx = chatStore.getIndexed?.(rj, id);
+                if (idx) return idx.fromMe === false;
+            }
+        }
+        return false;
     }
 
     function resolveReceiptTargets(rawRemoteJid, msgId) {
@@ -812,13 +829,18 @@ function attachChatUI(app, deps) {
                 const msgId = String(key.id);
                 const { chatJid, targets } = resolveReceiptTargets(key.remoteJid, msgId);
                 const st = normalizeStatus(update?.status);
+                const hasReactions = Array.isArray(update?.reactions) || (update?.reaction && typeof update.reaction === 'object');
+                let statusChanged = false;
                 if (st != null) {
                     let anyBlocked = false;
                     for (const t of targets) {
-                        recordStatusMeta(t, msgId, st);
+                        const changed = recordStatusMeta(t, msgId, st);
+                        if (changed) statusChanged = true;
                         if (st === STATUS.PLAYED) markViewOnceOpened(t, msgId);
                         if (st >= STATUS.DELIVERY_ACK && isBlockedChat(t)) anyBlocked = true;
-                        emitEvent('chats', { jid: t });
+                        if (changed) {
+                            emitEvent('chats', { jid: t, statusUpdate: { id: msgId, status: st } });
+                        }
                     }
                     if (anyBlocked) {
                         refreshBlocklist(getSock(), { minIntervalMs: 5000 }).catch(() => {});
@@ -826,9 +848,10 @@ function attachChatUI(app, deps) {
                     if (chatJid && chatJid.endsWith('@lid')) {
                         resolveLidViaSocket(chatJid, getSock()).then((pn) => {
                             if (pn && pn !== chatJid) {
-                                recordStatusMeta(pn, msgId, st);
-                                emitEvent('chats', { jid: pn });
-                                emitEvent('message', { jid: pn });
+                                if (recordStatusMeta(pn, msgId, st)) {
+                                    emitEvent('chats', { jid: pn, statusUpdate: { id: msgId, status: st } });
+                                    emitEvent('message', { jid: pn, statusUpdate: { id: msgId, status: st } });
+                                }
                             }
                         }).catch(() => {});
                     }
@@ -847,7 +870,10 @@ function attachChatUI(app, deps) {
                         ts: r.senderTimestampMs,
                     });
                 }
-                for (const t of targets) emitEvent('message', { jid: t });
+                if (statusChanged || hasReactions || st == null) {
+                    const payloadExtra = (st != null && statusChanged) ? { statusUpdate: { id: msgId, status: st } } : {};
+                    for (const t of targets) emitEvent('message', { jid: t, ...payloadExtra });
+                }
             }
         } catch (_) {}
     }
@@ -913,12 +939,113 @@ function attachChatUI(app, deps) {
                     ? STATUS.PLAYED
                     : (isRead ? STATUS.READ : STATUS.DELIVERY_ACK);
                 for (const t of targets) {
-                    recordStatusMeta(t, msgId, status);
-                    emitEvent('message', { jid: t });
-                    emitEvent('chats', { jid: t });
+                    if (recordStatusMeta(t, msgId, status)) {
+                        emitEvent('message', { jid: t, statusUpdate: { id: msgId, status } });
+                        emitEvent('chats', { jid: t, statusUpdate: { id: msgId, status } });
+                    }
                 }
             }
         } catch (_) {}
+    }
+
+    // Raw WhatsApp <receipt> stanza handler (ws 'CB:receipt').
+    // Covers delivery/read receipts that Baileys' handleReceipt drops:
+    //  - type="inactive" (delivered to recipient's backgrounded/secondary device)
+    //  - type="delivery"
+    //  - batched <item id="..."/> nodes inside <list> at content[1+] or directly under <receipt>
+    function handleRawReceipt(node) {
+        try {
+            const attrs = node?.attrs;
+            if (!attrs || !attrs.from) return 0;
+            const rawFrom = String(attrs.from);
+            if (rawFrom === 'status@broadcast' || rawFrom.endsWith('@broadcast') || rawFrom.endsWith('@newsletter')) return 0;
+            const type = attrs.type;
+            let status = null;
+            if (type === undefined || type === '' || type === 'delivery' || type === 'inactive') {
+                status = STATUS.DELIVERY_ACK;
+            } else if (type === 'read' || type === 'read-self') {
+                status = STATUS.READ;
+            } else if (type === 'played' || type === 'played-self') {
+                status = STATUS.PLAYED;
+            } else {
+                // Ignore retry, sender, hist_sync, peer_msg, server-error, enc_rekey_retry, etc.
+                return 0;
+            }
+
+            const actorJid = String(attrs.participant || rawFrom);
+            const actorDigits = digits(actorJid);
+            const isNodeFromMe = Boolean(actorDigits && myDigits().has(actorDigits));
+
+            // Collect attrs.id plus every nested <item id="..."/> (handles both <list><item/></list>
+            // at any child index and direct <item/> children).
+            const idSet = new Set();
+            if (attrs.id) idSet.add(String(attrs.id));
+            const collectIds = (children, depth) => {
+                if (!Array.isArray(children) || depth > 3) return;
+                for (const ch of children) {
+                    if (!ch || typeof ch !== 'object') continue;
+                    if (ch.tag === 'item' && ch.attrs?.id) idSet.add(String(ch.attrs.id));
+                    if (Array.isArray(ch.content)) collectIds(ch.content, depth + 1);
+                }
+            };
+            collectIds(node.content, 0);
+            if (!idSet.size) return 0;
+
+            const isGroup = rawFrom.endsWith('@g.us');
+            const remoteJid = stripDeviceJid(!isNodeFromMe || isGroup ? rawFrom : String(attrs.recipient || ''));
+            if (!remoteJid) return 0;
+
+            if (isNodeFromMe) {
+                // Receipts from our own devices (e.g. read-self / inactive on another device)
+                // must never mark someone else's delivery/read ticks; only mark View-Once opened.
+                if (status === STATUS.PLAYED) {
+                    for (const msgId of idSet) {
+                        const { targets } = resolveReceiptTargets(remoteJid, msgId);
+                        for (const t of targets) {
+                            markViewOnceOpened(t, msgId);
+                            emitEvent('message', { jid: t });
+                            emitEvent('chats', { jid: t });
+                        }
+                    }
+                }
+                return 0;
+            }
+
+            // A direct receipt from a recipient for our outgoing message has no attrs.recipient.
+            if (attrs.recipient && !isGroup) return 0;
+
+            let updated = 0;
+            let anyBlocked = false;
+            for (const msgId of idSet) {
+                const { chatJid, targets } = resolveReceiptTargets(remoteJid, msgId);
+                if (status === STATUS.PLAYED) {
+                    for (const t of targets) markViewOnceOpened(t, msgId);
+                }
+                if (isKnownIncomingMsg(targets, msgId)) continue;
+                for (const t of targets) {
+                    if (recordStatusMeta(t, msgId, status)) {
+                        updated++;
+                        emitEvent('chats', { jid: t, statusUpdate: { id: msgId, status } });
+                        emitEvent('message', { jid: t, statusUpdate: { id: msgId, status } });
+                    }
+                    if (status >= STATUS.DELIVERY_ACK && isBlockedChat(t)) anyBlocked = true;
+                }
+                if (chatJid && chatJid.endsWith('@lid')) {
+                    resolveLidViaSocket(chatJid, getSock()).then((pn) => {
+                        if (pn && pn !== chatJid && recordStatusMeta(pn, msgId, status)) {
+                            emitEvent('chats', { jid: pn, statusUpdate: { id: msgId, status } });
+                            emitEvent('message', { jid: pn, statusUpdate: { id: msgId, status } });
+                        }
+                    }).catch(() => {});
+                }
+            }
+            if (anyBlocked) {
+                refreshBlocklist(getSock(), { minIntervalMs: 5000 }).catch(() => {});
+            }
+            return updated;
+        } catch (_) {
+            return 0;
+        }
     }
 
     // lid-mapping.update — Baileys reports { pn, lid } for one person.
@@ -3564,7 +3691,7 @@ function attachChatUI(app, deps) {
 
     function afterOutgoing(jid, sent) {
         const canon = canonicalChat(jid);
-        try { store?.storeMessage?.(jid, sent); } catch (_) {}
+        try { store?.storeMessage?.(canon || jid, sent, getJidMap().related(canon || jid)); } catch (_) {}
         try {
             if (canon && sent?.key?.remoteJid && sent.key.remoteJid !== canon) {
                 chatStore.logMessage({ ...sent, key: { ...sent.key, remoteJid: canon } });
@@ -3573,8 +3700,10 @@ function attachChatUI(app, deps) {
             }
         } catch (_) {}
         try {
+            const msgId = sent?.key?.id;
             const initialStatus = ownChatLabel(canon) ? STATUS.READ : STATUS.SERVER_ACK;
-            recordStatusMeta(canon, sent?.key?.id, initialStatus);
+            const bestAlready = msgId ? chatStore.getBestStatusByMsgId?.(msgId) : null;
+            recordStatusMeta(canon, msgId, pickBestStatus(initialStatus, bestAlready));
         } catch (_) {}
         emitEvent('message', { jid: canon });
     }
@@ -4982,9 +5111,10 @@ function attachChatUI(app, deps) {
                 : [];
             if (mentions.length && payload && typeof payload === 'object') payload.mentions = mentions;
             const sent = await sock.sendMessage(jid, payload, quoted ? { quoted } : undefined);
-            // Keep our own outgoing message in the recent store + search index.
+            // Keep our own outgoing message in the recent store + search index (under PN + LID aliases
+            // so Baileys getMessage() always finds it if the recipient sends a <receipt type="retry">).
             const canonSend = canonicalChat(jid);
-            try { store?.storeMessage?.(jid, sent); } catch (_) {}
+            try { store?.storeMessage?.(canonSend || jid, sent, getJidMap().related(canonSend || jid)); } catch (_) {}
             try {
                 if (canonSend && sent?.key?.remoteJid && sent.key.remoteJid !== canonSend) {
                     chatStore.logMessage({ ...sent, key: { ...sent.key, remoteJid: canonSend } });
@@ -4993,8 +5123,10 @@ function attachChatUI(app, deps) {
                 }
             } catch (_) {}
             try {
+                const msgId = sent?.key?.id;
                 const initialStatus = ownChatLabel(canonSend) ? STATUS.READ : STATUS.SERVER_ACK;
-                recordStatusMeta(canonSend, sent?.key?.id, initialStatus);
+                const bestAlready = msgId ? chatStore.getBestStatusByMsgId?.(msgId) : null;
+                recordStatusMeta(canonSend, msgId, pickBestStatus(initialStatus, bestAlready));
             } catch (_) {}
             try {
                 const sentPreview = String(messageText(sent) || '').slice(0, 120);
@@ -5661,6 +5793,7 @@ function attachChatUI(app, deps) {
         handleMessageUpdate,
         handleReactions,
         handleReceiptUpdate,
+        handleRawReceipt,
         handleLidMapping,
         handleMessagesDelete,
         handleContacts,

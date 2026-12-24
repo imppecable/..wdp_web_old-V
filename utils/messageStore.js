@@ -13,8 +13,20 @@ function createMessageStore({ maxPerChat = 20, maxChats = 300, maxMessages = 150
     const entries = new Map(); // entryKey -> { msg, id, jids }
     const entriesById = new Map(); // msgId -> Set<entryKey>
 
+    const stripDevice = (j) => {
+        const s = String(j || '');
+        const at = s.indexOf('@');
+        if (at <= 0) return s;
+        const colon = s.indexOf(':');
+        return colon > 0 && colon < at ? `${s.slice(0, colon)}@${s.slice(at + 1)}` : s;
+    };
+
     const normalizeAliases = (values) => new Set(
-        values.flatMap((value) => typeof value === 'string' && value ? [value] : [])
+        values.flatMap((value) => {
+            if (typeof value !== 'string' || !value) return [];
+            const clean = stripDevice(value);
+            return clean && clean !== value ? [value, clean] : [value];
+        })
     );
 
     function removeEntry(entryKey) {
@@ -127,6 +139,18 @@ function createMessageStore({ maxPerChat = 20, maxChats = 300, maxMessages = 150
         return null;
     }
 
+    function getMessageById(id) {
+        if (!id) return null;
+        const keys = [...(entriesById.get(String(id)) || [])].reverse();
+        for (const entryKey of keys) {
+            const entry = entries.get(entryKey);
+            if (!entry) continue;
+            touchEntry(entryKey, entry);
+            return entry.msg;
+        }
+        return null;
+    }
+
     function evictOldestChats(target) {
         const limit = Math.max(0, Math.floor(target));
         while (messages.size > limit) {
@@ -143,6 +167,7 @@ function createMessageStore({ maxPerChat = 20, maxChats = 300, maxMessages = 150
         maxMessages,
         storeMessage,
         getMessageForKey,
+        getMessageById,
         evictOldestChats,
 
         // Store each incoming upsert before the bot's command handler consumes it.

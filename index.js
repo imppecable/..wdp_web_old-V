@@ -2019,6 +2019,9 @@ async function connectSocketOnce(generation, opts = {}) {
                 if (!stored?.message) {
                     stored = await store.loadMessage(jidNormalizedUser(key.remoteJid), key.id)
                 }
+                if (!stored?.message && key?.id) {
+                    stored = store.getMessageById?.(key.id)
+                }
                 return stored?.message || ''
             },
             msgRetryCounterCache: msgRetryCache,
@@ -2092,6 +2095,13 @@ async function connectSocketOnce(generation, opts = {}) {
         sock.ev.on('message-receipt.update', (receipts) => {
             if (sock !== global.currentSock) return
             try { webChatHandle?.handleReceiptUpdate?.(receipts) } catch (_) {}
+        })
+        // Inspect raw <receipt> stanzas so WhatsApp delivery receipts that Baileys drops
+        // (type="inactive" for backgrounded recipient devices, type="delivery", or batched
+        // <item id="..."/> nodes outside content[0]) still update WebChat ticks immediately.
+        sock.ws?.on?.('CB:receipt', (node) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleRawReceipt?.(node) } catch (_) {}
         })
         for (const evName of ['chats.upsert', 'chats.update']) {
             sock.ev.on(evName, (list) => {
