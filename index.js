@@ -2139,6 +2139,10 @@ async function connectSocketOnce(generation, opts = {}) {
             if (sock !== global.currentSock) return
             try { Promise.resolve(webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {}) } catch (_) {}
         })
+        sock.ws?.on?.('CB:call', (node) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleRawCall?.(node) } catch (_) {}
+        })
         sock.ev.on('call', (calls) => {
             if (sock !== global.currentSock) return
             for (const c of calls || []) {

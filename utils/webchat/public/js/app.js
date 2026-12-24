@@ -404,7 +404,7 @@ const sse = createEventStream({
       scheduleMessagesRefresh();
     }
   },
-  calls: () => { if (state.tab === 'calls') loadCalls(); },
+  calls: () => loadCalls(),
   updates: () => loadUpdates(),
   status: () => loadStatus(),
 });
@@ -428,6 +428,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     loadStatus();
     loadChats();
+    if (state.tab === 'calls') loadCalls();
     if (state.currentJid) loadMessages();
   }
 });
@@ -436,3 +437,4 @@ document.addEventListener('visibilitychange', () => {
 loadStatus();
 loadChats(true);
 loadUpdates();
+loadCalls();

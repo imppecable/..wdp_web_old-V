@@ -713,6 +713,20 @@ function messageText(msg, opts) {
         return nn ? `📢 Channel invite: ${nn}` : '📢 Channel invite';
     }
     if (inner.callLogMessage || inner.callLogMesssage) {
+        const info = callLogInfoOf(msg, inner);
+        if (info) {
+            const kind = info.isVideo ? 'video' : 'voice';
+            if (info.outcome === 'answered') {
+                return `📞 ${info.isVideo ? 'Video' : 'Voice'} call`;
+            }
+            if (info.outcome === 'declined') {
+                return `📞 Declined ${kind} call`;
+            }
+            if (info.outcome === 'no answer') {
+                return `📞 Unanswered ${kind} call`;
+            }
+            return `📞 Missed ${kind} call`;
+        }
         const c = inner.callLogMessage || inner.callLogMesssage;
         return `📞 Missed ${c.isVideo ? 'video' : 'voice'} call`;
     }
@@ -1004,6 +1018,72 @@ function isSilentRow(m) {
     return keys.every((k) => SILENT_ONLY_KEYS.has(k));
 }
 
+// Structured call-log descriptor for rendering WhatsApp-style call cards inside chat
+// threads and populating the Calls tab from live/synced call messages & stubs.
+function callLogInfoOf(msg, innerOpt, fallbackText) {
+    const inner = innerOpt || unwrapMessage(msg?.message || {});
+    const isGroup = String(msg?.key?.remoteJid || '').endsWith('@g.us');
+    const c = inner?.callLogMessage || inner?.callLogMesssage;
+    if (c) {
+        const rawOut = c.callOutcome;
+        let outcome = 'missed';
+        if (rawOut === 0 || rawOut === 'CONNECTED' || rawOut === 4 || rawOut === 'ACCEPTED_ELSEWHERE') {
+            outcome = 'answered';
+        } else if (rawOut === 2 || rawOut === 'FAILED') {
+            outcome = 'no answer';
+        } else if (rawOut === 3 || rawOut === 'REJECTED') {
+            outcome = 'declined';
+        } else if (rawOut === 5 || rawOut === 'ONGOING') {
+            outcome = 'ringing';
+        } else if (rawOut === 1 || rawOut === 'MISSED' || rawOut === 6 || rawOut === 'SILENCED_BY_DND' || rawOut === 7 || rawOut === 'SILENCED_UNKNOWN_CALLER' || rawOut == null) {
+            outcome = 'missed';
+        }
+        const durationSecs = Math.max(0, Math.round(toLongNumber(c.durationSecs) || 0));
+        if (durationSecs > 0 && outcome !== 'answered') outcome = 'answered';
+        const direction = msg?.key?.fromMe ? 'outgoing' : 'incoming';
+        return {
+            isVideo: !!c.isVideo,
+            isGroup,
+            outcome,
+            direction,
+            durationSecs,
+            missed: outcome === 'missed' || outcome === 'no answer' || outcome === 'declined',
+        };
+    }
+    const stubCode = typeof msg?.messageStubType === 'string'
+        ? STUB_TYPE_NAMES[msg.messageStubType]
+        : Number(msg?.messageStubType);
+    if (stubCode === 40 || stubCode === 41 || stubCode === 45 || stubCode === 46) {
+        return {
+            isVideo: stubCode === 41 || stubCode === 46,
+            isGroup: isGroup || stubCode === 45 || stubCode === 46,
+            outcome: 'missed',
+            direction: 'incoming',
+            durationSecs: 0,
+            missed: true,
+        };
+    }
+    if (typeof fallbackText === 'string' && fallbackText.startsWith('📞 ')) {
+        const lower = fallbackText.toLowerCase();
+        if (lower.includes('scheduled call')) return null;
+        const isVideo = lower.includes('video');
+        const groupHint = isGroup || lower.includes('group');
+        if (lower.includes('missed')) {
+            return { isVideo, isGroup: groupHint, outcome: 'missed', direction: 'incoming', durationSecs: 0, missed: true };
+        }
+        if (lower.includes('declined')) {
+            return { isVideo, isGroup: groupHint, outcome: 'declined', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: true };
+        }
+        if (lower.includes('unanswered') || lower.includes('no answer')) {
+            return { isVideo, isGroup: groupHint, outcome: 'no answer', direction: 'outgoing', durationSecs: 0, missed: true };
+        }
+        if (lower.includes('voice call') || lower.includes('video call')) {
+            return { isVideo, isGroup: groupHint, outcome: 'answered', direction: msg?.fromMe ? 'outgoing' : 'incoming', durationSecs: 0, missed: false };
+        }
+    }
+    return null;
+}
+
 // Slim DTO sent to the browser. Media messages carry a descriptor so the page
 // can render them via /api/media (the text is the caption, not a label).
 // `meta` (optional) attaches status ticks, reactions, quoted blocks, polls
@@ -1021,6 +1101,7 @@ function slimMessage(m, meta, meJids, opts) {
     const memberLabel = memberLabelOf(inner) || meta?.memberLabel || null;
     const text = meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m, opts)));
     const groupInvite = groupInviteOf(inner, text) || meta?.groupInvite || null;
+    const callLog = callLogInfoOf(m, inner, text);
     return {
         id: m?.key?.id || '',
         fromMe: !!m?.key?.fromMe,
@@ -1042,6 +1123,7 @@ function slimMessage(m, meta, meJids, opts) {
         system,
         statusMention,
         groupInvite,
+        callLog,
         status: (meta && meta.status != null) ? meta.status : extractMessageStatus(m),
         reactions: reactions.map((r) => ({
             emoji: r.emoji,
@@ -1094,6 +1176,7 @@ module.exports = {
     memberLabelOf,
     statusMentionOf,
     groupInviteOf,
+    callLogInfoOf,
     tinyThumbDataUri,
     isForwardedMsg,
     pollDto,

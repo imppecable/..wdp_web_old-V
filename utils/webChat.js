@@ -50,7 +50,7 @@ const {
     quotedDescriptor, editedTextFromProtocol, digits, msgSenderOf, protoTypeOf, secretEditOf,
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
-    memberLabelOf, statusMentionOf, groupInviteOf, isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
+    memberLabelOf, statusMentionOf, groupInviteOf, callLogInfoOf, isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel, toLongNumber,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
 const { proto: waProto } = require('@whiskeysockets/baileys');
@@ -2457,6 +2457,7 @@ function attachChatUI(app, deps) {
     }
 
     app.get('/api/chats', requireAuth, (req, res) => {
+        ensureCallsRepaired();
         // Reconcile WhatsApp blocklist in the background when any chat is flagged blocked
         // so unblocks performed on the primary phone never stay stale.
         try {
@@ -3018,11 +3019,13 @@ function attachChatUI(app, deps) {
             statusText: '',
         } : null);
         const groupInvite = meta.groupInvite || groupInviteOf(null, text) || null;
-        const hidden = !vo && !meta.poll && !statusMention && text === '· Unsupported message ·';
+        const callLog = callLogInfoOf(r, null, text);
+        const hidden = !vo && !meta.poll && !statusMention && !callLog && text === '· Unsupported message ·';
         return {
             ...r, text, chatJid: undefined, media: null, viewOnce: vo, system,
             statusMention,
             groupInvite,
+            callLog,
             memberLabel: meta.memberLabel || null,
             status: meta.status ?? null,
             // Stored reactions are { emoji, senders }; the page expects { emoji, count, byMe }.
@@ -3977,15 +3980,41 @@ function attachChatUI(app, deps) {
         return [{ key, messageTimestamp: Math.floor(Number(tsMs) / 1000) }];
     }
 
-    // Calls tab: newest first, with a readable name for each chat.
+    // Calls tab: newest first, with canonical peer JIDs, names, group flag, and status rings.
     app.get('/api/calls', requireAuth, (req, res) => {
-        const rows = chatStore.listCalls(100).map((c) => {
+        ensureCallsRepaired();
+        const mine = myDigits();
+        const activeStatusMap = buildActiveStatusMap(Date.now() - STATUS_WINDOW_MS);
+        const rows = [];
+        const seen = new Set();
+        for (const c of chatStore.listCalls(150)) {
+            const canon = canonicalChat(c.jid) || c.jid;
+            if (!canon || canon === 'status@broadcast' || canon.endsWith('@newsletter')) continue;
+            // You cannot call yourself — filter out any legacy mirror rows attributed to self-chat.
+            if (mine.size && mine.has(digits(canon))) continue;
+            if (seen.has(c.id)) continue;
+            seen.add(c.id);
+            const isGroup = canon.endsWith('@g.us');
             let name = '';
-            try { name = chatDisplayName(c.jid, null) || ''; } catch (_) {}
+            try { name = chatDisplayName(canon, null) || ''; } catch (_) {}
+            if (!name && !isGroup && canon.endsWith('@s.whatsapp.net')) {
+                name = formatPhonePretty(digits(canon));
+            }
             // A call still "ringing" after 3 minutes never got a final event from WhatsApp.
             const outcome = c.outcome === 'ringing' && Date.now() - c.ts > 3 * 60 * 1000 ? 'ended' : c.outcome;
-            return { ...c, outcome, name: name || c.jid.split('@')[0], number: c.jid.split('@')[0] };
-        });
+            const st = !isGroup ? activeStatusMap.get(canon) : null;
+            rows.push({
+                ...c,
+                jid: canon,
+                isGroup,
+                outcome,
+                name: name || canon.split('@')[0],
+                number: canon.split('@')[0],
+                hasStatus: !!st,
+                statusViewed: !!st && st.unread === 0,
+            });
+            if (rows.length >= 100) break;
+        }
         res.json({ ok: true, calls: rows });
     });
 
@@ -5395,40 +5424,242 @@ function attachChatUI(app, deps) {
         } catch (_) {}
     }
 
+    // Live call session tracking & raw <call> stanza metadata cache.
+    // WhatsApp multi-device sends mirror <call from="YOUR_OWN_JID"> stanzas when you reject/accept/end
+    // a call on your primary phone, and sends <terminate> (without reason="timeout") when the caller
+    // hangs up before you pick up. Tracking raw attributes + offer state guarantees every call lands
+    // in the real remote peer's chat (never self-chat) with the exact WhatsApp outcome.
+    const rawCallMeta = new Map(); // callId -> { from, to, callCreator, callerPn, callee, groupJid, isVideo, isGroup, reason, duration, tag, ts }
+    const activeCalls = new Map(); // callId -> { peerJid, outgoing, isVideo, isGroup, accepted, ts, loggedMissed }
+    let callsRepairedForDigits = '';
+
+    function pruneCallMap(map, maxSize = 200) {
+        if (map.size <= maxSize) return;
+        const drop = map.size - Math.floor(maxSize * 0.75);
+        let n = 0;
+        for (const k of map.keys()) {
+            map.delete(k);
+            if (++n >= drop) break;
+        }
+    }
+
+    function ensureCallsRepaired() {
+        try {
+            const mine = myDigits();
+            const sig = Array.from(mine).sort().join(',');
+            if (callsRepairedForDigits && (!sig || callsRepairedForDigits === sig)) return;
+            const rep = chatStore.repairCallsAndSelfChat?.(mine);
+            if (sig) callsRepairedForDigits = sig;
+            else if (!callsRepairedForDigits) callsRepairedForDigits = 'no-me';
+            if (mine.size && store?.messages) {
+                for (const [jid, bucket] of store.messages.entries()) {
+                    if (!bucket || !mine.has(digits(jid))) continue;
+                    for (const [mid, m] of Array.from(bucket.entries())) {
+                        if (String(mid).startsWith('CALL-') || callLogInfoOf(m)) {
+                            bucket.delete(mid);
+                        }
+                    }
+                }
+            }
+            if (rep && (rep.removedCalls || rep.removedSelfMsgs || rep.backfilledCalls)) {
+                console.log(`[webchat] Call history repair: removed ${rep.removedCalls} self calls, ${rep.removedSelfMsgs} self-chat call rows, backfilled ${rep.backfilledCalls} historical calls`);
+            }
+        } catch (_) {}
+    }
+
+    function isOwnCallJid(jid) {
+        if (!jid) return false;
+        const d = digits(jid);
+        if (!d) return false;
+        return myDigits().has(d);
+    }
+
+    function handleRawCall(node) {
+        try {
+            if (!node || node.tag !== 'call') return;
+            const attrs = node.attrs || {};
+            const children = Array.isArray(node.content) ? node.content : [];
+            const infoChild = children.find((c) => c && typeof c === 'object' && c.attrs && (c.attrs['call-id'] || c.tag));
+            if (!infoChild) return;
+            const ca = infoChild.attrs || {};
+            const callId = String(ca['call-id'] || '').trim();
+            if (!callId) return;
+            const prev = rawCallMeta.get(callId) || {};
+            const callCreator = ca['call-creator'] || ca.from || prev.callCreator || '';
+            const callerPn = ca['caller_pn'] || ca['caller-pn'] || prev.callerPn || '';
+            const callee = ca.callee || ca['callee_pn'] || prev.callee || '';
+            const groupJid = ca['group-jid'] || prev.groupJid || '';
+            const hasVideoChild = Array.isArray(infoChild.content) && infoChild.content.some((x) => x?.tag === 'video');
+            const isVideo = Boolean(hasVideoChild || ca.video === 'true' || prev.isVideo);
+            const isGroup = Boolean(ca.type === 'group' || groupJid || prev.isGroup);
+            const duration = ca.duration != null ? Number(ca.duration) : prev.duration;
+            const reason = ca.reason != null ? String(ca.reason) : (infoChild.tag === 'terminate' ? '' : prev.reason);
+
+            if (callCreator && callerPn && String(callCreator).includes('@lid') && String(callerPn).includes('@s.whatsapp.net')) {
+                handleLidMapping({ lid: stripDeviceJid(callCreator), pn: stripDeviceJid(callerPn) });
+            }
+
+            rawCallMeta.set(callId, {
+                from: attrs.from || prev.from || '',
+                to: attrs.to || prev.to || '',
+                callCreator,
+                callerPn,
+                callee,
+                groupJid,
+                isVideo,
+                isGroup,
+                reason: reason || '',
+                duration: Number.isFinite(duration) ? duration : 0,
+                tag: infoChild.tag || '',
+                ts: attrs.t ? Number(attrs.t) * 1000 : (prev.ts || Date.now()),
+            });
+            pruneCallMap(rawCallMeta);
+        } catch (_) {}
+    }
+
+    function pickRemoteCallPeer(candidates) {
+        for (const raw of candidates) {
+            if (!raw || typeof raw !== 'string') continue;
+            const stripped = stripDeviceJid(raw);
+            if (!stripped || !JID_RE.test(stripped)) continue;
+            if (stripped === 'status@broadcast' || stripped.endsWith('@newsletter') || stripped.endsWith('@broadcast')) continue;
+            if (isOwnCallJid(stripped)) continue;
+            const canon = canonicalChat(stripped);
+            if (!canon || !JID_RE.test(canon) || isOwnCallJid(canon)) continue;
+            return canon;
+        }
+        return null;
+    }
+
+    function hasCallMsgInChat(chatJid, callId) {
+        const rawId = String(callId || '').replace(/^CALL-/, '');
+        if (!chatJid || !rawId) return false;
+        const ids = [rawId, 'CALL-' + rawId];
+        for (const rj of getJidMap().related(chatJid)) {
+            const bucket = store?.messages?.get(rj);
+            if (bucket && ids.some((id) => bucket.has(id))) return true;
+            for (const id of ids) {
+                if (chatStore.getIndexed?.(rj, id)) return true;
+            }
+        }
+        return false;
+    }
+
     function logCall(call) {
         try {
-            if (!call?.id || call.isGroup) return;
-            const chatId = call.chatId || call.from;
-            if (!chatId) return;
-            // Call history for the Calls tab.
-            const sock = getSock();
-            const fromDigits = digits(call.from);
-            const outgoing = !!fromDigits && (fromDigits === digits(sock?.user?.id) || fromDigits === digits(sock?.user?.lid));
-            const dir = outgoing ? 'outgoing' : 'incoming';
-            const video = !!call.isVideo;
-            // call.date is a Date (milliseconds) in Baileys. Only convert when it looks like seconds,
-            // otherwise the timestamp lands ~1000x in the future and the 3-minute expiry never runs.
-            const rawDate = call.date instanceof Date ? call.date.getTime() : Number(call.date);
-            const ts = rawDate > 1e12 ? rawDate : (rawDate > 0 ? rawDate * 1000 : Date.now());
-            const callChat = canonicalChat(chatId);
-            // Incoming rejects are calls the caller ended before you answered: WhatsApp shows them as missed.
-            const finalOutcome = {
-                accept: 'answered',
-                timeout: outgoing ? 'no answer' : 'missed',
-                reject: outgoing ? 'rejected' : 'missed',
-            }[call.status];
-            if (finalOutcome) chatStore.recordCall(call.id, callChat, dir, finalOutcome, video, ts, true);
-            else if (call.status === 'offer' || call.status === 'ringing') chatStore.recordCall(call.id, callChat, dir, 'ringing', video, ts, false);
-            else if (call.status === 'terminate') chatStore.recordCall(call.id, callChat, dir, 'ended', video, ts, false);
-            emitEvent('calls', { jid: callChat });
+            if (!call?.id) return;
+            ensureCallsRepaired();
+            const callId = String(call.id).trim();
+            if (!callId) return;
+            const raw = rawCallMeta.get(callId) || null;
+            const prev = activeCalls.get(callId) || null;
+            const dbRow = chatStore.getCall?.(callId) || null;
 
-            if (call.status !== 'timeout' && call.status !== 'reject') return;
-            logMessage({
-                key: { id: 'CALL-' + String(call.id), remoteJid: chatId, fromMe: false },
-                message: { callLogMessage: { isVideo: !!call.isVideo } },
-                messageTimestamp: Number(call.date) || Math.floor(Date.now() / 1000),
+            // Learn LID <-> PN from callerPn whenever Baileys provides it.
+            const creatorRaw = call.from || raw?.callCreator || '';
+            const callerPnRaw = call.callerPn || raw?.callerPn || '';
+            if (creatorRaw && callerPnRaw && String(creatorRaw).includes('@lid') && String(callerPnRaw).includes('@s.whatsapp.net')) {
+                handleLidMapping({ lid: stripDeviceJid(creatorRaw), pn: stripDeviceJid(callerPnRaw) });
+            }
+
+            const groupJid = [call.groupJid, raw?.groupJid, call.chatId, raw?.from]
+                .find((v) => typeof v === 'string' && v.endsWith('@g.us')) || null;
+            const isGroup = Boolean(call.isGroup || raw?.isGroup || groupJid);
+
+            // Direction: preserve from initial offer when available; otherwise check whether creator is me.
+            let outgoing = false;
+            if (prev && typeof prev.outgoing === 'boolean') {
+                outgoing = prev.outgoing;
+            } else if (dbRow && dbRow.direction) {
+                outgoing = dbRow.direction === 'outgoing';
+            } else if (creatorRaw) {
+                outgoing = isOwnCallJid(creatorRaw);
+            } else if (call.chatId && isOwnCallJid(call.chatId) && raw?.to && !isOwnCallJid(raw.to)) {
+                outgoing = true;
+            }
+            const dir = outgoing ? 'outgoing' : 'incoming';
+
+            // Resolve the REAL remote peer JID (NEVER self-chat!).
+            // When you reject/accept/end a call on your primary phone, WhatsApp mirrors a
+            // <call from="YOUR_OWN_JID"> stanza to linked devices, so call.chatId is SELF while
+            // call.from / call.callerPn / cached offer holds the real caller.
+            const peerJid = isGroup && groupJid
+                ? canonicalChat(groupJid)
+                : pickRemoteCallPeer(
+                    outgoing
+                        ? [call.chatId, call.to, raw?.to, raw?.callee, raw?.from, prev?.peerJid, dbRow?.jid]
+                        : [callerPnRaw, creatorRaw, call.chatId, raw?.from, raw?.to, prev?.peerJid, dbRow?.jid]
+                );
+            if (!peerJid) return;
+
+            const video = Boolean(call.isVideo || raw?.isVideo || prev?.isVideo || dbRow?.isVideo);
+            const rawDate = call.date instanceof Date ? call.date.getTime() : Number(call.date);
+            const ts = rawDate > 1e12 ? rawDate : (rawDate > 0 ? rawDate * 1000 : (prev?.ts || raw?.ts || Date.now()));
+
+            const entry = prev || {
+                peerJid,
+                outgoing,
+                isVideo: video,
+                isGroup,
+                accepted: dbRow?.outcome === 'answered',
+                ts,
+                loggedMissed: false,
+            };
+            entry.peerJid = peerJid;
+            entry.isVideo = video;
+            entry.isGroup = isGroup;
+            activeCalls.set(callId, entry);
+            pruneCallMap(activeCalls);
+
+            const reason = String(call.reason || raw?.reason || '').toLowerCase();
+            const durationSec = Math.max(0, Number(call.duration ?? raw?.duration ?? 0) || 0);
+            const answeredElsewhere = reason === 'accepted_elsewhere' || reason === 'answered_elsewhere';
+            const wasAccepted = Boolean(entry.accepted || dbRow?.outcome === 'answered' || answeredElsewhere || durationSec > 0);
+            const alreadyFinal = dbRow && ['answered', 'missed', 'rejected', 'no answer', 'declined'].includes(dbRow.outcome);
+
+            let finalOutcome = null;
+            if (call.status === 'accept' || answeredElsewhere) {
+                entry.accepted = true;
+                finalOutcome = 'answered';
+            } else if (call.status === 'timeout') {
+                finalOutcome = wasAccepted ? 'answered' : (outgoing ? 'no answer' : 'missed');
+            } else if (call.status === 'reject') {
+                // Incoming rejects (cancelled by caller or declined on primary phone) show as missed in WhatsApp.
+                finalOutcome = wasAccepted ? 'answered' : (outgoing ? 'rejected' : 'missed');
+            } else if (call.status === 'terminate') {
+                if (wasAccepted) {
+                    entry.accepted = true;
+                    finalOutcome = 'answered';
+                } else if (alreadyFinal) {
+                    finalOutcome = dbRow.outcome;
+                } else {
+                    // Caller hung up or ring terminated before anyone answered -> missed / no answer!
+                    finalOutcome = outgoing ? 'no answer' : 'missed';
+                }
+            }
+
+            if (finalOutcome) {
+                chatStore.recordCall(callId, peerJid, dir, finalOutcome, video, ts, true);
+            } else if (call.status === 'offer' || call.status === 'ringing') {
+                chatStore.recordCall(callId, peerJid, dir, 'ringing', video, ts, false);
+            }
+            emitEvent('calls', { jid: peerJid });
+
+            // Only unanswered incoming 1:1 calls create a "Missed voice/video call" card in the chat.
+            if (outgoing || isGroup || finalOutcome !== 'missed' || entry.loggedMissed) return;
+            if (hasCallMsgInChat(peerJid, callId)) {
+                entry.loggedMissed = true;
+                return;
+            }
+            entry.loggedMissed = true;
+            const callMsg = {
+                key: { id: 'CALL-' + callId, remoteJid: peerJid, fromMe: false },
+                message: { callLogMessage: { isVideo: video, callOutcome: 1 } },
+                messageTimestamp: Math.floor(ts / 1000),
                 pushName: '',
-            });
+            };
+            try { store?.storeMessage?.(peerJid, callMsg); } catch (_) {}
+            logMessage(callMsg);
         } catch (_) {}
     }
 
@@ -5502,8 +5733,40 @@ function attachChatUI(app, deps) {
                 chatStore.saveRaw('status@broadcast', msg.key.id, msgTs(msg), msg);
             }
             // Index under the canonical chat so search + phonebook see one chat.
-            const rawJid = msg?.key?.remoteJid ? String(msg.key.remoteJid) : '';
-            const canon = rawJid ? canonicalChat(rawJid) : null;
+            let rawJid = msg?.key?.remoteJid ? String(msg.key.remoteJid) : '';
+            let canon = rawJid ? canonicalChat(rawJid) : null;
+            const callInfo = callLogInfoOf(msg, inner);
+            if (callInfo && msg?.key?.id) {
+                const rawCallId = String(msg.key.id).replace(/^CALL-/, '');
+                // Guard against Baileys/WhatsApp attributing a mirror missed-call stub to self-chat.
+                if (canon && isOwnCallJid(canon)) {
+                    const recovered = pickRemoteCallPeer([
+                        activeCalls.get(rawCallId)?.peerJid,
+                        chatStore.getCall?.(rawCallId)?.jid,
+                        msg.key?.participant,
+                        msg.key?.participantAlt,
+                    ]);
+                    if (!recovered) return;
+                    rawJid = recovered;
+                    canon = recovered;
+                    msg = { ...msg, key: { ...msg.key, remoteJid: recovered } };
+                }
+                // Deduplicate Baileys' CALL_MISSED_* stub (`id`) against logCall's `CALL-${id}` (and vice versa).
+                if (canon && rawCallId) {
+                    const curId = String(msg.key.id);
+                    const altId = curId.startsWith('CALL-') ? rawCallId : ('CALL-' + rawCallId);
+                    let hasAlt = false;
+                    for (const rj of getJidMap().related(canon)) {
+                        if (chatStore.getIndexed?.(rj, altId)) { hasAlt = true; break; }
+                    }
+                    if (hasAlt) return;
+                    // Backfill synced/incoming call-log messages & stubs into webchat_calls so the Calls tab stays complete.
+                    if (canon !== 'status@broadcast' && !canon.endsWith('@newsletter') && !canon.endsWith('@broadcast')) {
+                        chatStore.recordCall(rawCallId, canon, callInfo.direction, callInfo.outcome, callInfo.isVideo, msgTs(msg) || Date.now(), false);
+                        if (!silent) emitEvent('calls', { jid: canon });
+                    }
+                }
+            }
             const textOpts = { resolveName: resolveStubActorName };
             if (canon && canon !== rawJid) {
                 chatStore.logMessage({ ...msg, key: { ...msg.key, remoteJid: canon } }, textOpts);
@@ -5917,6 +6180,7 @@ function attachChatUI(app, deps) {
     return {
         logMessage,
         logCall,
+        handleRawCall,
         handleChats,
         handleGroups,
         handlePresenceUpdate,

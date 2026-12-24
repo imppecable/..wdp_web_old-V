@@ -1097,15 +1097,49 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     }
 
     // Call history. A final outcome overrides an earlier "ringing"; otherwise the first write wins.
+    // Never downgrade an already-answered call to missed/ended, and upgrade LID -> PN chat_jid when learned.
+    function getCall(callId) {
+        try {
+            const r = db.prepare(
+                'SELECT call_id, chat_jid, direction, outcome, is_video, ts FROM webchat_calls WHERE call_id = ?'
+            ).get(String(callId));
+            if (!r) return null;
+            return {
+                id: r.call_id,
+                jid: r.chat_jid,
+                direction: r.direction,
+                outcome: r.outcome,
+                isVideo: r.is_video === 1,
+                ts: Number(r.ts) > 1e14 ? Math.floor(Number(r.ts) / 1000) : r.ts,
+            };
+        } catch (_) { return null; }
+    }
+
     function recordCall(callId, chatJid, direction, outcome, isVideo, ts, final) {
         try {
+            const id = String(callId || '').trim();
+            const jid = String(chatJid || '').trim();
+            if (!id || !jid) return;
             const sql = final
                 ? `INSERT INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts) VALUES (?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(call_id) DO UPDATE SET outcome = excluded.outcome`
+                   ON CONFLICT(call_id) DO UPDATE SET
+                       outcome = CASE
+                           WHEN webchat_calls.outcome = 'answered' AND excluded.outcome IN ('ended', 'missed', 'no answer')
+                           THEN webchat_calls.outcome
+                           ELSE excluded.outcome
+                       END,
+                       chat_jid = CASE
+                           WHEN (webchat_calls.chat_jid = '' OR webchat_calls.chat_jid LIKE '%@lid')
+                                AND excluded.chat_jid LIKE '%@s.whatsapp.net'
+                           THEN excluded.chat_jid
+                           ELSE webchat_calls.chat_jid
+                       END,
+                       is_video = CASE WHEN excluded.is_video = 1 THEN 1 ELSE webchat_calls.is_video END`
                 : 'INSERT OR IGNORE INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts) VALUES (?, ?, ?, ?, ?, ?)';
-            db.prepare(sql).run(String(callId), String(chatJid), direction, outcome, isVideo ? 1 : 0, Number(ts) || Date.now());
+            db.prepare(sql).run(id, jid, direction || 'incoming', outcome || 'ringing', isVideo ? 1 : 0, Number(ts) || Date.now());
         } catch (_) {}
     }
+
     function listCalls(limit = 100) {
         try {
             return db.prepare('SELECT call_id, chat_jid, direction, outcome, is_video, ts FROM webchat_calls ORDER BY ts DESC LIMIT ?')
@@ -1115,6 +1149,108 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                     ts: Number(r.ts) > 1e14 ? Math.floor(Number(r.ts) / 1000) : r.ts,
                 }));
         } catch (_) { return []; }
+    }
+
+    // One-time startup/connect self-heal:
+    //  1) Remove bogus self-chat rows from webchat_calls and webchat_messages (caused by mirror
+    //     <call from="self"> stanzas before peer-JID resolution was fixed), and refresh self-chat preview.
+    //  2) Backfill webchat_calls from historical call rows already indexed in webchat_messages.
+    function repairCallsAndSelfChat(selfDigitsInput) {
+        const res = { removedCalls: 0, removedSelfMsgs: 0, backfilledCalls: 0 };
+        try {
+            const selfSet = new Set(
+                Array.from(selfDigitsInput || [])
+                    .map((v) => digits(v))
+                    .filter(Boolean)
+            );
+
+            // 1) Remove self-chat rows in webchat_calls.
+            if (selfSet.size) {
+                const allCalls = db.prepare('SELECT call_id, chat_jid FROM webchat_calls').all();
+                const delCall = db.prepare('DELETE FROM webchat_calls WHERE call_id = ?');
+                for (const row of allCalls) {
+                    if (selfSet.has(digits(row.chat_jid))) {
+                        delCall.run(row.call_id);
+                        res.removedCalls++;
+                    }
+                }
+
+                // 2) Remove bogus CALL-* / missed-call rows stored inside self-chat and restore preview.
+                const candidateMsgs = db.prepare(
+                    `SELECT chat_jid, msg_id, text FROM webchat_messages
+                      WHERE msg_id LIKE 'CALL-%'
+                         OR text LIKE '📞 Missed %call%'
+                         OR text LIKE '📞 Declined %call%'
+                         OR text LIKE '📞 Unanswered %call%'`
+                ).all();
+                const touchedSelfChats = new Set();
+                const delMsg = db.prepare('DELETE FROM webchat_messages WHERE chat_jid = ? AND msg_id = ?');
+                const delRaw = db.prepare('DELETE FROM webchat_raw WHERE chat_jid = ? AND msg_id = ?');
+                const delMeta = db.prepare('DELETE FROM webchat_meta WHERE chat_jid = ? AND msg_id = ?');
+                for (const row of candidateMsgs) {
+                    if (!selfSet.has(digits(row.chat_jid))) continue;
+                    delMsg.run(row.chat_jid, row.msg_id);
+                    delRaw.run(row.chat_jid, row.msg_id);
+                    delMeta.run(row.chat_jid, row.msg_id);
+                    touchedSelfChats.add(row.chat_jid);
+                    res.removedSelfMsgs++;
+                }
+                for (const sj of touchedSelfChats) {
+                    const latest = db.prepare(
+                        `SELECT msg_id, from_me, text, ts FROM webchat_messages
+                          WHERE chat_jid = ? AND deleted = 0 ORDER BY ts DESC LIMIT 1`
+                    ).get(sj);
+                    if (latest) {
+                        db.prepare(
+                            `UPDATE webchat_chats
+                                SET last_ts = ?, preview = ?, last_from_me = ?, last_msg_id = ?, last_media = NULL, updated_ts = ?
+                              WHERE chat_jid = ?`
+                        ).run(latest.ts, String(latest.text || '').slice(0, 120), latest.from_me ? 1 : 0, latest.msg_id, Date.now(), sj);
+                    } else {
+                        db.prepare(
+                            `UPDATE webchat_chats
+                                SET preview = '', last_msg_id = NULL, last_media = NULL, updated_ts = ?
+                              WHERE chat_jid = ?`
+                        ).run(Date.now(), sj);
+                    }
+                }
+            }
+
+            // 3) Backfill webchat_calls from non-self historical call messages in webchat_messages.
+            const callMsgs = db.prepare(
+                `SELECT chat_jid, msg_id, from_me, text, ts FROM webchat_messages
+                  WHERE deleted = 0
+                    AND chat_jid <> 'status@broadcast'
+                    AND chat_jid NOT LIKE '%@newsletter'
+                    AND chat_jid NOT LIKE '%@broadcast'
+                    AND (msg_id LIKE 'CALL-%'
+                         OR text LIKE '📞 Missed %call%'
+                         OR text LIKE '📞 Declined %call%'
+                         OR text LIKE '📞 Unanswered %call%'
+                         OR text = '📞 Voice call'
+                         OR text = '📞 Video call')
+                  ORDER BY ts DESC LIMIT 200`
+            ).all();
+            const insertBackfill = db.prepare(
+                'INSERT OR IGNORE INTO webchat_calls (call_id, chat_jid, direction, outcome, is_video, ts) VALUES (?, ?, ?, ?, ?, ?)'
+            );
+            for (const row of callMsgs) {
+                if (selfSet.size && selfSet.has(digits(row.chat_jid))) continue;
+                const callId = String(row.msg_id || '').replace(/^CALL-/, '');
+                if (!callId) continue;
+                const lower = String(row.text || '').toLowerCase();
+                if (lower.includes('scheduled call')) continue;
+                const isVideo = lower.includes('video') ? 1 : 0;
+                let outcome = 'missed';
+                if (lower.includes('declined')) outcome = 'declined';
+                else if (lower.includes('unanswered') || lower.includes('no answer')) outcome = 'no answer';
+                else if (!lower.includes('missed') && (lower.includes('voice call') || lower.includes('video call'))) outcome = 'answered';
+                const direction = row.from_me ? 'outgoing' : 'incoming';
+                const info = insertBackfill.run(callId, row.chat_jid, direction, outcome, isVideo, Number(row.ts) || Date.now());
+                if (info && info.changes > 0) res.backfilledCalls++;
+            }
+        } catch (_) {}
+        return res;
     }
 
     // Newest stored message of a chat (works after a restart, unlike the memory store).
@@ -1403,7 +1539,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         scanRawForPins,
         latestKey,
         oldestKey,
+        getCall,
         recordCall,
+        repairCallsAndSelfChat,
         outgoingCounts,
         savedContacts,
         chatJidsWithMessages,

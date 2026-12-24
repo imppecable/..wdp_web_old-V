@@ -100,6 +100,7 @@ const INVISIBLE_NAME_RE = /[\s\u00A0\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u
 const MEDIA_PREFIX_RULES = [
   { re: /^①\s*(Opened|Photo|Video|Voice message|View once)(?::\s*)?/u, kind: 'viewonce', fallback: 'View once' },
   { re: /^◎\s*/u, kind: 'statusMention', fallback: '@ Status mention' },
+  { re: /^📞\s*/u, kind: 'call', fallback: 'Voice call' },
   { re: /^🖼️\s*(Photo|Album)(?::\s*)?/u, kind: 'image', fallback: 'Photo' },
   { re: /^🎬\s*(Video note|Video)(?::\s*)?/u, kind: 'video', fallback: 'Video' },
   { re: /^🎵\s*Audio(?::\s*)?/u, kind: 'audio', fallback: 'Audio' },
@@ -113,6 +114,7 @@ const MEDIA_PREFIX_RULES = [
 const MEDIA_ICON_MAP = {
   viewonce: 'viewOnce',
   statusMention: 'mediaStatus',
+  call: 'mediaCall',
   image: 'mediaPhoto',
   video: 'mediaVideo',
   audio: 'mediaAudio',
@@ -217,12 +219,14 @@ function patchChatRow(entry, c) {
   }
   if (prev.icon) {
     entry.mediaEl.hidden = false;
+    entry.mediaEl.classList.toggle('is-missed-call', prev.icon === 'mediaCall' && /\b(missed|declined|unanswered)\b/i.test(prev.text));
     if (entry.mediaEl.dataset.icon !== prev.icon) {
       entry.mediaEl.dataset.icon = prev.icon;
       entry.mediaEl.innerHTML = iconHtml(prev.icon);
     }
   } else {
     entry.mediaEl.hidden = true;
+    entry.mediaEl.classList.remove('is-missed-call');
   }
   entry.previewEl.classList.toggle('is-italic', !!prev.italic);
   if (entry.previewEl.textContent !== prev.text) entry.previewEl.textContent = prev.text;
@@ -740,15 +744,29 @@ export function renderCalls() {
   box.appendChild(el('div', 'list-section-head', 'Recent'));
   for (const c of state.calls) {
     const row = el('div', 'call-row');
-    row.appendChild(createAvatar(c.jid, c.name || c.number));
+    const av = createAvatar(c.jid, c.name || c.number);
+    if (c.hasStatus && !c.isGroup) {
+      av.classList.add('has-status');
+      if (c.statusViewed) av.classList.add('status-viewed');
+      av.title = `View ${c.name || c.number}'s status`;
+      av.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        callbacks.onOpenStatus({ sender: c.jid, name: c.name || c.number });
+      });
+    }
+    row.appendChild(av);
     const meta = el('div', 'call-meta');
-    meta.appendChild(el('div', 'call-name', c.name || c.number));
-    const missed = c.outcome === 'missed' || c.outcome === 'no answer';
+    const missed = c.outcome === 'missed' || c.outcome === 'no answer' || c.outcome === 'declined';
+    meta.appendChild(el('div', 'call-name' + (missed && c.direction !== 'outgoing' ? ' missed' : ''), c.name || c.number));
     const dirLabel = c.direction === 'outgoing' ? '↗ Outgoing' : '↙ Incoming';
     const kindLabel = c.isVideo ? 'video' : 'voice';
     meta.appendChild(el('div', 'call-sub' + (missed ? ' missed' : ''), `${dirLabel} ${kindLabel} · ${c.outcome}`));
-    row.append(meta, el('div', 'call-time', fmtChatTime(c.ts) || fmtTime(c.ts)));
-    row.addEventListener('click', () => callbacks.onOpenChat(c.jid, c.name, false));
+    const right = el('div', 'call-right');
+    const typeIco = el('span', 'call-type-ico' + (missed ? ' missed' : ''));
+    typeIco.innerHTML = iconHtml(c.isVideo ? 'mediaVideo' : 'mediaCall');
+    right.append(el('div', 'call-time', fmtChatTime(c.ts) || fmtTime(c.ts)), typeIco);
+    row.append(meta, right);
+    row.addEventListener('click', () => callbacks.onOpenChat(c.jid, c.name, !!c.isGroup));
     box.appendChild(row);
   }
 }

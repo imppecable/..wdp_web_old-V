@@ -2906,6 +2906,164 @@ test('Status viewer API merges LID/PN/device posters, hydrates media & colored t
     }
 });
 
+test('Call history parity: peer attribution (never self-chat), terminate/reject/timeout missed calls, accepted_elsewhere, stub dedup, group calls & DB self-heal', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-calls-'));
+    const ME_PN = '2348011110000@s.whatsapp.net';
+    const ME_DEV = '2348011110000:12@s.whatsapp.net';
+    const ME_LID = '900011110000@lid';
+    const WIFEY_PN = '2348099998888@s.whatsapp.net';
+    const WIFEY_LID = '800099998888@lid';
+    const FRIEND_PN = '2348077776666@s.whatsapp.net';
+    const GROUP_JID = '12036309988776655@g.us';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Pre-seed a polluted SQLite database mimicking pre-fix VPS state:
+    //  - A real note in self-chat + a bogus CALL-OLDSELF missed-call row inside self-chat
+    //  - A bogus webchat_calls entry pointing to self-chat
+    //  - A historical missed video call message in Friend's chat with no webchat_calls row
+    {
+        const pre = createWebChatStore({
+            dbPath: path.join(dir, 'webchat.db'),
+            phonebookPath: path.join(dir, 'phonebook.json'),
+            log: () => {},
+        });
+        await pre.ready;
+        pre.logMessage({
+            key: { id: 'SELF_REAL_1', remoteJid: ME_PN, fromMe: true },
+            message: { conversation: 'My real saved note' },
+            messageTimestamp: nowSec - 7200,
+        });
+        pre.logMessage({
+            key: { id: 'CALL-OLDSELF', remoteJid: ME_PN, fromMe: false },
+            message: { callLogMessage: { isVideo: false } },
+            messageTimestamp: nowSec - 3600,
+        });
+        pre.recordCall('OLDSELF', ME_PN, 'incoming', 'missed', false, (nowSec - 3600) * 1000, true);
+        pre.logMessage({
+            key: { id: 'HIST_VID_1', remoteJid: FRIEND_PN, fromMe: false },
+            messageStubType: 41, // CALL_MISSED_VIDEO
+            messageTimestamp: nowSec - 1800,
+        });
+        pre.flush();
+        pre.close();
+    }
+
+    const mockSock = {
+        user: { id: ME_DEV, lid: ME_LID, name: 'impeccable' },
+        authState: { creds: { me: { id: ME_DEV, lid: ME_LID, name: 'impeccable' } } },
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    try {
+        ctx.handle.handleContacts([
+            { id: WIFEY_PN, name: 'Wifey ❤️😍🥰' },
+            { id: FRIEND_PN, name: 'Best Friend' },
+        ]);
+        // Seed an active status from Wifey so /api/calls can also expose her status ring.
+        ctx.handle.logMessage({
+            key: { id: 'WIFEY_ST_1', remoteJid: 'status@broadcast', participant: WIFEY_PN, fromMe: false },
+            message: { conversation: 'Busy evening!' },
+            messageTimestamp: nowSec - 120,
+        });
+
+        // 1) 10:18 PM — Wifey calls, rings, Wifey hangs up before answer (<terminate> without reason="timeout")
+        const t1 = (nowSec - 300) * 1000;
+        ctx.handle.handleRawCall({
+            tag: 'call',
+            attrs: { from: WIFEY_LID, t: String(Math.floor(t1 / 1000)) },
+            content: [{ tag: 'offer', attrs: { 'call-id': 'W1', 'call-creator': WIFEY_LID, caller_pn: WIFEY_PN } }],
+        });
+        ctx.handle.logCall({ id: 'W1', chatId: WIFEY_LID, from: WIFEY_LID, callerPn: WIFEY_PN, status: 'offer', isVideo: false, date: new Date(t1) });
+        ctx.handle.handleRawCall({
+            tag: 'call',
+            attrs: { from: WIFEY_LID, t: String(Math.floor((t1 + 15000) / 1000)) },
+            content: [{ tag: 'terminate', attrs: { 'call-id': 'W1', 'call-creator': WIFEY_LID } }],
+        });
+        ctx.handle.logCall({ id: 'W1', chatId: WIFEY_LID, from: WIFEY_LID, status: 'terminate', isVideo: false, date: new Date(t1 + 15000) });
+
+        // 2) 10:20 PM — Wifey calls, declined on primary phone -> WhatsApp mirrors <reject> with attrs.from = ME_PN!
+        const t2 = (nowSec - 180) * 1000;
+        ctx.handle.logCall({ id: 'W2', chatId: WIFEY_LID, from: WIFEY_LID, callerPn: WIFEY_PN, status: 'offer', isVideo: false, date: new Date(t2) });
+        ctx.handle.logCall({ id: 'W2', chatId: ME_PN, from: ME_PN, status: 'reject', isVideo: false, date: new Date(t2 + 8000) });
+
+        // 3) 10:22 PM — Wifey calls, rings out (timeout) with chatId=ME_PN + Baileys' internal CALL_MISSED_VOICE stub!
+        const t3 = (nowSec - 60) * 1000;
+        ctx.handle.logCall({ id: 'W3', chatId: ME_PN, from: WIFEY_LID, callerPn: WIFEY_PN, status: 'timeout', isVideo: false, date: new Date(t3) });
+        // Baileys' internal messages-recv.ts:2575 emits a stub using remoteJid = call.chatId (ME_PN) and id = 'W3'
+        ctx.handle.logMessage({
+            key: { id: 'W3', remoteJid: ME_PN, fromMe: false },
+            messageStubType: 40, // CALL_MISSED_VOICE
+            messageTimestamp: Math.floor(t3 / 1000),
+        });
+
+        // 4) Answered on primary phone -> mirror <terminate reason="accepted_elsewhere"/> MUST become 'answered', NOT 'missed'!
+        const t4 = (nowSec - 30) * 1000;
+        ctx.handle.logCall({ id: 'W4', chatId: WIFEY_LID, from: WIFEY_LID, callerPn: WIFEY_PN, status: 'offer', isVideo: false, date: new Date(t4) });
+        ctx.handle.handleRawCall({
+            tag: 'call',
+            attrs: { from: ME_PN, t: String(Math.floor((t4 + 5000) / 1000)) },
+            content: [{ tag: 'terminate', attrs: { 'call-id': 'W4', 'call-creator': WIFEY_LID, reason: 'accepted_elsewhere' } }],
+        });
+        ctx.handle.logCall({ id: 'W4', chatId: ME_PN, from: WIFEY_LID, status: 'terminate', isVideo: false, date: new Date(t4 + 5000) });
+
+        // 5) Group video call appears in Calls tab with isGroup=true
+        const t5 = (nowSec - 15) * 1000;
+        ctx.handle.logCall({ id: 'GRP1', chatId: GROUP_JID, groupJid: GROUP_JID, from: FRIEND_PN, status: 'timeout', isGroup: true, isVideo: true, date: new Date(t5) });
+
+        // Check self-chat `(You)`: healed on first /api/chats call, ZERO missed calls, real preview restored!
+        const chatsRes = await ctx.get('/api/chats');
+        const selfChat = chatsRes.chats.find((c) => c.jid === ME_PN);
+        assert.ok(selfChat, 'self-chat exists');
+        assert.equal(selfChat.preview, 'My real saved note', 'self-chat preview restored after purging bogus missed call');
+
+        const selfMsgs = await ctx.get('/api/messages?jid=' + encodeURIComponent(ME_PN));
+        const selfCallMsgs = selfMsgs.messages.filter((m) => m.callLog || String(m.id).startsWith('CALL-'));
+        assert.equal(selfCallMsgs.length, 0, 'self-chat has ZERO missed-call bubbles');
+
+        // Check Wifey's chat: EXACTLY 3 missed voice calls (W1, W2, W3), ZERO duplicates, NO false bubble for W4!
+        const wifeyMsgs = await ctx.get('/api/messages?jid=' + encodeURIComponent(WIFEY_PN));
+        const wifeyCallMsgs = wifeyMsgs.messages.filter((m) => m.callLog);
+        assert.equal(wifeyCallMsgs.length, 3, 'Wifey chat shows all 3 missed voice calls (10:18, 10:20, 10:22) with zero duplicates');
+        assert.deepStrictEqual(
+            wifeyCallMsgs.map((m) => m.id).sort(),
+            ['CALL-W1', 'CALL-W2', 'CALL-W3']
+        );
+        for (const cm of wifeyCallMsgs) {
+            assert.equal(cm.text, '📞 Missed voice call');
+            assert.equal(cm.callLog.isVideo, false);
+            assert.equal(cm.callLog.outcome, 'missed');
+            assert.equal(cm.callLog.direction, 'incoming');
+            assert.equal(cm.callLog.missed, true);
+            assert.ok(cm.ts > 1e12 && cm.ts < 2e12, 'missed call timestamp is in valid milliseconds (not microseconds)');
+        }
+
+        // Check /api/calls: zero self-chat calls, all 4 Wifey calls with exact outcomes, historical video call backfilled, group call included!
+        const callsRes = await ctx.get('/api/calls');
+        assert.equal(callsRes.ok, true);
+        assert.equal(callsRes.calls.some((c) => c.jid === ME_PN || c.id === 'OLDSELF'), false, 'no self-chat rows in /api/calls');
+
+        const byId = new Map(callsRes.calls.map((c) => [c.id, c]));
+        assert.equal(byId.get('W1')?.jid, WIFEY_PN);
+        assert.equal(byId.get('W1')?.outcome, 'missed');
+        assert.equal(byId.get('W1')?.hasStatus, true);
+        assert.equal(byId.get('W2')?.jid, WIFEY_PN);
+        assert.equal(byId.get('W2')?.outcome, 'missed');
+        assert.equal(byId.get('W3')?.jid, WIFEY_PN);
+        assert.equal(byId.get('W3')?.outcome, 'missed');
+        assert.equal(byId.get('W4')?.jid, WIFEY_PN);
+        assert.equal(byId.get('W4')?.outcome, 'answered', 'accepted_elsewhere recorded as answered, not missed');
+        assert.equal(byId.get('HIST_VID_1')?.jid, FRIEND_PN);
+        assert.equal(byId.get('HIST_VID_1')?.isVideo, true);
+        assert.equal(byId.get('HIST_VID_1')?.outcome, 'missed', 'historical CALL_MISSED_VIDEO stub backfilled into Calls tab');
+        assert.equal(byId.get('GRP1')?.jid, GROUP_JID);
+        assert.equal(byId.get('GRP1')?.isGroup, true);
+        assert.equal(byId.get('GRP1')?.isVideo, true);
+    } finally {
+        await ctx.cleanup(true);
+    }
+});
+
+
 
 
 

@@ -485,9 +485,61 @@
 .call-row:hover { background: var(--bg-hover); }
 .call-meta { flex: 1; min-width: 0; }
 .call-name { font-size: 0.96rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.call-name.missed { color: var(--danger); }
 .call-sub { font-size: 0.8rem; color: var(--text-secondary); margin-top: 2px; }
 .call-sub.missed { color: var(--danger); }
+.call-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex: none; }
 .call-time { font-size: 0.75rem; color: var(--text-secondary); white-space: nowrap; }
+.call-type-ico { display: inline-flex; align-items: center; color: var(--accent); }
+.call-type-ico.missed { color: var(--danger); }
+
+.chat-media-ico.is-missed-call { color: var(--danger); }
+
+/* In-chat WhatsApp-style Call Log Card */
+.call-log-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 210px;
+  padding: 4px 4px 2px 2px;
+}
+
+.call-card-ico {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 168, 132, 0.14);
+  color: var(--accent);
+}
+
+.call-card-ico.is-missed {
+  background: rgba(241, 92, 109, 0.15);
+  color: var(--danger);
+}
+
+.call-card-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.call-card-title {
+  font-size: 0.93rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.call-card-sub {
+  font-size: 0.79rem;
+  color: var(--text-secondary);
+  line-height: 1.25;
+}
 
 /* ── Notices, Pinned Message, Join Requests Banner & In-Chat Search ─────── */
 .pinned-msg-bar {

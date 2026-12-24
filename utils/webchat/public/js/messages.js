@@ -776,6 +776,8 @@ function buildMessageRow(m, cont) {
 
   if (m.poll) {
     bubble.appendChild(renderPoll(m));
+  } else if (m.callLog && !m.deleted) {
+    bubble.appendChild(renderCallLogCard(m));
   } else if (m.statusMention && !m.deleted) {
     bubble.appendChild(renderStatusMentionCard(m));
   } else if (m.groupInvite && !m.deleted) {
@@ -1351,6 +1353,56 @@ function renderMedia(m) {
     wrap.appendChild(a);
   }
   return wrap;
+}
+
+function formatCallDuration(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  if (!s) return '';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h} hr ${m} min`;
+  if (m > 0) return rem > 0 ? `${m} min ${rem} sec` : `${m} min`;
+  return `${rem} sec`;
+}
+
+function renderCallLogCard(m) {
+  const cl = m.callLog || {};
+  const missed = !!cl.missed;
+  const isVideo = !!cl.isVideo;
+  const card = el('div', 'call-log-card' + (missed ? ' is-missed' : ''));
+  const ico = el('div', 'call-card-ico' + (missed ? ' is-missed' : ''));
+  ico.innerHTML = iconHtml(missed ? (isVideo ? 'callMissedVideo' : 'callMissed') : (isVideo ? 'mediaVideo' : 'calls'));
+  const col = el('div', 'call-card-col');
+
+  const kind = isVideo ? 'video' : 'voice';
+  let title = '';
+  if (cl.outcome === 'answered') {
+    title = isVideo ? 'Video call' : 'Voice call';
+  } else if (cl.outcome === 'declined') {
+    title = `Declined ${kind} call`;
+  } else if (cl.outcome === 'no answer') {
+    title = `Unanswered ${kind} call`;
+  } else {
+    title = cl.isGroup ? `Missed group ${kind} call` : `Missed ${kind} call`;
+  }
+  col.appendChild(el('div', 'call-card-title', title));
+
+  let sub = '';
+  if (cl.durationSecs > 0) {
+    sub = formatCallDuration(cl.durationSecs);
+  } else if (cl.outcome === 'missed') {
+    sub = cl.direction === 'outgoing' ? 'No answer' : 'Incoming call';
+  } else if (cl.outcome === 'declined') {
+    sub = cl.direction === 'outgoing' ? 'Declined' : 'Incoming call';
+  } else if (cl.outcome === 'no answer') {
+    sub = 'No answer';
+  } else {
+    sub = cl.direction === 'outgoing' ? 'Outgoing call' : 'Incoming call';
+  }
+  col.appendChild(el('div', 'call-card-sub', sub));
+  card.append(ico, col);
+  return card;
 }
 
 function renderStatusMentionCard(m) {
