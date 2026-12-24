@@ -67,6 +67,7 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     const chatSummary = state.chats.find((c) => c.jid === jid);
     state.currentBlocked = !!chatSummary?.blocked;
     state.currentIsBusiness = !!chatSummary?.isBusiness;
+    state.currentSuspended = !!chatSummary?.suspended;
     state.readOnly = String(jid).endsWith('@newsletter');
     state.historyGen++;
     state.groupCanSend = null;
@@ -182,6 +183,7 @@ function closeChat(fromPopState = false) {
   state.currentJid = null;
   state.currentBlocked = false;
   state.currentIsBusiness = false;
+  state.currentSuspended = false;
   $('app').classList.remove('chat-open');
   $('chat-view').hidden = true;
   $('empty-state').hidden = false;

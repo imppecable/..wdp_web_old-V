@@ -895,6 +895,88 @@ function attachChatUI(app, deps) {
         } catch (_) { return false; }
     }
 
+    function isSuspendedGroup(jid) {
+        try {
+            if (!jid) return false;
+            const canon = canonicalChat(jid);
+            if (!canon || !canon.endsWith('@g.us')) return false;
+            return chatStore.getFlag(canon, 'suspended') || chatStore.getFlag(String(jid), 'suspended');
+        } catch (_) { return false; }
+    }
+
+    function isBinaryNodeSuspended(node) {
+        if (!node || typeof node !== 'object') return false;
+        const tag = String(node.tag || '').toLowerCase();
+        if (tag === 'suspended' || tag === 'terminated') return true;
+        if (node.attrs && (node.attrs.suspended === 'true' || node.attrs.terminated === 'true')) return true;
+        if (tag === 'error') {
+            const code = String(node.attrs?.code || '');
+            const txt = String(node.attrs?.text || '').toLowerCase();
+            if (code === '423' || txt.includes('suspend') || txt.includes('locked')) return true;
+        }
+        if (Array.isArray(node.content)) {
+            for (const child of node.content) {
+                if (isBinaryNodeSuspended(child)) return true;
+            }
+        }
+        return false;
+    }
+
+    async function syncSuspendedGroups(sock, participatingIds) {
+        if (!sock || (typeof sock.query !== 'function' && typeof sock.groupMetadata !== 'function')) return 0;
+        let marked = 0;
+        try {
+            const rows = typeof chatStore.listChats === 'function' ? chatStore.listChats(500) : [];
+            const candidates = rows
+                .filter((r) => r.isGroup || String(r.chatJid || '').endsWith('@g.us'))
+                .map((r) => ({ jid: canonicalChat(r.chatJid), preview: r.preview || '' }))
+                .filter((r) => r.jid && r.jid.endsWith('@g.us') && (!participatingIds.has(r.jid) || !r.preview))
+                .slice(0, 25);
+
+            for (const { jid } of candidates) {
+                let suspended = null;
+                if (typeof sock.query === 'function') {
+                    try {
+                        const res = await withTimeout(sock.query({
+                            tag: 'iq',
+                            attrs: { to: jid, xmlns: 'w:g2', type: 'get' },
+                            content: [{ tag: 'query', attrs: { request: 'interactive' } }],
+                        }), 6000);
+                        if (isBinaryNodeSuspended(res)) {
+                            suspended = true;
+                        } else if (Array.isArray(res?.content) && res.content.some((c) => c?.tag === 'group')) {
+                            suspended = false;
+                        }
+                    } catch (err) {
+                        const code = Number(err?.output?.statusCode || err?.statusCode || err?.data?.attrs?.code || 0);
+                        const msg = String(err?.message || err?.data?.attrs?.text || '').toLowerCase();
+                        if (code === 423 || msg.includes('suspend') || msg.includes('locked')) {
+                            suspended = true;
+                        }
+                    }
+                } else if (typeof sock.groupMetadata === 'function') {
+                    try {
+                        const meta = await withTimeout(sock.groupMetadata(jid), 6000);
+                        if (meta?.suspended === true) suspended = true;
+                        else if (meta?.id) suspended = false;
+                    } catch (err) {
+                        const code = Number(err?.output?.statusCode || err?.statusCode || 0);
+                        const msg = String(err?.message || '').toLowerCase();
+                        if (code === 423 || msg.includes('suspend') || msg.includes('locked')) {
+                            suspended = true;
+                        }
+                    }
+                }
+                if (suspended !== null) {
+                    chatStore.setFlag(jid, 'suspended', suspended);
+                    if (suspended) marked++;
+                }
+            }
+            if (marked > 0) emitEvent('chats', { suspended: marked });
+        } catch (_) {}
+        return marked;
+    }
+
     function handleBlocklist(list, mode = 'set') {
         try {
             const arr = Array.isArray(list) ? list.filter((x) => typeof x === 'string' && /@(s\.whatsapp\.net|lid|bot)$/.test(x)) : [];
@@ -951,7 +1033,34 @@ function attachChatUI(app, deps) {
                     }
                 }
             }
-            return handleBlocklist(list, 'set');
+            const count = handleBlocklist(list, 'set');
+            // Detect WhatsApp Business accounts among blocked contacts (so already-paired
+            // sessions show "You blocked this business" without waiting for a new message).
+            if (typeof sock.getBusinessProfile === 'function' && list.length) {
+                let bizUpdated = 0;
+                const seenBiz = new Set();
+                for (const j of list.slice(0, 30)) {
+                    const canon = canonicalChat(j);
+                    if (!canon || seenBiz.has(canon) || isBusinessChat(canon)) continue;
+                    seenBiz.add(canon);
+                    const target = canon.endsWith('@s.whatsapp.net') ? canon : j;
+                    try {
+                        const prof = await withTimeout(sock.getBusinessProfile(target), 6000);
+                        const isBiz = Boolean(prof && (
+                            prof.wid || prof.description || prof.category || prof.address || prof.email ||
+                            (Array.isArray(prof.website) && prof.website.length > 0)
+                        ));
+                        if (isBiz) {
+                            for (const addr of new Set([j, canon, ...jm.related(canon), ...jm.related(j)])) {
+                                chatStore.setFlag(addr, 'business', true);
+                            }
+                            bizUpdated++;
+                        }
+                    } catch (_) {}
+                }
+                if (bizUpdated > 0) emitEvent('chats', { blocklist: true, business: bizUpdated });
+            }
+            return count;
         } catch (err) {
             log(`[ WEB ] Blocklist sync skipped: ${err?.message || err}`, 'yellow');
             return 0;
@@ -981,6 +1090,7 @@ function attachChatUI(app, deps) {
                     }
                 }
                 const ts = toTsMs(g.conversationTimestamp || g.subjectTime || g.creation || 0);
+                if (typeof g.suspended === 'boolean') chatStore.setFlag(canon, 'suspended', g.suspended);
                 chatStore.upsertChat?.({
                     jid: canon,
                     name: subject || null,
@@ -1101,6 +1211,11 @@ function attachChatUI(app, deps) {
                     }
                 }
                 if (c.markedAsUnread === true) chatStore.setFlag(canon, 'manual_unread', true);
+                if (isGroup && (c.suspended === true || c.terminated === true)) {
+                    chatStore.setFlag(canon, 'suspended', true);
+                } else if (isGroup && c.suspended === false) {
+                    chatStore.setFlag(canon, 'suspended', false);
+                }
 
                 const hasUnread = typeof c.unreadCount === 'number' && Number.isFinite(c.unreadCount) && c.unreadCount >= 0;
                 const unreadCount = hasUnread ? Math.floor(c.unreadCount) : -1;
@@ -1280,9 +1395,11 @@ function attachChatUI(app, deps) {
                 rememberMe(activeSock.authState?.creds?.me || activeSock.user);
 
                 // 1. Fetch all WhatsApp groups the account belongs to.
+                const participatingIds = new Set();
                 if (typeof activeSock.groupFetchAllParticipating === 'function') {
                     try {
                         const groups = await withTimeout(activeSock.groupFetchAllParticipating(), 20000);
+                        for (const gid of Object.keys(groups || {})) participatingIds.add(canonicalChat(gid));
                         groupsSynced = handleGroups(groups, 'bootstrap');
                         syncState.groupsSynced = groupsSynced;
                     } catch (err) {
@@ -1320,9 +1437,13 @@ function attachChatUI(app, deps) {
                     } catch (_) {}
                 }
 
-                // 3. Fetch WhatsApp blocklist so blocked contacts show "You blocked this person/business"
-                // and block composer input immediately on already-paired sessions.
+                // 3. Fetch WhatsApp blocklist & business flags so blocked contacts show
+                // "You blocked this person/business" immediately on already-paired sessions.
                 await syncBlocklist(activeSock);
+
+                // 4. Detect suspended groups (e.g. groups missing from participating list or
+                // returning <suspended/> / 423 on w:g2) so they show "This group is suspended".
+                await syncSuspendedGroups(activeSock, participatingIds);
 
                 rememberMe(activeSock.authState?.creds?.me || activeSock.user);
                 syncState.lastSyncAt = Date.now();
@@ -2000,6 +2121,13 @@ function attachChatUI(app, deps) {
                 if (isMuted) existing.muted = true;
             }
         }
+        const activeStatusSet = new Set();
+        try {
+            for (const sp of (chatStore.statusPosters?.(Date.now() - 24 * 60 * 60 * 1000) || [])) {
+                const sc = canonicalChat(sp.sender);
+                if (sc) activeStatusSet.add(sc);
+            }
+        } catch (_) {}
         const chats = Array.from(merged.values()).map((c) => {
             const manual = chatStore.getFlag(c.jid, 'manual_unread');
             const syncedUnread = syncedUnreadByCanon.get(c.jid) || 0;
@@ -2024,17 +2152,25 @@ function attachChatUI(app, deps) {
             }
             const isBlocked = !c.isGroup && isBlockedChat(c.jid);
             const isBusiness = !c.isGroup && isBusinessChat(c.jid);
+            const isSuspended = c.isGroup && isSuspendedGroup(c.jid);
             if (isBlocked) {
                 preview = isBusiness ? 'You blocked this business' : 'You blocked this person';
                 lastFromMe = false;
                 lastStatus = null;
                 lastMediaKind = null;
                 isReactionPreview = false;
+            } else if (isSuspended) {
+                preview = 'This group is suspended';
+                lastFromMe = false;
+                lastStatus = null;
+                lastMediaKind = null;
+                isReactionPreview = false;
             }
             const safeName = cleanDisplayName(c.name) || c.number || c.jid.split('@')[0];
-            const lastSender = (c.isGroup && !lastFromMe && !isReactionPreview && !isBlocked)
+            const lastSender = (c.isGroup && !lastFromMe && !isReactionPreview && !isBlocked && !isSuspended)
                 ? (c.lastSender || null)
                 : null;
+            const hasStatus = !c.isGroup && !isBlocked && activeStatusSet.has(c.jid);
             return {
                 jid: c.jid,
                 isGroup: c.isGroup,
@@ -2049,6 +2185,8 @@ function attachChatUI(app, deps) {
                 isReactionPreview,
                 blocked: isBlocked,
                 isBusiness,
+                suspended: isSuspended,
+                hasStatus,
                 unreadMentions: totalUnread > 0 ? (c.unreadMentions || 0) : 0,
                 count: c.count,
                 muted: c.muted,
@@ -2341,12 +2479,14 @@ function attachChatUI(app, deps) {
         const access = jid.endsWith('@g.us') ? await groupAccess(jid) : null;
         const blocked = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBlockedChat(canonJid);
         const isBusiness = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBusinessChat(canonJid);
+        const suspended = canonJid.endsWith('@g.us') && isSuspendedGroup(canonJid);
         res.json({
             ok: true,
             jid,
             groupAccess: access ? { announce: access.announce, canSend: access.canSend, known: access.known } : null,
             blocked,
             isBusiness,
+            suspended,
             presence: getPresenceAny(jids),
             lastSeen: lastSeenAny(jids),
             messages: dtos,
@@ -3095,6 +3235,9 @@ function attachChatUI(app, deps) {
             if (!jid.endsWith('@g.us') && isBlockedChat(jid)) {
                 return res.status(403).json({ ok: false, error: 'You blocked this contact. Unblock to send a message.' });
             }
+            if (jid.endsWith('@g.us') && isSuspendedGroup(jid)) {
+                return res.status(403).json({ ok: false, error: 'This group is suspended' });
+            }
             if (await blockedByAdminOnly(jid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
             // Quoted reply: Baileys needs the full stored message (key +
             // message + timestamp) to render the quote on the other side.
@@ -3259,6 +3402,11 @@ function attachChatUI(app, deps) {
                     }
                 }
                 if (c.markedAsUnread === true) chatStore.setFlag(canon, 'manual_unread', true);
+                if (isGroup && (c.suspended === true || c.terminated === true)) {
+                    chatStore.setFlag(canon, 'suspended', true);
+                } else if (isGroup && c.suspended === false) {
+                    chatStore.setFlag(canon, 'suspended', false);
+                }
 
                 const lastTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || 0);
                 const muteEnd = c.muteEndTime !== undefined

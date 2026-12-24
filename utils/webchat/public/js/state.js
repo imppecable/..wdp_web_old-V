@@ -52,6 +52,7 @@ export const state = {
   currentIsGroup: false,
   currentBlocked: false,
   currentIsBusiness: false,
+  currentSuspended: false,
   readOnly: false,
   groupCanSend: null,
 

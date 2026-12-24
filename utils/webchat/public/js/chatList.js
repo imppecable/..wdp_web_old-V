@@ -86,6 +86,7 @@ const INVISIBLE_NAME_RE = /[\s\u00A0\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u
 
 const MEDIA_PREFIX_RULES = [
   { re: /^①\s*(Opened|Photo|Video|Voice message|View once)(?::\s*)?/u, kind: 'viewonce', fallback: 'View once' },
+  { re: /^◎\s*/u, kind: 'statusMention', fallback: '@ Status mention' },
   { re: /^🖼️\s*(Photo|Album)(?::\s*)?/u, kind: 'image', fallback: 'Photo' },
   { re: /^🎬\s*(Video note|Video)(?::\s*)?/u, kind: 'video', fallback: 'Video' },
   { re: /^🎵\s*Audio(?::\s*)?/u, kind: 'audio', fallback: 'Audio' },
@@ -98,6 +99,7 @@ const MEDIA_PREFIX_RULES = [
 
 const MEDIA_ICON_MAP = {
   viewonce: 'viewOnce',
+  statusMention: 'mediaStatus',
   image: 'mediaPhoto',
   video: 'mediaVideo',
   audio: 'mediaAudio',
@@ -107,11 +109,16 @@ const MEDIA_ICON_MAP = {
   location: 'mediaLocation',
   contact: 'mediaContact',
   poll: 'mediaPoll',
+  joinRequest: 'userPlus',
+  suspended: 'block',
 };
 
 function formatPreviewForRow(c) {
   if (c.blocked) {
     return { text: c.preview || (c.isBusiness ? 'You blocked this business' : 'You blocked this person'), icon: '' };
+  }
+  if (c.suspended) {
+    return { text: c.preview || 'This group is suspended', icon: MEDIA_ICON_MAP.suspended, italic: true };
   }
   let text = String(c.preview || '');
   let kind = c.lastMediaKind || null;
@@ -125,8 +132,11 @@ function formatPreviewForRow(c) {
         break;
       }
     }
+    if (!kind && !c.lastFromMe && /requested to join\.?$/i.test(text)) {
+      kind = 'joinRequest';
+    }
   }
-  return { text, icon: kind ? (MEDIA_ICON_MAP[kind] || '') : '' };
+  return { text, icon: kind ? (MEDIA_ICON_MAP[kind] || '') : '', italic: false };
 }
 
 function patchTick(tickEl, c) {
@@ -167,6 +177,7 @@ function patchChatRow(entry, c) {
   const hasVisibleName = rawName.replace(INVISIBLE_NAME_RE, '').length > 0;
   const displayName = hasVisibleName ? rawName : (c.number || c.jid.split('@')[0]);
   updateAvatar(entry.av, c.jid, displayName);
+  entry.av.classList.toggle('has-status', !!c.hasStatus);
   if (entry.nameEl.textContent !== displayName) entry.nameEl.textContent = displayName;
 
   const tStr = fmtChatTime(c.lastTs);
@@ -175,7 +186,7 @@ function patchChatRow(entry, c) {
   patchTick(entry.tickEl, c);
 
   const prev = formatPreviewForRow(c);
-  const showSender = Boolean(c.isGroup && !c.lastFromMe && !c.isReactionPreview && !c.blocked && c.lastSender && prev.text);
+  const showSender = Boolean(c.isGroup && !c.lastFromMe && !c.isReactionPreview && !c.blocked && !c.suspended && c.lastSender && prev.text);
   entry.senderEl.hidden = !showSender;
   if (showSender) {
     const senderTxt = `${c.lastSender}:`;
@@ -190,6 +201,7 @@ function patchChatRow(entry, c) {
   } else {
     entry.mediaEl.hidden = true;
   }
+  entry.previewEl.classList.toggle('is-italic', !!prev.italic);
   if (entry.previewEl.textContent !== prev.text) entry.previewEl.textContent = prev.text;
 
   entry.muteEl.hidden = !c.muted;

@@ -166,6 +166,10 @@
   opacity: 1;
 }
 
+.avatar.has-status {
+  box-shadow: 0 0 0 2px var(--bg-panel), 0 0 0 4.2px var(--accent);
+}
+
 /* ── Chat List Rows (72px fixed height — zero CLS) ──────────────────────── */
 .archive-row {
   height: 54px;
@@ -325,6 +329,10 @@
   text-overflow: ellipsis;
   min-height: 19px;
   min-width: 0;
+}
+
+.chat-preview.is-italic {
+  font-style: italic;
 }
 
 .chat-badges {

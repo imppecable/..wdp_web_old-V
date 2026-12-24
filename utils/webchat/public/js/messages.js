@@ -85,12 +85,14 @@ export async function loadMessages(force = false) {
     const msgs = r.messages || [];
     const blocked = !!r.blocked;
     const isBusiness = !!r.isBusiness;
-    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|` + JSON.stringify(msgs);
+    const suspended = !!r.suspended;
+    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|${suspended ? 1 : 0}|` + JSON.stringify(msgs);
     const unchanged = !force && sig === lastMemorySig && !state.pending.length;
     lastMemorySig = sig;
     state.memory = msgs;
     state.currentBlocked = blocked;
     state.currentIsBusiness = isBusiness;
+    state.currentSuspended = suspended;
     if (!state.history.length) state.hasMore = !!r.hasMore;
     if (r.groupAccess) state.groupCanSend = r.groupAccess.canSend !== false;
     state.presence = r.presence || null;

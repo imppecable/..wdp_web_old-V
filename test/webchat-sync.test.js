@@ -1310,6 +1310,124 @@ test('Group chat list sender prefix (~ Silent Wolf vs saved contact) and unread 
     assert.equal(chats4.chats.find((c) => c.jid === GROUP_JID)?.lastSender, null, 'outgoing message never gets a sender prefix');
 });
 
+test('Archived parity: group status mentions, suspended groups (history + w:g2 probe), getBusinessProfile on blocked business, +phone join request & active status ring', async (t) => {
+    const { formatStubText, messageText, mediaKindOf } = require('../utils/webChatText');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-archive-parity-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const NURSES_GRP = '120363111222333444@g.us';
+    const SUSPENDED_GRP = '120363555666777888@g.us';
+    const MIMI_PN = '2348077766655@s.whatsapp.net';
+    const BIZ_PN = '2348055544433@s.whatsapp.net';
+    const STATUS_PN = '2348033322211@s.whatsapp.net';
+    const baseSec = Math.floor(Date.now() / 1000) - 600;
+
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' },
+        authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' } } },
+        async groupFetchAllParticipating() {
+            return { [NURSES_GRP]: { id: NURSES_GRP, subject: 'IUTH 200l Nurses 2025/2026', participants: [] } };
+        },
+        async fetchBlocklist() { return [BIZ_PN]; },
+        async getBusinessProfile(jid) {
+            return jid === BIZ_PN ? { wid: BIZ_PN, description: 'TSUNAMI WSV Shop', category: 'Shopping' } : null;
+        },
+        async query(iq) {
+            if (iq?.attrs?.to === SUSPENDED_GRP) {
+                return { tag: 'iq', attrs: { type: 'result' }, content: [{ tag: 'group', attrs: { id: SUSPENDED_GRP }, content: [{ tag: 'suspended', attrs: {} }] }] };
+            }
+            return { tag: 'iq', attrs: { type: 'result' }, content: [] };
+        },
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx.cleanup(true));
+
+    // Seed archived chats (TSUNAMI WSV has NO verifiedName yet; J.X.O² has blank preview & is missing from participating)
+    ctx.handle.handleHistorySync({
+        syncType: 0,
+        progress: 100,
+        chats: [
+            { id: NURSES_GRP, name: 'IUTH 200l Nurses 2025/2026', archived: true, conversationTimestamp: baseSec + 30 },
+            { id: SUSPENDED_GRP, name: 'J.X.O²', archived: true, conversationTimestamp: baseSec + 20 },
+            { id: BIZ_PN, name: 'TSUNAMI WSV', archived: true, conversationTimestamp: baseSec + 10 },
+            { id: STATUS_PN, name: 'ANOITING 🕯️ luth', archived: true, conversationTimestamp: baseSec + 5 },
+        ],
+        contacts: [],
+        messages: [
+            {
+                key: { id: 'GSM_1', remoteJid: NURSES_GRP, fromMe: false, participant: MIMI_PN },
+                message: {
+                    groupStatusMentionMessage: {
+                        message: { protocolMessage: { key: { remoteJid: 'status@broadcast', id: 'ST_1' }, type: 25 } },
+                    },
+                },
+                messageTimestamp: baseSec + 30,
+                pushName: 'Mimi',
+            },
+            {
+                key: { id: 'BIZ_TXT', remoteJid: BIZ_PN, fromMe: false },
+                message: { conversation: 'Hi from shop' },
+                messageTimestamp: baseSec + 10,
+            },
+            {
+                key: { id: 'ANO_TXT', remoteJid: STATUS_PN, fromMe: true },
+                message: { stickerMessage: { mimetype: 'image/webp' } },
+                messageTimestamp: baseSec + 5,
+            },
+            {
+                key: { id: 'ANO_STATUS_1', remoteJid: 'status@broadcast', fromMe: false, participant: STATUS_PN },
+                message: { imageMessage: { caption: 'Morning!', mimetype: 'image/jpeg' } },
+                messageTimestamp: baseSec + 40,
+                pushName: 'Anointing',
+            },
+        ],
+    });
+
+    await ctx.handle.bootstrapChats(mockSock);
+
+    const chatsRes = await ctx.get('/api/chats');
+    const byJid = new Map(chatsRes.chats.map((c) => [c.jid, c]));
+
+    // 1. Group status mention renders cleanly (never "Unsupported message")
+    const nurses = byJid.get(NURSES_GRP);
+    assert.equal(nurses?.lastSender, '~ Mimi');
+    assert.equal(nurses?.lastMediaKind, 'statusMention');
+    assert.equal(nurses?.preview, '◎ @ This group was mentioned in a status');
+
+    // 2. Suspended group detected via w:g2 probe on already-paired session & blocks sending
+    const jxo = byJid.get(SUSPENDED_GRP);
+    assert.equal(jxo?.suspended, true);
+    assert.equal(jxo?.preview, 'This group is suspended');
+    const jxoMsgs = await ctx.get(`/api/messages?jid=${encodeURIComponent(SUSPENDED_GRP)}`);
+    assert.equal(jxoMsgs.suspended, true);
+    const sendSusp = await ctx.post('/api/send', { jid: SUSPENDED_GRP, text: 'hello' });
+    assert.equal(sendSusp.status, 403);
+
+    // 3. Blocked business account detected via getBusinessProfile even without verifiedName
+    const biz = byJid.get(BIZ_PN);
+    assert.equal(biz?.blocked, true);
+    assert.equal(biz?.isBusiness, true);
+    assert.equal(biz?.preview, 'You blocked this business');
+
+    // 4. Active 24h status poster gets hasStatus=true for green avatar ring
+    assert.equal(byJid.get(STATUS_PN)?.hasStatus, true, 'contact with active 24h status gets green ring');
+    assert.equal(byJid.get(BIZ_PN)?.hasStatus, false, 'blocked contact does not show status ring');
+
+    // 5. Join-request phone fallback includes leading "+" & 1:1 statusMentionMessage formats cleanly
+    assert.equal(
+        formatStubText({ messageStubType: 144, messageStubParameters: ['27612382466@s.whatsapp.net'] }),
+        '+27612382466 requested to join.'
+    );
+    const dmMention = {
+        key: { id: 'DM_SM', remoteJid: STATUS_PN, fromMe: false },
+        message: { statusMentionMessage: { message: { protocolMessage: { type: 25 } } } },
+    };
+    assert.equal(messageText(dmMention), '◎ @ Mentioned you in a status');
+    assert.equal(mediaKindOf(dmMention), 'statusMention');
+});
+
+
 
 
 

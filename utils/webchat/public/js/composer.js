@@ -25,10 +25,11 @@ export function initComposer(cbs) {
 }
 
 export function updateComposerState() {
-  const restricted = !!state.currentIsGroup && state.groupCanSend === false;
+  const suspended = !!state.currentIsGroup && !!state.currentSuspended;
+  const restricted = !!state.currentIsGroup && !suspended && state.groupCanSend === false;
   const readOnly = !!state.readOnly;
   const blocked = !state.currentIsGroup && !readOnly && !!state.currentBlocked;
-  const canSend = state.connected && !!state.currentJid && !restricted && !readOnly && !blocked;
+  const canSend = state.connected && !!state.currentJid && !suspended && !restricted && !readOnly && !blocked;
 
   for (const id of ['send-text', 'send-btn', 'attach-btn', 'emoji-btn', 'mic-btn', 'head-poll']) {
     const node = $(id);
@@ -37,9 +38,11 @@ export function updateComposerState() {
   const searchBtn = $('head-search');
   if (searchBtn) searchBtn.disabled = !(state.connected && !!state.currentJid);
 
-  $('send-form').hidden = restricted || readOnly || blocked || !!state.rec;
+  $('send-form').hidden = suspended || restricted || readOnly || blocked || !!state.rec;
   $('admin-only-bar').hidden = !restricted;
   $('readonly-bar').hidden = !readOnly;
+  const suspendedBar = $('suspended-bar');
+  if (suspendedBar) suspendedBar.hidden = !suspended;
   const blockedBar = $('blocked-bar');
   if (blockedBar) blockedBar.hidden = !blocked;
   const deleteBtn = $('blocked-delete-btn');

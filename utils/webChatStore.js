@@ -79,7 +79,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             pinned        INTEGER NOT NULL DEFAULT 0,
             manual_unread INTEGER NOT NULL DEFAULT 0,
             blocked       INTEGER NOT NULL DEFAULT 0,
-            business      INTEGER NOT NULL DEFAULT 0
+            business      INTEGER NOT NULL DEFAULT 0,
+            suspended     INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS webchat_chats (
             chat_jid        TEXT PRIMARY KEY,
@@ -123,6 +124,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_chats ADD COLUMN last_sender TEXT',
         'ALTER TABLE webchat_flags ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_flags ADD COLUMN business INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE webchat_flags ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0',
     ]) {
         try { db.exec(sql); } catch (_) {}
     }
@@ -847,7 +849,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     /* ── read state (unread badges) ────────────────────────────────────── */
 
     // Pinned and manually-marked-unread flags, kept beside the archive flag.
-    const ALLOWED_FLAGS = new Set(['pinned', 'manual_unread', 'blocked', 'business']);
+    const ALLOWED_FLAGS = new Set(['pinned', 'manual_unread', 'blocked', 'business', 'suspended']);
     function setFlag(chatJid, column, on) {
         try {
             if (!ALLOWED_FLAGS.has(column)) return;

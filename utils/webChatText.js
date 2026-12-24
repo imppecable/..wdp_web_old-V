@@ -214,18 +214,20 @@ const STUB_TYPE_NAMES = {
     GROUP_PARTICIPANT_LEAVE: 32,
     CALL_MISSED_VOICE: 40,
     CALL_MISSED_VIDEO: 41,
+    GROUP_DELETE: 43,
     CALL_MISSED_GROUP_VOICE: 45,
     CALL_MISSED_GROUP_VIDEO: 46,
     GROUP_PARTICIPANT_ADD_REQUEST_JOIN: 71,
     BLOCK_CONTACT: 122,
     GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST: 144,
     GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: 172,
+    GROUP_DEACTIVATED: 203,
 };
 
 // Group & contact lifecycle stubs rendered as centered system pills in the thread (matches WhatsApp).
-const GROUP_SYSTEM_STUB_CODES = new Set([20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 32, 71, 122, 144, 172]);
+const GROUP_SYSTEM_STUB_CODES = new Set([20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 32, 43, 71, 122, 144, 172, 203]);
 
-const SYSTEM_NOTICE_TEXT_RE = /^(?:You left\.|.+ left\.|.+ joined|.+ requested to join\.|.+ was removed|.+ is now an admin|.+ is no longer an admin|Group admin updated|Created this group|Changed the group name.*|Changed this group's icon|Reset the group invite link|Changed the group description|You (?:blocked|unblocked) this (?:contact|person|business).*)$/s;
+const SYSTEM_NOTICE_TEXT_RE = /^(?:You left\.|.+ left\.|.+ joined|.+ requested to join\.|.+ was removed|.+ is now an admin|.+ is no longer an admin|Group admin updated|Created this group|Changed the group name.*|Changed this group's icon|Reset the group invite link|Changed the group description|This group is suspended|This group was deleted|You (?:blocked|unblocked) this (?:contact|person|business).*)$/s;
 
 function isSystemNoticeText(text) {
     if (typeof text !== 'string') return false;
@@ -332,7 +334,13 @@ function parseStubActor(param, resolveName) {
         }
     }
     if (embeddedName) return { label: embeddedName, isPush: true };
-    if (jid) return { label: jid.split('@')[0].split(':')[0], isPush: false };
+    if (jid) {
+        const bare = jid.split('@')[0].split(':')[0];
+        if (jid.endsWith('@s.whatsapp.net') && /^\d{6,}$/.test(bare)) {
+            return { label: `+${bare}`, isPush: false };
+        }
+        return { label: bare, isPush: false };
+    }
     return { label: '', isPush: false };
 }
 
@@ -375,6 +383,10 @@ function formatStubText(msg, resolveName) {
             return '📞 Missed group voice call';
         case 46: // CALL_MISSED_GROUP_VIDEO
             return '📞 Missed group video call';
+        case 43: // GROUP_DELETE
+            return 'This group was deleted';
+        case 203: // GROUP_DEACTIVATED
+            return 'This group is suspended';
         case 71: // GROUP_PARTICIPANT_ADD_REQUEST_JOIN
         case 144: // GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST
         case 172: // GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD
@@ -456,6 +468,14 @@ function messageText(msg, opts) {
         const richText = extractRichResponseText(inner.richResponseMessage);
         if (richText) return richText;
     }
+    if (inner.groupStatusMentionMessage || inner.groupStatusMentionMessageV2) {
+        return '◎ @ This group was mentioned in a status';
+    }
+    if (inner.statusMentionMessage || inner.statusMentionMessageV2) {
+        return msg.key?.fromMe
+            ? '◎ @ You mentioned them in a status'
+            : '◎ @ Mentioned you in a status';
+    }
     if (inner.ptvMessage) return '🎬 Video note';
     if (inner.eventMessage) {
         const evName = cleanDisplayName(inner.eventMessage.name || '');
@@ -510,6 +530,8 @@ function mediaKindOf(msg) {
     if (isViewOnceMsg(msg)) return 'viewonce';
     if (!msg.message) return null;
     const inner = unwrapMessage(msg.message);
+    if (inner.groupStatusMentionMessage || inner.groupStatusMentionMessageV2 ||
+        inner.statusMentionMessage || inner.statusMentionMessageV2) return 'statusMention';
     if (inner.imageMessage || inner.albumMessage) return 'image';
     if (inner.videoMessage || inner.ptvMessage) return 'video';
     if (inner.audioMessage) return inner.audioMessage.ptt ? 'ptt' : 'audio';
