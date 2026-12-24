@@ -5,7 +5,7 @@ import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice } from './state.js';
 import { initChatList, loadChats, renderChats, highlightActiveChat, triggerSync, loadUpdates, renderUpdates, loadCalls, renderCalls } from './chatList.js';
-import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode } from './messages.js';
+import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
 import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen } from './chatInfo.js';
@@ -60,6 +60,7 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     cancelRecording();
     closePopovers();
     closeMenus();
+    closeReactionsPopup();
     closeChatHeadMenu();
     closeChatInfo();
     if (state.selectMode) setSelectMode(false);
@@ -191,6 +192,7 @@ function closeChat(fromPopState = false) {
   cancelRecording();
   closePopovers();
   closeMenus();
+  closeReactionsPopup();
   closeChatHeadMenu();
   closeChatInfo();
   if (state.selectMode) setSelectMode(false);
@@ -244,6 +246,7 @@ $('blocked-delete-btn')?.addEventListener('click', () => deleteCurrentChat());
 $('blocked-unblock-btn')?.addEventListener('click', () => toggleBlockCurrent(false));
 
 window.addEventListener('popstate', () => {
+  if (!$('rx-list-modal').hidden) { closeReactionsPopup(); return; }
   if (!$('lightbox').hidden) { closeLightbox(); return; }
   if (!$('status-viewer').hidden) { closeStatusViewer(); return; }
   if (!$('new-chat-dialog').hidden) { closeNewChat(); return; }

@@ -584,8 +584,9 @@ function attachChatUI(app, deps) {
 
     function reactionSender(stanzaKey) {
         if (!stanzaKey) return 'unknown';
-        if (stanzaKey.participant) return stanzaKey.participant;
         if (stanzaKey.fromMe) return 'me';
+        if (stanzaKey.participantAlt) return stanzaKey.participantAlt;
+        if (stanzaKey.participant) return stanzaKey.participant;
         return stanzaKey.remoteJid || 'unknown';
     }
 
@@ -594,6 +595,30 @@ function attachChatUI(app, deps) {
         const d = digits(sender || stanzaKey?.participant || '');
         if (!d) return false;
         return myDigits().has(d);
+    }
+
+    function normalizeReactionSenderKey(sender, stanzaKey) {
+        if (isReactionFromMe(stanzaKey, sender)) return 'me';
+        const raw = String(stanzaKey?.participantAlt || stanzaKey?.participant || sender || '').trim();
+        if (!raw || raw === 'unknown') return 'unknown';
+        return canonicalChat(raw) || raw;
+    }
+
+    function dedupeReactionSenders(reactionsList, canonSender, isMe) {
+        if (!Array.isArray(reactionsList)) return [];
+        const mine = isMe ? myDigits() : null;
+        const aliases = isMe ? null : new Set(getJidMap().related(canonSender));
+        return reactionsList
+            .map((r) => ({
+                emoji: r.emoji,
+                senders: (r.senders || []).filter((s) => {
+                    if (s === canonSender) return false;
+                    if (isMe && (s === 'me' || (mine && mine.has(digits(s))))) return false;
+                    if (aliases && (aliases.has(s) || aliases.has(canonicalChat(s)))) return false;
+                    return true;
+                }),
+            }))
+            .filter((r) => r.senders.length > 0);
     }
 
     function resolveStubActorName(jid) {
@@ -638,29 +663,38 @@ function attachChatUI(app, deps) {
     }
 
     function applyReactionUpdate(chatJid, msgId, emoji, sender, opts) {
-        const meta = chatStore.getMsgMeta(chatJid, msgId) || {};
-        const reactions = applyReaction(meta.reactions, emoji, sender);
-        chatStore.setMsgMeta(chatJid, msgId, { reactions });
+        const canonChat = canonicalChat(chatJid);
+        const fromMe = opts?.fromMe === true || isReactionFromMe(opts?.key, sender);
+        const normSender = fromMe ? 'me' : normalizeReactionSenderKey(sender, opts?.key);
+        const pushClean = !fromMe ? cleanDisplayName(opts?.senderName || '') : '';
+        if (pushClean && normSender && normSender !== 'unknown' && !normSender.endsWith('@g.us')) {
+            if (!notifyNames.has(normSender)) notifyNames.set(normSender, pushClean);
+        }
+        const meta = chatStore.getMsgMeta(canonChat, msgId) || {};
+        // Strip any prior LID/PN alias of the same reactor before applying the new emoji.
+        const cleanedPrev = dedupeReactionSenders(meta.reactions, normSender, fromMe);
+        const reactions = applyReaction(cleanedPrev, emoji, normSender);
+        chatStore.setMsgMeta(canonChat, msgId, { reactions });
         const cleanEmoji = typeof emoji === 'string' ? emoji.trim() : '';
         if (cleanEmoji) {
-            const fromMe = opts?.fromMe === true || isReactionFromMe(opts?.key, sender);
-            const targetText = opts?.targetText || lookupMessageText(chatJid, msgId);
+            const targetText = opts?.targetText || lookupMessageText(canonChat, msgId);
             const senderName = fromMe
                 ? ''
-                : (cleanDisplayName(opts?.senderName || '') ||
-                    chatDisplayName(sender, null) ||
-                    (sender && sender !== 'unknown' ? String(sender).split('@')[0].split(':')[0] : ''));
-            chatStore.setLastReaction?.(chatJid, {
+                : (pushClean ||
+                    chatDisplayName(normSender, null) ||
+                    (normSender && normSender !== 'unknown' ? String(normSender).split('@')[0].split(':')[0] : ''));
+            chatStore.setLastReaction?.(canonChat, {
                 emoji: cleanEmoji,
                 fromMe,
-                sender,
+                sender: normSender,
                 senderName,
                 msgId: String(msgId),
                 targetText,
                 ts: toTsMs(opts?.ts) || Date.now(),
             });
         } else {
-            chatStore.clearLastReactionIfMatch?.(chatJid, msgId, sender);
+            chatStore.clearLastReactionIfMatch?.(canonChat, msgId, normSender);
+            if (sender && sender !== normSender) chatStore.clearLastReactionIfMatch?.(canonChat, msgId, sender);
         }
         return reactions;
     }
@@ -3137,7 +3171,9 @@ function attachChatUI(app, deps) {
             }
             // An empty emoji removes our reaction (WhatsApp semantics).
             await sock.sendMessage(found.msg.key.remoteJid, { react: { text, key: found.msg.key } });
-            const reactions = applyReactionUpdate(jid, msgId, text, 'me');
+            const canonReact = canonicalChat(found.msg.key.remoteJid || jid);
+            const reactions = applyReactionUpdate(canonReact, msgId, text, 'me', { fromMe: true });
+            emitEvent('message', { jid: canonReact });
             res.json({
                 ok: true,
                 id: msgId,
@@ -3145,6 +3181,121 @@ function attachChatUI(app, deps) {
             });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
+        }
+    });
+
+    // Detailed list of who reacted to a message (for the WhatsApp-style reactions popup).
+    app.get('/api/reactions', requireAuth, (req, res) => {
+        try {
+            const jid = String(req.query.jid || '');
+            const msgId = String(req.query.msgId || '');
+            if (!JID_RE.test(jid)) return res.status(400).json({ ok: false, error: 'invalid jid' });
+            if (!MSG_ID_RE.test(msgId)) return res.status(400).json({ ok: false, error: 'invalid msgId' });
+
+            const canon = canonicalChat(jid);
+            const related = Array.from(new Set([canon, jid, ...getJidMap().related(canon)]));
+            const mine = myDigits();
+            const myJid = myPnJid() || myLidJid() || '';
+
+            const activeStatusSet = new Set();
+            try {
+                for (const sp of (chatStore.statusPosters?.(Date.now() - 24 * 60 * 60 * 1000) || [])) {
+                    const sc = canonicalChat(sp.sender);
+                    if (sc) activeStatusSet.add(sc);
+                }
+            } catch (_) {}
+
+            // Collect raw reaction buckets across related chat aliases (and fallback to in-memory msg.reactions).
+            let rawList = [];
+            for (const rj of related) {
+                const meta = chatStore.getMsgMeta(rj, msgId);
+                if (Array.isArray(meta?.reactions) && meta.reactions.length) {
+                    rawList = meta.reactions;
+                    break;
+                }
+            }
+            if (!rawList.length) {
+                const found = findStored(jid, msgId);
+                const embedded = found?.msg?.reactions;
+                if (Array.isArray(embedded) && embedded.length) {
+                    const map = new Map();
+                    for (const er of embedded) {
+                        const em = typeof er?.text === 'string' ? er.text.trim() : '';
+                        if (!em) continue;
+                        const s = reactionSender(er.key);
+                        if (!map.has(em)) map.set(em, []);
+                        map.get(em).push(s);
+                    }
+                    rawList = Array.from(map.entries()).map(([emoji, senders]) => ({ emoji, senders }));
+                }
+            }
+
+            // Deduplicate reactors across legacy LID/PN/me forms and resolve names/avatars.
+            const seenReactor = new Set();
+            const reactors = [];
+            const emojiMap = new Map(); // emoji -> { emoji, count, byMe }
+
+            for (const bucket of rawList) {
+                const emoji = typeof bucket?.emoji === 'string' ? bucket.emoji.trim() : '';
+                if (!emoji) continue;
+                for (const rawSender of (bucket.senders || [])) {
+                    const sStr = String(rawSender || '').trim();
+                    if (!sStr) continue;
+                    const fromMe = sStr === 'me' || (digits(sStr) && mine.has(digits(sStr)));
+                    const resolvedJid = fromMe ? myJid : (canonicalChat(sStr) || sStr);
+                    const dedupeKey = fromMe ? 'me' : (resolvedJid || sStr);
+                    if (seenReactor.has(dedupeKey)) continue;
+                    seenReactor.add(dedupeKey);
+
+                    let name = 'You';
+                    let isPush = false;
+                    let phone = '';
+                    let hasStatus = false;
+                    if (!fromMe) {
+                        if (resolvedJid && resolvedJid !== 'unknown' && !resolvedJid.endsWith('@g.us')) {
+                            const info = resolveGroupSenderInfo(resolvedJid, '');
+                            name = info.name || formatPhonePretty(digits(resolvedJid)) || resolvedJid.split('@')[0];
+                            isPush = !!info.isPush;
+                            phone = info.phonePretty || (resolvedJid.endsWith('@s.whatsapp.net') ? formatPhonePretty(digits(resolvedJid)) : '');
+                            hasStatus = activeStatusSet.has(canonicalChat(resolvedJid));
+                        } else {
+                            name = 'Participant';
+                        }
+                    }
+
+                    reactors.push({
+                        emoji,
+                        fromMe,
+                        jid: resolvedJid,
+                        name,
+                        isPush,
+                        phone: (!fromMe && phone && phone !== name) ? phone : '',
+                        hasStatus,
+                    });
+
+                    const cur = emojiMap.get(emoji) || { emoji, count: 0, byMe: false };
+                    cur.count++;
+                    if (fromMe) cur.byMe = true;
+                    emojiMap.set(emoji, cur);
+                }
+            }
+
+            // WhatsApp order: You first, then alphabetical by display name.
+            reactors.sort((a, b) => {
+                if (a.fromMe !== b.fromMe) return a.fromMe ? -1 : 1;
+                return String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
+            });
+
+            const counts = Array.from(emojiMap.values()).sort((a, b) => b.count - a.count);
+            res.json({
+                ok: true,
+                msgId,
+                total: reactors.length,
+                counts,
+                reactors,
+            });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || String(e) });
         }
     });
 

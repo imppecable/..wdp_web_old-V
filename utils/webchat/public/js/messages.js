@@ -31,6 +31,7 @@ export function initMessages(cbs) {
   bindJoinRequestsModal();
   bindPinnedBanner();
   bindSelectBar();
+  bindReactionsModal();
   bindGlobalDismiss();
 }
 
@@ -751,11 +752,12 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || ''), m.deleted ? null : m.mentionMap));
   }
 
+  bubble.appendChild(renderMeta(m));
+
   if (m.reactions && m.reactions.length && !m.deleted) {
+    row.classList.add('has-reactions');
     bubble.appendChild(renderReactions(m));
   }
-
-  bubble.appendChild(renderMeta(m));
 
   if (m.groupInvite && m.groupInvite.code && !m.deleted) {
     const joinWrap = el('div', 'bubble-action-wrap');
@@ -975,22 +977,192 @@ function renderTicks(status) {
 
 function renderReactions(m) {
   const row = el('div', 'rx-row');
-  for (const r of m.reactions) {
-    const pill = el('button', 'rx-pill' + (r.byMe ? ' by-me' : ''));
-    pill.type = 'button';
-    pill.textContent = r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji;
-    pill.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      try {
-        await postJson('/api/react', { jid: state.currentJid, msgId: m.id, emoji: r.byMe ? '' : r.emoji });
-        loadMessages(true);
-      } catch (err) {
-        toast(err.message || 'Reaction failed');
-      }
-    });
-    row.appendChild(pill);
+  const sorted = [...(m.reactions || [])]
+    .filter((r) => r && r.emoji && (r.count || 0) > 0)
+    .sort((a, b) => (b.count || 0) - (a.count || 0));
+  if (!sorted.length) return row;
+
+  const total = sorted.reduce((acc, r) => acc + (Number(r.count) || 0), 0);
+  const topEmojis = sorted.slice(0, 3).map((r) => r.emoji);
+
+  const pill = el('button', 'rx-pill');
+  pill.type = 'button';
+  pill.setAttribute('aria-label', `${total} reaction${total === 1 ? '' : 's'} — tap to view`);
+
+  const emojisSpan = el('span', 'rx-emojis');
+  for (const em of topEmojis) {
+    emojisSpan.appendChild(el('span', 'rx-em', em));
   }
+  pill.appendChild(emojisSpan);
+
+  if (total > 1) {
+    pill.appendChild(el('span', 'rx-total', String(total)));
+  }
+
+  pill.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openReactionsPopup(m);
+  });
+  row.appendChild(pill);
   return row;
+}
+
+/* ── Reactions Breakdown Popup (Who Reacted + Tap to Remove) ────────────── */
+let rxModalState = { jid: null, msgId: null, data: null, tab: 'all', gen: 0 };
+
+export function closeReactionsPopup() {
+  const modal = $('rx-list-modal');
+  if (modal) modal.hidden = true;
+  rxModalState.jid = null;
+  rxModalState.msgId = null;
+  rxModalState.data = null;
+}
+
+function bindReactionsModal() {
+  const modal = $('rx-list-modal');
+  if (!modal) return;
+  $('rx-list-close')?.addEventListener('click', closeReactionsPopup);
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) closeReactionsPopup();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !modal.hidden) closeReactionsPopup();
+  });
+}
+
+async function openReactionsPopup(m) {
+  if (!m?.id || !state.currentJid) return;
+  const modal = $('rx-list-modal');
+  const tabsEl = $('rx-list-tabs');
+  const bodyEl = $('rx-list-body');
+  if (!modal || !tabsEl || !bodyEl) return;
+
+  const jid = state.currentJid;
+  const msgId = String(m.id);
+  const gen = ++rxModalState.gen;
+  rxModalState = { jid, msgId, data: null, tab: 'all', gen };
+
+  // Render quick preview tabs from bubble summary while fetching full reactor identities
+  const previewSorted = [...(m.reactions || [])].sort((a, b) => (b.count || 0) - (a.count || 0));
+  const previewTotal = previewSorted.reduce((s, x) => s + (Number(x.count) || 0), 0);
+  renderReactionTabs(tabsEl, previewTotal, previewSorted);
+  bodyEl.textContent = '';
+  bodyEl.appendChild(el('div', 'rx-list-loading', 'Loading reactions…'));
+  modal.hidden = false;
+
+  try {
+    const res = await api(`/api/reactions?jid=${encodeURIComponent(jid)}&msgId=${encodeURIComponent(msgId)}`);
+    if (gen !== rxModalState.gen || modal.hidden) return;
+    rxModalState.data = res;
+    if (!res.total) {
+      closeReactionsPopup();
+      return;
+    }
+    renderReactionsPopupContent();
+  } catch (err) {
+    if (gen !== rxModalState.gen || modal.hidden) return;
+    bodyEl.textContent = '';
+    bodyEl.appendChild(el('div', 'rx-list-loading', err?.message || 'Could not load reactions'));
+  }
+}
+
+function renderReactionTabs(tabsEl, total, counts) {
+  tabsEl.textContent = '';
+  const allBtn = el('button', 'rx-tab' + (rxModalState.tab === 'all' ? ' active' : ''));
+  allBtn.type = 'button';
+  allBtn.setAttribute('role', 'tab');
+  allBtn.setAttribute('aria-selected', rxModalState.tab === 'all' ? 'true' : 'false');
+  allBtn.append(el('span', '', 'All'), el('span', 'rx-tab-n', String(total)));
+  allBtn.addEventListener('click', () => {
+    rxModalState.tab = 'all';
+    if (rxModalState.data) renderReactionsPopupContent();
+  });
+  tabsEl.appendChild(allBtn);
+
+  for (const c of (counts || [])) {
+    const active = rxModalState.tab === c.emoji;
+    const btn = el('button', 'rx-tab' + (active ? ' active' : ''));
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.append(el('span', 'rx-tab-em', c.emoji), el('span', 'rx-tab-n', String(c.count)));
+    btn.addEventListener('click', () => {
+      rxModalState.tab = c.emoji;
+      if (rxModalState.data) renderReactionsPopupContent();
+    });
+    tabsEl.appendChild(btn);
+  }
+}
+
+function renderReactionsPopupContent() {
+  const tabsEl = $('rx-list-tabs');
+  const bodyEl = $('rx-list-body');
+  const d = rxModalState.data;
+  if (!tabsEl || !bodyEl || !d) return;
+
+  // Reset tab to 'all' if filtered emoji disappeared
+  if (rxModalState.tab !== 'all' && !(d.counts || []).some((c) => c.emoji === rxModalState.tab)) {
+    rxModalState.tab = 'all';
+  }
+  renderReactionTabs(tabsEl, d.total, d.counts);
+
+  const list = rxModalState.tab === 'all'
+    ? (d.reactors || [])
+    : (d.reactors || []).filter((r) => r.emoji === rxModalState.tab);
+
+  bodyEl.textContent = '';
+  if (!list.length) {
+    bodyEl.appendChild(el('div', 'rx-list-loading', 'No reactions'));
+    return;
+  }
+
+  for (const r of list) {
+    const row = el('button', 'rx-list-row' + (r.fromMe ? ' is-me' : ''));
+    row.type = 'button';
+
+    const av = createAvatar(r.jid || (r.fromMe ? 'me' : 'user'), r.name || 'User', 'sm');
+    if (r.hasStatus) av.classList.add('has-status');
+    row.appendChild(av);
+
+    const col = el('div', 'rx-list-col');
+    const title = r.fromMe ? 'You' : (r.isPush && r.name && !r.name.startsWith('~') && !r.name.startsWith('+') ? `~ ${r.name}` : (r.name || 'Participant'));
+    col.appendChild(el('div', 'rx-list-name', title));
+    if (r.fromMe) {
+      col.appendChild(el('div', 'rx-list-sub', 'Tap to remove'));
+    } else if (r.phone) {
+      col.appendChild(el('div', 'rx-list-sub', r.phone));
+    }
+    row.appendChild(col);
+
+    row.appendChild(el('span', 'rx-list-emoji', r.emoji));
+
+    if (r.fromMe) {
+      row.addEventListener('click', async () => {
+        row.disabled = true;
+        try {
+          await postJson('/api/react', { jid: rxModalState.jid, msgId: rxModalState.msgId, emoji: '' });
+          loadMessages(true);
+          // Refresh popup or close if no reactions remain
+          const updated = await api(`/api/reactions?jid=${encodeURIComponent(rxModalState.jid)}&msgId=${encodeURIComponent(rxModalState.msgId)}`);
+          if (!updated.total) {
+            closeReactionsPopup();
+          } else {
+            rxModalState.data = updated;
+            renderReactionsPopupContent();
+          }
+        } catch (err) {
+          row.disabled = false;
+          toast(err?.message || 'Could not remove reaction');
+        }
+      });
+    } else if (r.jid && r.jid !== 'unknown' && !r.jid.endsWith('@g.us') && r.jid !== state.currentJid) {
+      row.addEventListener('click', () => {
+        closeReactionsPopup();
+        callbacks.onOpenChat?.(r.jid, r.name || r.phone, false);
+      });
+    }
+    bodyEl.appendChild(row);
+  }
 }
 
 /* ── Media, Lightbox & Custom Voice Note Player ─────────────────────────── */

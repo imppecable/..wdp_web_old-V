@@ -1617,29 +1617,229 @@
 .poll-opt span { position: relative; z-index: 1; }
 .poll-meta { font-size: 0.72rem; color: var(--text-secondary); }
 
-/* Reactions overlapping bottom edge like official WhatsApp */
+/* Reactions: single unified capsule overlapping bottom edge like official WhatsApp */
+.msg-row.has-reactions {
+  margin-bottom: 18px;
+}
+
 .rx-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 4px;
+  position: absolute;
+  bottom: -15px;
+  left: 10px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  pointer-events: auto;
+}
+
+.msg-row.me .rx-row {
+  left: auto;
+  right: 10px;
 }
 
 .rx-pill {
-  height: 22px;
+  height: 24px;
+  min-width: 28px;
   padding: 0 7px;
-  border-radius: 12px;
+  border-radius: 999px;
   background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  font-size: 0.75rem;
+  border: 1px solid var(--border-strong);
+  font-size: 0.84rem;
+  line-height: 1;
+  color: var(--text-primary);
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  box-shadow: var(--shadow-bubble);
+  justify-content: center;
+  gap: 4px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.14s ease;
 }
 
-.rx-pill.by-me {
-  border-color: var(--accent);
+.rx-pill:hover {
+  background: var(--bg-hover);
+  transform: scale(1.04);
+}
+
+.rx-emojis {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.rx-em {
+  display: inline-block;
+  line-height: 1;
+}
+
+.rx-total {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding-right: 1px;
+}
+
+/* ── Reactions Breakdown Popup (WhatsApp list of people who reacted) ────── */
+.rx-list-card {
+  max-width: 390px;
+  width: 92%;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: min(72vh, 480px);
+}
+
+.rx-sheet-handle {
+  display: none;
+}
+
+.rx-list-head {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  padding: 4px 8px 0 12px;
+  gap: 6px;
+  flex: none;
+}
+
+.rx-list-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.rx-list-tabs::-webkit-scrollbar { display: none; }
+
+.rx-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 12px 9px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  border-bottom: 2.5px solid transparent;
+  white-space: nowrap;
+  flex: none;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+
+.rx-tab:hover {
+  color: var(--text-primary);
+}
+
+.rx-tab.active {
+  color: var(--accent-text);
+  border-bottom-color: var(--accent);
+}
+
+.rx-tab-em {
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.rx-tab-n {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.rx-list-close {
+  flex: none;
+  margin-bottom: 4px;
+}
+
+.rx-list-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 0 10px;
+}
+
+.rx-list-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 18px;
+  text-align: left;
+  color: var(--text-primary);
+  transition: background 0.14s ease;
+}
+
+.rx-list-row:hover {
+  background: var(--bg-hover);
+}
+
+.rx-list-row:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.rx-list-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rx-list-name {
+  font-size: 0.93rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rx-list-sub {
+  font-size: 0.77rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rx-list-emoji {
+  font-size: 1.25rem;
+  line-height: 1;
+  flex: none;
+}
+
+.rx-list-loading {
+  padding: 26px 18px;
+  text-align: center;
+  font-size: 0.86rem;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 768px) {
+  .rx-list-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .rx-list-card {
+    width: 100%;
+    max-width: 100%;
+    border-radius: 18px 18px 0 0;
+    max-height: 68vh;
+    padding-bottom: var(--safe-bottom, 0px);
+  }
+
+  .rx-sheet-handle {
+    display: block;
+    width: 38px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border-strong);
+    margin: 10px auto 4px;
+  }
 }
 
 /* Desktop subtle hover menu trigger (zero layout movement) */

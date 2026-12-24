@@ -2390,6 +2390,34 @@ test('Test 21: Pinned HistorySync msg.pinInChat + newest-first backfill, quoted 
         assert.equal(starredList.items.length, 1);
         assert.equal(starredList.items[0].id, 'PIN_TARGET_HS');
 
+        // 4b. Unified reactions & GET /api/reactions breakdown popup (group phone-echo + LID reactor + Tap to remove)
+        ctx.handle.handleReactions([
+            {
+                key: { id: 'PIN_TARGET_HS', remoteJid: GROUP_1, fromMe: false },
+                reaction: { text: '💙', key: { id: 'RX_1', remoteJid: GROUP_1, fromMe: false, participant: BSHOP_LID } },
+            },
+            {
+                key: { id: 'PIN_TARGET_HS', remoteJid: GROUP_1, fromMe: false },
+                reaction: { text: '😂', key: { id: 'RX_2', remoteJid: GROUP_1, fromMe: true, participant: ME_PN } },
+            },
+        ]);
+        const rxInfo = await ctx.get(`/api/reactions?jid=${encodeURIComponent(GROUP_1)}&msgId=PIN_TARGET_HS`);
+        assert.equal(rxInfo.ok, true);
+        assert.equal(rxInfo.total, 2, 'two distinct reactors combined cleanly');
+        assert.equal(rxInfo.counts.length, 2);
+        assert.equal(rxInfo.reactors[0].fromMe, true, 'You sorts first in reactions popup');
+        assert.equal(rxInfo.reactors[0].name, 'You');
+        assert.equal(rxInfo.reactors[0].emoji, '😂');
+        assert.equal(rxInfo.reactors[1].name, 'Bshop', 'LID reactor resolves to saved contact name');
+        assert.equal(rxInfo.reactors[1].emoji, '💙');
+        // Tap to remove own reaction leaves only Bshop's 💙
+        const rmRx = await ctx.post('/api/react', { jid: GROUP_1, msgId: 'PIN_TARGET_HS', emoji: '' });
+        assert.equal(rmRx.status, 200);
+        const rxAfterRm = await ctx.get(`/api/reactions?jid=${encodeURIComponent(GROUP_1)}&msgId=PIN_TARGET_HS`);
+        assert.equal(rxAfterRm.total, 1);
+        assert.equal(rxAfterRm.reactors[0].name, 'Bshop');
+        assert.equal(rxAfterRm.reactors[0].emoji, '💙');
+
         // 5. Favorites flag persists & appears on GET /api/chats
         const favRes = await ctx.post('/api/chat/action', { jid: GROUP_1, action: 'favorite' });
         assert.equal(favRes.status, 200);
