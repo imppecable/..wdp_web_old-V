@@ -659,7 +659,16 @@ function renderInfoBody() {
 
   const avWrap = el('div', 'ci-hero-avatar');
   const av = createAvatar(d.jid, d.name, 'xl');
+  if (!d.isGroup && !d.isChannel && d.hasStatus) {
+    av.classList.add('has-status');
+    if (d.statusViewed) av.classList.add('status-viewed');
+    av.title = `View ${d.name || d.jid}'s status`;
+  }
   av.addEventListener('click', () => {
+    if (!d.isGroup && !d.isChannel && d.hasStatus) {
+      callbacks.onOpenStatus?.({ sender: d.jid, name: d.name });
+      return;
+    }
     const img = av.querySelector('img');
     if (img && img.src && img.complete && img.naturalWidth > 0) {
       callbacks.onOpenLightbox?.('image', img.src, d.name);
@@ -920,7 +929,15 @@ function renderMembersList(container, d, allMembers) {
     row.tabIndex = 0;
 
     const av = createAvatar(m.jid, m.name, 'sm');
-    if (m.hasStatus) av.classList.add('has-status');
+    if (m.hasStatus) {
+      av.classList.add('has-status');
+      if (m.statusViewed) av.classList.add('status-viewed');
+      av.title = `View ${m.name}'s status`;
+      av.addEventListener('click', (e) => {
+        e.stopPropagation();
+        callbacks.onOpenStatus?.({ sender: m.jid, name: m.name });
+      });
+    }
     row.appendChild(av);
 
     const info = el('div', 'ci-member-info');

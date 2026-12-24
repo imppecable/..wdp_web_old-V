@@ -2221,21 +2221,141 @@ function attachChatUI(app, deps) {
         channelMeta.set(jid, entry);
         return entry;
     }
-    const statusNameFor = (sender, pushName) =>
-        chatStore.phonebookName(sender) || pushName || String(sender || '').split('@')[0];
+    const statusNameFor = (sender, pushName) => {
+        const canon = canonicalChat(sender);
+        return chatDisplayName(canon, null) ||
+            chatStore.phonebookName(canon) ||
+            chatStore.phonebookName(sender) ||
+            cleanDisplayName(pushName || '') ||
+            String(canon || sender || '').split('@')[0];
+    };
+
+    function argbToHex(val) {
+        const n = Number(val);
+        if (!Number.isFinite(n) || n === 0) return null;
+        const u = (n >>> 0);
+        if (((u >>> 24) & 0xff) === 0) return null;
+        return '#' + (u & 0xffffff).toString(16).padStart(6, '0');
+    }
+
+    function relatedStatusJids(sender, sinceTs) {
+        const raw = String(sender || '').trim();
+        const set = new Set();
+        const add = (j) => {
+            if (!j) return;
+            const s = String(j);
+            set.add(s);
+            const stripped = stripDeviceJid(s);
+            if (stripped) set.add(stripped);
+        };
+        add(raw);
+        const canon = canonicalChat(raw);
+        add(canon);
+        for (const r of getJidMap().related(raw)) add(r);
+        if (canon && canon !== raw) {
+            for (const r of getJidMap().related(canon)) add(r);
+        }
+        // Also catch device-suffixed or newly-linked posters already stored in webchat_messages.
+        try {
+            const since = sinceTs != null ? sinceTs : (Date.now() - STATUS_WINDOW_MS);
+            for (const sp of (chatStore.statusPosters?.(since) || [])) {
+                const spCanon = canonicalChat(sp.sender);
+                if ((canon && spCanon === canon) || set.has(sp.sender) || set.has(stripDeviceJid(sp.sender))) {
+                    add(sp.sender);
+                }
+            }
+        } catch (_) {}
+        return Array.from(set);
+    }
+
+    function maxStatusReadTs(jids) {
+        let best = 0;
+        for (const j of jids) {
+            const r = chatStore.getRead('status:' + j) || 0;
+            if (r > best) best = r;
+        }
+        return best;
+    }
+
+    function buildActiveStatusMap(sinceTs) {
+        const since = sinceTs != null ? sinceTs : (Date.now() - STATUS_WINDOW_MS);
+        const byCanon = new Map();
+        try {
+            for (const p of (chatStore.statusPosters?.(since) || [])) {
+                const canon = canonicalChat(p.sender) || p.sender;
+                if (!canon) continue;
+                let entry = byCanon.get(canon);
+                if (!entry) {
+                    entry = {
+                        sender: canon,
+                        count: 0,
+                        lastTs: 0,
+                        pushName: '',
+                        senders: new Set([canon]),
+                    };
+                    byCanon.set(canon, entry);
+                }
+                entry.count += Number(p.count) || 0;
+                if ((p.lastTs || 0) >= entry.lastTs) {
+                    entry.lastTs = p.lastTs || entry.lastTs;
+                    if (p.pushName) entry.pushName = p.pushName;
+                } else if (!entry.pushName && p.pushName) {
+                    entry.pushName = p.pushName;
+                }
+                entry.senders.add(p.sender);
+                for (const r of getJidMap().related(p.sender)) entry.senders.add(r);
+                for (const r of getJidMap().related(canon)) entry.senders.add(r);
+            }
+            for (const entry of byCanon.values()) {
+                const allJids = Array.from(entry.senders);
+                const readTs = maxStatusReadTs(allJids);
+                entry.readTs = readTs;
+                entry.unread = chatStore.countStatusesSince(allJids, Math.max(readTs, since));
+            }
+        } catch (_) {}
+        return byCanon;
+    }
+
+    function hydrateStatusItem(item) {
+        const id = String(item?.id || '');
+        const raw = (id && store?.messages?.get('status@broadcast')?.get(id)) ||
+            (id && chatStore.getRaw?.('status@broadcast', id)) ||
+            null;
+        const out = {
+            id,
+            text: item.text || '',
+            ts: item.ts,
+        };
+        if (raw?.message) {
+            const inner = unwrapMessage(raw.message);
+            const media = extractMedia(inner);
+            if (media) {
+                out.media = { kind: media.kind, mime: media.mime };
+                out.text = media.caption || '';
+            }
+            const bgColor = argbToHex(
+                inner?.extendedTextMessage?.backgroundArgb ??
+                inner?.audioMessage?.backgroundArgb
+            );
+            if (bgColor) out.bgColor = bgColor;
+            const textColor = argbToHex(inner?.extendedTextMessage?.textArgb);
+            if (textColor) out.textColor = textColor;
+        }
+        return out;
+    }
 
     app.get('/api/updates', requireAuth, async (req, res) => {
         const since = Date.now() - STATUS_WINDOW_MS;
-        const statuses = chatStore.statusPosters(since).map((p) => {
-            const read = chatStore.getRead('status:' + p.sender);
-            return {
+        const statusMap = buildActiveStatusMap(since);
+        const statuses = Array.from(statusMap.values())
+            .sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0))
+            .map((p) => ({
                 sender: p.sender,
                 name: statusNameFor(p.sender, p.pushName),
                 count: p.count,
                 lastTs: p.lastTs,
-                unread: chatStore.countStatusesSince(p.sender, Math.max(read, since)),
-            };
-        });
+                unread: p.unread,
+            }));
         const channels = await Promise.all(chatStore.channelList(100).map(async (c) => {
             const last = chatStore.pageBefore([c.jid], Number.MAX_SAFE_INTEGER, 1)[0];
             const meta = await loadChannelMeta(c.jid);
@@ -2253,11 +2373,18 @@ function attachChatUI(app, deps) {
     app.get('/api/updates/status', requireAuth, (req, res) => {
         const sender = String(req.query.sender || '');
         if (!JID_RE.test(sender)) return res.status(400).json({ ok: false, error: 'invalid sender' });
-        const items = chatStore.statusItems(sender, Date.now() - STATUS_WINDOW_MS);
+        const since = Date.now() - STATUS_WINDOW_MS;
+        const related = relatedStatusJids(sender, since);
+        const canon = canonicalChat(sender) || sender;
+        const rawItems = chatStore.statusItems(related, since);
+        const readTs = maxStatusReadTs(related);
+        const firstUnread = rawItems.findIndex((i) => (i.ts || 0) > Math.max(readTs, since));
         res.json({
-            ok: true, sender,
-            name: statusNameFor(sender, items[items.length - 1]?.pushName),
-            items: items.map((i) => ({ id: i.id, text: i.text, ts: i.ts })),
+            ok: true,
+            sender: canon,
+            name: statusNameFor(canon, rawItems[rawItems.length - 1]?.pushName),
+            firstUnreadIndex: firstUnread >= 0 ? firstUnread : 0,
+            items: rawItems.map(hydrateStatusItem),
         });
     });
 
@@ -2267,17 +2394,25 @@ function attachChatUI(app, deps) {
             return res.status(400).json({ ok: false, error: 'invalid sender' });
         }
         const since = Date.now() - STATUS_WINDOW_MS;
-        const items = chatStore.statusItems(sender, Math.max(chatStore.getRead('status:' + sender), since));
-        chatStore.setRead('status:' + sender, Date.now());
+        const related = relatedStatusJids(sender, since);
+        const canon = canonicalChat(sender) || sender;
+        const readBefore = maxStatusReadTs(related);
+        const items = chatStore.statusItems(related, Math.max(readBefore, since));
+        const nowTs = Date.now();
+        for (const j of related) {
+            chatStore.setRead('status:' + j, nowTs);
+        }
         try {
             const sock = getSock();
             if (sock && items.length && typeof sock.readMessages === 'function') {
                 // WhatsApp shows the poster that they were viewed, as WhatsApp Web does.
                 await sock.readMessages(items.slice(-50).map((i) => ({
-                    remoteJid: 'status@broadcast', id: i.id, participant: sender, fromMe: false,
+                    remoteJid: 'status@broadcast', id: i.id, participant: i.sender || sender, fromMe: false,
                 })));
             }
         } catch (_) {}
+        emitEvent('updates', { sender: canon });
+        emitEvent('chats', { statusViewed: canon });
         res.json({ ok: true, viewed: items.length });
     });
 
@@ -2521,13 +2656,7 @@ function attachChatUI(app, deps) {
                 if (isMuted) existing.muted = true;
             }
         }
-        const activeStatusSet = new Set();
-        try {
-            for (const sp of (chatStore.statusPosters?.(Date.now() - 24 * 60 * 60 * 1000) || [])) {
-                const sc = canonicalChat(sp.sender);
-                if (sc) activeStatusSet.add(sc);
-            }
-        } catch (_) {}
+        const activeStatusMap = buildActiveStatusMap(Date.now() - STATUS_WINDOW_MS);
         const chats = Array.from(merged.values()).map((c) => {
             const manual = chatStore.getFlag(c.jid, 'manual_unread');
             const syncedUnread = syncedUnreadByCanon.get(c.jid) || 0;
@@ -2574,7 +2703,9 @@ function attachChatUI(app, deps) {
             const lastSender = (c.isGroup && !lastFromMe && !isReactionPreview && !isBlocked && !isSuspended)
                 ? (c.lastSender || null)
                 : null;
-            const hasStatus = !c.isGroup && !isBlocked && activeStatusSet.has(c.jid);
+            const statusEntry = (!c.isGroup && !isBlocked) ? activeStatusMap.get(c.jid) : null;
+            const hasStatus = !!statusEntry;
+            const statusViewed = hasStatus && statusEntry.unread === 0;
             return {
                 jid: c.jid,
                 isGroup: c.isGroup,
@@ -2591,6 +2722,7 @@ function attachChatUI(app, deps) {
                 isBusiness,
                 suspended: isSuspended,
                 hasStatus,
+                statusViewed,
                 unreadMentions: totalUnread > 0 ? (c.unreadMentions || 0) : 0,
                 count: c.count,
                 muted: c.muted,
@@ -3549,13 +3681,7 @@ function attachChatUI(app, deps) {
             const mine = myDigits();
             const myJid = myPnJid() || myLidJid() || '';
 
-            const activeStatusSet = new Set();
-            try {
-                for (const sp of (chatStore.statusPosters?.(Date.now() - 24 * 60 * 60 * 1000) || [])) {
-                    const sc = canonicalChat(sp.sender);
-                    if (sc) activeStatusSet.add(sc);
-                }
-            } catch (_) {}
+            const activeStatusMap = buildActiveStatusMap(Date.now() - STATUS_WINDOW_MS);
 
             // Collect raw reaction buckets across related chat aliases (and fallback to in-memory msg.reactions).
             let rawList = [];
@@ -3603,13 +3729,16 @@ function attachChatUI(app, deps) {
                     let isPush = false;
                     let phone = '';
                     let hasStatus = false;
+                    let statusViewed = false;
                     if (!fromMe) {
                         if (resolvedJid && resolvedJid !== 'unknown' && !resolvedJid.endsWith('@g.us')) {
                             const info = resolveGroupSenderInfo(resolvedJid, '');
                             name = info.name || formatPhonePretty(digits(resolvedJid)) || resolvedJid.split('@')[0];
                             isPush = !!info.isPush;
                             phone = info.phonePretty || (resolvedJid.endsWith('@s.whatsapp.net') ? formatPhonePretty(digits(resolvedJid)) : '');
-                            hasStatus = activeStatusSet.has(canonicalChat(resolvedJid));
+                            const st = activeStatusMap.get(canonicalChat(resolvedJid));
+                            hasStatus = !!st;
+                            statusViewed = hasStatus && st.unread === 0;
                         } else {
                             name = 'Participant';
                         }
@@ -3623,6 +3752,7 @@ function attachChatUI(app, deps) {
                         isPush,
                         phone: (!fromMe && phone && phone !== name) ? phone : '',
                         hasStatus,
+                        statusViewed,
                     });
 
                     const cur = emojiMap.get(emoji) || { emoji, count: 0, byMe: false };
@@ -4275,13 +4405,8 @@ function attachChatUI(app, deps) {
             const mediaSummary = collectChatMediaSummary(jids, 60);
             const starred = chatStore.listStarred?.(jids, 100) || [];
 
-            const activeStatusSet = new Set();
-            try {
-                for (const sp of (chatStore.statusPosters?.(Date.now() - 24 * 60 * 60 * 1000) || [])) {
-                    const sc = canonicalChat(sp.sender);
-                    if (sc) activeStatusSet.add(sc);
-                }
-            } catch (_) {}
+            const activeStatusMap = buildActiveStatusMap(Date.now() - STATUS_WINDOW_MS);
+            const selfStatus = (!isGroup && !isChannel && !blocked) ? activeStatusMap.get(canon) : null;
 
             const base = {
                 ok: true,
@@ -4298,6 +4423,8 @@ function attachChatUI(app, deps) {
                 blocked,
                 isBusiness,
                 suspended,
+                hasStatus: !!selfStatus,
+                statusViewed: !!selfStatus && selfStatus.unread === 0,
                 mediaCount: mediaSummary.totalCount,
                 mediaPreview: mediaSummary.media.slice(0, 6),
                 docsCount: mediaSummary.docs.length,
@@ -4338,7 +4465,9 @@ function attachChatUI(app, deps) {
                         ? { name: 'You', isSaved: true, isPush: false, phonePretty: '' }
                         : resolveGroupSenderInfo(pn || rawId, '');
                     const phonePretty = (!me && pn) ? formatPhonePretty(digits(pn)) : (info.phonePretty || '');
-                    const hasStatus = !me && activeStatusSet.has(canonicalChat(chatJid));
+                    const memberStatus = !me ? activeStatusMap.get(canonicalChat(chatJid)) : null;
+                    const hasStatus = !!memberStatus;
+                    const statusViewed = hasStatus && memberStatus.unread === 0;
                     const cachedAbout = aboutCache.get(canonicalChat(chatJid))?.about || '';
                     members.push({
                         jid: chatJid,
@@ -4351,6 +4480,7 @@ function attachChatUI(app, deps) {
                         memberLabel,
                         about: cachedAbout,
                         hasStatus,
+                        statusViewed,
                     });
                 }
 
@@ -5368,7 +5498,7 @@ function attachChatUI(app, deps) {
             // Drop silent control/key/pin/history frames before indexing so they
             // never turn into "· Unsupported message ·" ghost bubbles.
             if (isSilentRow(msg)) return;
-            if (msg?.key?.remoteJid === 'status@broadcast' && msg.key.id && extractMedia(inner)) {
+            if (msg?.key?.remoteJid === 'status@broadcast' && msg.key.id && (extractMedia(inner) || inner?.extendedTextMessage?.backgroundArgb)) {
                 chatStore.saveRaw('status@broadcast', msg.key.id, msgTs(msg), msg);
             }
             // Index under the canonical chat so search + phonebook see one chat.

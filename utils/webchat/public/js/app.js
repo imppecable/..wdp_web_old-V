@@ -51,6 +51,23 @@ async function loadStatus() {
   } catch (_) {}
 }
 
+function syncHeadStatusRing() {
+  const av = $('head-avatar')?.querySelector('.avatar');
+  if (!av || !state.currentJid) return;
+  const chatSummary = state.chats.find((c) => c.jid === state.currentJid);
+  const hasStatus = !state.currentIsGroup && !!chatSummary?.hasStatus;
+  const viewed = hasStatus && !!chatSummary?.statusViewed;
+  av.classList.toggle('has-status', hasStatus);
+  av.classList.toggle('status-viewed', viewed);
+  if (hasStatus) {
+    av.title = `View ${state.currentName}'s status`;
+    av.setAttribute('aria-label', `View ${state.currentName}'s status`);
+  } else {
+    av.removeAttribute('title');
+    av.removeAttribute('aria-label');
+  }
+}
+
 /* ── Open / Close Conversation ──────────────────────────────────────────── */
 function openChat(jid, name, isGroup, jumpMsgId = null) {
   if (!jid) return;
@@ -104,7 +121,16 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
 
   const avWrap = $('head-avatar');
   avWrap.textContent = '';
-  avWrap.appendChild(createAvatar(jid, state.currentName, 'sm'));
+  const headAv = createAvatar(jid, state.currentName, 'sm');
+  headAv.addEventListener('click', (ev) => {
+    const summary = state.chats.find((c) => c.jid === state.currentJid);
+    if (!state.currentIsGroup && summary?.hasStatus) {
+      ev.stopPropagation();
+      openStatusViewer({ sender: state.currentJid, name: state.currentName });
+    }
+  });
+  avWrap.appendChild(headAv);
+  syncHeadStatusRing();
 
   renderPresence();
   updateComposerState();
@@ -296,6 +322,7 @@ if (window.visualViewport) {
 initChatList({
   onOpenChat: openChat,
   onOpenStatus: openStatusViewer,
+  onChatsUpdated: syncHeadStatusRing,
 });
 
 initMessages({
@@ -318,10 +345,12 @@ initComposer({
 initModals({
   onOpenChat: openChat,
   onStatusPosted: () => { loadUpdates(); loadChats(); },
+  onStatusViewed: () => { loadUpdates(); loadChats(true); },
 });
 
 initChatInfo({
   onOpenChat: openChat,
+  onOpenStatus: openStatusViewer,
   onCloseChat: () => closeChat(false),
   onOpenSearch: openInChatSearch,
   onToggleSelectMode: setSelectMode,

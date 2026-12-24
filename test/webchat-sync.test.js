@@ -2789,6 +2789,123 @@ test('Raw CB:receipt handler (type=inactive, multi-child batched <list><item/>, 
     }
 });
 
+test('Status viewer API merges LID/PN/device posters, hydrates media & colored text, and updates statusViewed rings', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-status-viewer-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const HOPE_PN = '2348011122233@s.whatsapp.net';
+    const HOPE_LID = '1555000111222@lid';
+    const HOPE_DEV_PN = '2348011122233:14@s.whatsapp.net';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const readCalls = [];
+
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' },
+        authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' } } },
+        async readMessages(keys) { readCalls.push(keys); },
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    try {
+        // Link Hope's LID <-> PN via lid-mapping.update and save her contact name + DM chat row
+        ctx.handle.handleLidMapping({ lid: HOPE_LID, pn: HOPE_PN });
+        ctx.handle.handleContacts([{ id: HOPE_PN, lid: HOPE_LID, name: 'Hope' }], 'sync');
+        ctx.handle.logMessage({
+            key: { id: 'DM_HOPE_1', remoteJid: HOPE_PN, fromMe: false },
+            message: { conversation: 'Hey!' },
+            messageTimestamp: nowSec - 600,
+            pushName: 'Hope',
+        });
+
+        // 1. Captionless photo status posted under LID (must hydrate media & NOT leak "[Photo]" into caption)
+        const stPhoto = {
+            key: { id: 'ST_PHOTO_1', remoteJid: 'status@broadcast', participant: HOPE_LID, fromMe: false },
+            message: { imageMessage: { mimetype: 'image/jpeg', url: 'https://example.test/p.enc' } },
+            messageTimestamp: nowSec - 300,
+            pushName: 'Hope',
+        };
+        // 2. Video status with caption posted under LID
+        const stVideo = {
+            key: { id: 'ST_VIDEO_2', remoteJid: 'status@broadcast', participant: HOPE_LID, fromMe: false },
+            message: { videoMessage: { mimetype: 'video/mp4', caption: 'Weekend vibes', url: 'https://example.test/v.enc' } },
+            messageTimestamp: nowSec - 200,
+            pushName: 'Hope',
+        };
+        // 3. Colored text status posted under device-suffixed PN
+        const stText = {
+            key: { id: 'ST_TEXT_3', remoteJid: 'status@broadcast', participant: HOPE_DEV_PN, fromMe: false },
+            message: {
+                extendedTextMessage: {
+                    text: 'Grateful always!',
+                    backgroundArgb: 0xFF2B6CB0,
+                    textArgb: 0xFFFFFFFF,
+                },
+            },
+            messageTimestamp: nowSec - 100,
+            pushName: 'Hope',
+        };
+        ctx.handle.logMessage(stPhoto);
+        ctx.handle.logMessage(stVideo);
+        ctx.handle.logMessage(stText);
+
+        // Chat list ring shows active unviewed status on canonical PN chat
+        const chatsBefore = await ctx.get('/api/chats');
+        const hopeChatBefore = chatsBefore.chats.find((c) => c.jid === HOPE_PN);
+        assert.equal(hopeChatBefore?.hasStatus, true, 'chat row shows status ring');
+        assert.equal(hopeChatBefore?.statusViewed, false, 'status ring starts unviewed');
+
+        // /api/updates merges LID + device-PN into ONE canonical poster entry
+        const updBefore = await ctx.get('/api/updates');
+        const hopePosters = updBefore.statuses.filter((s) => s.sender === HOPE_PN || s.sender === HOPE_LID || s.sender === HOPE_DEV_PN);
+        assert.equal(hopePosters.length, 1, 'LID + PN status posters merge into a single entry');
+        assert.equal(hopePosters[0].sender, HOPE_PN);
+        assert.equal(hopePosters[0].name, 'Hope');
+        assert.equal(hopePosters[0].count, 3);
+        assert.equal(hopePosters[0].unread, 3);
+
+        // Querying /api/updates/status by canonical PN (as the Chats list ring does!) finds all 3 items with hydrated media/bgColor
+        const stRes = await ctx.get(`/api/updates/status?sender=${encodeURIComponent(HOPE_PN)}`);
+        assert.equal(stRes.ok, true);
+        assert.equal(stRes.sender, HOPE_PN);
+        assert.equal(stRes.name, 'Hope');
+        assert.equal(stRes.firstUnreadIndex, 0);
+        assert.equal(stRes.items.length, 3);
+
+        assert.equal(stRes.items[0].id, 'ST_PHOTO_1');
+        assert.deepStrictEqual(stRes.items[0].media, { kind: 'image', mime: 'image/jpeg' });
+        assert.equal(stRes.items[0].text, '', 'captionless photo status does not show [Photo] placeholder');
+
+        assert.equal(stRes.items[1].id, 'ST_VIDEO_2');
+        assert.deepStrictEqual(stRes.items[1].media, { kind: 'video', mime: 'video/mp4' });
+        assert.equal(stRes.items[1].text, 'Weekend vibes');
+
+        assert.equal(stRes.items[2].id, 'ST_TEXT_3');
+        assert.equal(stRes.items[2].media, undefined);
+        assert.equal(stRes.items[2].text, 'Grateful always!');
+        assert.equal(stRes.items[2].bgColor, '#2b6cb0');
+        assert.equal(stRes.items[2].textColor, '#ffffff');
+
+        // Viewing via canonical PN sends exact stored participant JIDs (LID & device-PN) to WhatsApp
+        const viewedRes = await ctx.post('/api/updates/viewed', { sender: HOPE_PN });
+        assert.equal(viewedRes.status, 200);
+        assert.equal(viewedRes.json.viewed, 3);
+        const flatKeys = readCalls.flat();
+        assert.equal(flatKeys.find((k) => k.id === 'ST_PHOTO_1')?.participant, HOPE_LID);
+        assert.equal(flatKeys.find((k) => k.id === 'ST_VIDEO_2')?.participant, HOPE_LID);
+        assert.equal(flatKeys.find((k) => k.id === 'ST_TEXT_3')?.participant, HOPE_DEV_PN);
+
+        // After viewing: unread drops to 0 and chat-list ring transitions to statusViewed=true
+        const updAfter = await ctx.get('/api/updates');
+        assert.equal(updAfter.statuses.find((s) => s.sender === HOPE_PN)?.unread, 0);
+        const chatsAfter = await ctx.get('/api/chats');
+        const hopeChatAfter = chatsAfter.chats.find((c) => c.jid === HOPE_PN);
+        assert.equal(hopeChatAfter?.hasStatus, true);
+        assert.equal(hopeChatAfter?.statusViewed, true, 'chat row ring turns viewed after watching statuses');
+    } finally {
+        await ctx.cleanup(true);
+    }
+});
+
 
 
 

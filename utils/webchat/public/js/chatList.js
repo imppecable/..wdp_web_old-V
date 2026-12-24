@@ -8,6 +8,7 @@ import { state } from './state.js';
 let callbacks = {
   onOpenChat: () => {},
   onOpenStatus: () => {},
+  onChatsUpdated: () => {},
 };
 
 export function initChatList(cbs) {
@@ -66,6 +67,18 @@ function buildChatRow(c) {
     wrap, item, av, nameEl, timeEl, tickEl, senderEl, mediaEl, previewEl,
     muteEl, pinEl, mentionEl, unreadEl, leftAct, rightAct, data: c,
   };
+
+  av.addEventListener('click', (ev) => {
+    const cur = entry.data;
+    if (!cur?.hasStatus) return;
+    if (wrap.classList.contains('open-left') || wrap.classList.contains('open-right')) {
+      ev.stopPropagation();
+      closeSwipe(wrap);
+      return;
+    }
+    ev.stopPropagation();
+    callbacks.onOpenStatus({ sender: cur.jid, name: cur.name || cur.number });
+  });
 
   item.addEventListener('click', () => {
     if (wrap.classList.contains('open-left') || wrap.classList.contains('open-right')) {
@@ -178,6 +191,16 @@ function patchChatRow(entry, c) {
   const displayName = hasVisibleName ? rawName : (c.number || c.jid.split('@')[0]);
   updateAvatar(entry.av, c.jid, displayName);
   entry.av.classList.toggle('has-status', !!c.hasStatus);
+  entry.av.classList.toggle('status-viewed', !!(c.hasStatus && c.statusViewed));
+  if (c.hasStatus) {
+    entry.av.setAttribute('role', 'button');
+    entry.av.setAttribute('aria-label', `View ${displayName}'s status`);
+    entry.av.title = `View ${displayName}'s status`;
+  } else {
+    entry.av.removeAttribute('role');
+    entry.av.removeAttribute('aria-label');
+    entry.av.removeAttribute('title');
+  }
   if (entry.nameEl.textContent !== displayName) entry.nameEl.textContent = displayName;
 
   const tStr = fmtChatTime(c.lastTs);
@@ -520,6 +543,7 @@ export function renderChats() {
   for (const jid of rowCache.keys()) {
     if (!validJids.has(jid)) rowCache.delete(jid);
   }
+  callbacks.onChatsUpdated?.();
 }
 
 function reconcileChildren(container, desired) {

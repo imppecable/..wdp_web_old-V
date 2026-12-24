@@ -1179,7 +1179,16 @@ function renderReactionsPopupContent() {
     row.type = 'button';
 
     const av = createAvatar(r.jid || (r.fromMe ? 'me' : 'user'), r.name || 'User', 'sm');
-    if (r.hasStatus) av.classList.add('has-status');
+    if (r.hasStatus && !r.fromMe && r.jid) {
+      av.classList.add('has-status');
+      if (r.statusViewed) av.classList.add('status-viewed');
+      av.title = `View ${r.name || 'User'}'s status`;
+      av.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        closeReactionsPopup();
+        callbacks.onOpenStatus?.({ sender: r.jid, name: r.name });
+      });
+    }
     row.appendChild(av);
 
     const col = el('div', 'rx-list-col');
@@ -1378,10 +1387,13 @@ function renderStatusMentionCard(m) {
     const posterJid = sm.posterJid || m.avatarJid || m.sender;
     const posters = state.updates?.statuses || [];
     const match = posterJid
-      ? posters.find((p) => p.jid === posterJid || (p.items || []).some((it) => sm.statusId && it.id === sm.statusId))
+      ? posters.find((p) => p.sender === posterJid || p.jid === posterJid)
       : null;
     if (match) {
       callbacks.onOpenStatus(match);
+    } else if (posterJid) {
+      const cleanLabel = String(sm.posterLabel || '').replace(/'s status$/i, '').trim();
+      callbacks.onOpenStatus({ sender: posterJid, name: cleanLabel || m.pushName || '' });
     } else {
       toast('Status is no longer available (24h expired)');
     }

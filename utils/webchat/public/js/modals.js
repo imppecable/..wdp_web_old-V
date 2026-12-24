@@ -2,11 +2,12 @@
 
 import { api, postJson } from './api.js';
 import { $, el, fmtTime, fmtLastSeen, createAvatar, toast } from './dom.js';
-import { state, MEDIA_LABELS } from './state.js';
+import { state, MEDIA_LABELS, isTouchDevice } from './state.js';
 
 let callbacks = {
   onOpenChat: () => {},
   onStatusPosted: () => {},
+  onStatusViewed: () => {},
 };
 
 export function initModals(cbs) {
@@ -213,23 +214,50 @@ let svItems = [];
 let svIdx = 0;
 let svTimer = null;
 let svSender = null;
+let svDidView = false;
+
+function svAvatarFallbackDataUri(name) {
+  const letters = String(name || '?').trim().replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="#2a3942"/><text x="32" y="39" text-anchor="middle" fill="#e9edef" font-family="system-ui,sans-serif" font-size="24" font-weight="600">${letters}</text></svg>`;
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
 
 function bindStatusViewer() {
   $('sv-close')?.addEventListener('click', closeStatusViewer);
   document.querySelector('.sv-prev')?.addEventListener('click', () => stepStatus(-1));
   document.querySelector('.sv-next')?.addEventListener('click', () => stepStatus(1));
+  document.addEventListener('keydown', (ev) => {
+    const viewer = $('status-viewer');
+    if (!viewer || viewer.hidden) return;
+    if (ev.key === 'Escape') { ev.preventDefault(); closeStatusViewer(); }
+    else if (ev.key === 'ArrowRight' || ev.key === ' ') { ev.preventDefault(); stepStatus(1); }
+    else if (ev.key === 'ArrowLeft') { ev.preventDefault(); stepStatus(-1); }
+  });
 }
 
 export async function openStatusViewer(poster) {
+  const rawSender = poster?.sender || poster?.jid || '';
+  if (!rawSender) { toast('No active status items'); return; }
   try {
-    const r = await api(`/api/updates/status?sender=${encodeURIComponent(poster.sender)}`);
+    const r = await api(`/api/updates/status?sender=${encodeURIComponent(rawSender)}`);
     svItems = r.items || [];
     if (!svItems.length) { toast('No active status items'); return; }
-    svSender = poster.sender;
-    svIdx = 0;
-    $('sv-name').textContent = poster.name || poster.sender.split('@')[0];
-    $('sv-avatar').src = `/api/avatar?jid=${encodeURIComponent(poster.sender)}`;
+    svSender = r.sender || rawSender;
+    svDidView = false;
+    const startIdx = Number(r.firstUnreadIndex);
+    svIdx = (Number.isInteger(startIdx) && startIdx >= 0 && startIdx < svItems.length) ? startIdx : 0;
+    const displayName = poster?.name || r.name || svSender.split('@')[0];
+    $('sv-name').textContent = displayName;
+    const avImg = $('sv-avatar');
+    if (avImg) {
+      const fallback = svAvatarFallbackDataUri(displayName);
+      avImg.onerror = () => { avImg.onerror = null; avImg.src = fallback; };
+      avImg.src = `/api/avatar?jid=${encodeURIComponent(svSender)}`;
+    }
     $('status-viewer').hidden = false;
+    if (isTouchDevice() && history.state?.status !== svSender) {
+      try { history.pushState({ status: svSender }, ''); } catch (_) {}
+    }
     showStatusSlide();
   } catch (err) {
     toast(err.message || 'Could not load status');
@@ -243,13 +271,26 @@ function showStatusSlide() {
 
   const prog = $('sv-progress');
   prog.textContent = '';
-  const ms = item.media?.kind === 'video' ? 15000 : 6000;
+  const defaultMs = item.media?.kind === 'video' ? 15000 : (item.media?.kind === 'audio' ? 30000 : 6000);
+  let activeSeg = null;
   svItems.forEach((_, i) => {
     const seg = el('div', 'sv-seg' + (i < svIdx ? ' done' : i === svIdx ? ' active' : ''));
-    seg.style.setProperty('--sv-ms', ms + 'ms');
+    seg.style.setProperty('--sv-ms', defaultMs + 'ms');
     seg.appendChild(document.createElement('i'));
+    if (i === svIdx) activeSeg = seg;
     prog.appendChild(seg);
   });
+
+  const scheduleAdvance = (ms) => {
+    clearTimeout(svTimer);
+    if (activeSeg) {
+      activeSeg.classList.remove('active');
+      void activeSeg.offsetWidth;
+      activeSeg.style.setProperty('--sv-ms', ms + 'ms');
+      activeSeg.classList.add('active');
+    }
+    svTimer = setTimeout(() => stepStatus(1), ms);
+  };
 
   $('sv-time').textContent = item.ts ? fmtLastSeen(item.ts) : '';
   const stage = $('sv-content');
@@ -257,27 +298,76 @@ function showStatusSlide() {
   const cap = $('sv-caption');
   cap.textContent = '';
 
+  const showUnavailable = () => {
+    stage.textContent = '';
+    const box = el('div', 'sv-text', item.text || 'Media unavailable');
+    if (item.bgColor) box.style.background = item.bgColor;
+    stage.appendChild(box);
+  };
+
   if (item.media) {
     const src = `/api/media?jid=status%40broadcast&id=${encodeURIComponent(item.id)}`;
     if (item.media.kind === 'video') {
       const v = document.createElement('video');
-      v.src = src; v.autoplay = true; v.playsInline = true; v.controls = false;
+      v.src = src;
+      v.autoplay = true;
+      v.playsInline = true;
+      v.controls = false;
+      v.onloadedmetadata = () => {
+        if (Number.isFinite(v.duration) && v.duration > 0) {
+          const durMs = Math.min(Math.max(Math.ceil(v.duration * 1000) + 400, 3000), 65000);
+          scheduleAdvance(durMs);
+        }
+      };
       v.onended = () => stepStatus(1);
+      v.onerror = showUnavailable;
       stage.appendChild(v);
+      const p = v.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          v.muted = true;
+          v.controls = true;
+          v.play().catch(() => {});
+        });
+      }
+    } else if (item.media.kind === 'audio') {
+      const card = el('div', 'sv-audio-card');
+      if (item.bgColor) card.style.background = item.bgColor;
+      const badge = el('div', 'sv-audio-label', 'Voice status');
+      const a = document.createElement('audio');
+      a.src = src;
+      a.controls = true;
+      a.autoplay = true;
+      a.onloadedmetadata = () => {
+        if (Number.isFinite(a.duration) && a.duration > 0) {
+          const durMs = Math.min(Math.max(Math.ceil(a.duration * 1000) + 500, 4000), 65000);
+          scheduleAdvance(durMs);
+        }
+      };
+      a.onended = () => stepStatus(1);
+      a.onerror = showUnavailable;
+      card.append(badge, a);
+      stage.appendChild(card);
     } else {
       const img = document.createElement('img');
-      img.src = src; img.alt = 'Status';
+      img.src = src;
+      img.alt = 'Status';
+      img.onerror = showUnavailable;
       stage.appendChild(img);
     }
     cap.textContent = item.text || '';
   } else {
-    stage.appendChild(el('div', 'sv-text', item.text || ''));
+    const box = el('div', 'sv-text', item.text || '');
+    if (item.bgColor) box.style.background = item.bgColor;
+    if (item.textColor) box.style.color = item.textColor;
+    stage.appendChild(box);
   }
 
   if (svSender) {
+    svDidView = true;
     postJson('/api/updates/viewed', { sender: svSender, id: item.id, ts: item.ts }).catch(() => {});
   }
-  svTimer = setTimeout(() => stepStatus(1), ms);
+  svTimer = setTimeout(() => stepStatus(1), defaultMs);
 }
 
 function stepStatus(delta) {
@@ -289,8 +379,15 @@ function stepStatus(delta) {
 
 export function closeStatusViewer() {
   clearTimeout(svTimer);
-  $('status-viewer').hidden = true;
-  $('sv-content').textContent = '';
+  const viewer = $('status-viewer');
+  const wasOpen = viewer && !viewer.hidden;
+  if (viewer) viewer.hidden = true;
+  const stage = $('sv-content');
+  if (stage) stage.textContent = '';
+  if (wasOpen && svDidView) {
+    svDidView = false;
+    callbacks.onStatusViewed?.();
+  }
 }
 
 /* ── Status Camera / Gallery / Photo Editor / Share ─────────────────────── */

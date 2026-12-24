@@ -427,21 +427,30 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }));
     }
 
-    // One poster's statuses, oldest first.
-    function statusItems(sender, sinceTs) {
+    // One poster's statuses, oldest first. Accepts a single JID or an array of related JIDs (LID <-> PN).
+    function statusItems(senderOrList, sinceTs) {
+        const list = (Array.isArray(senderOrList) ? senderOrList : [senderOrList])
+            .map((s) => String(s || '')).filter(Boolean);
+        if (!list.length) return [];
+        const placeholders = list.map(() => '?').join(',');
         return db.prepare(
-            `SELECT msg_id, text, ts, push_name FROM webchat_messages
-              WHERE chat_jid = 'status@broadcast' AND sender = ? AND from_me = 0 AND deleted = 0 AND ts > ?
-              ORDER BY ts ASC LIMIT 100`
-        ).all(String(sender), Number(sinceTs) || 0).map((r) => ({
-            id: r.msg_id, text: r.text || '', ts: r.ts, pushName: r.push_name || '',
+            `SELECT msg_id, sender, text, ts, push_name FROM webchat_messages
+              WHERE chat_jid = 'status@broadcast' AND sender IN (${placeholders}) AND from_me = 0 AND deleted = 0 AND ts > ?
+              ORDER BY ts ASC, msg_id ASC LIMIT 100`
+        ).all(...list, Number(sinceTs) || 0).map((r) => ({
+            id: r.msg_id, sender: r.sender || list[0], text: r.text || '', ts: r.ts, pushName: r.push_name || '',
         }));
     }
 
-    function countStatusesSince(sender, sinceTs) {
+    function countStatusesSince(senderOrList, sinceTs) {
+        const list = (Array.isArray(senderOrList) ? senderOrList : [senderOrList])
+            .map((s) => String(s || '')).filter(Boolean);
+        if (!list.length) return 0;
+        const placeholders = list.map(() => '?').join(',');
         const row = db.prepare(
-            "SELECT COUNT(*) AS n FROM webchat_messages WHERE chat_jid = 'status@broadcast' AND sender = ? AND from_me = 0 AND deleted = 0 AND ts > ?"
-        ).get(String(sender), Number(sinceTs) || 0);
+            `SELECT COUNT(*) AS n FROM webchat_messages
+              WHERE chat_jid = 'status@broadcast' AND sender IN (${placeholders}) AND from_me = 0 AND deleted = 0 AND ts > ?`
+        ).get(...list, Number(sinceTs) || 0);
         return row ? row.n : 0;
     }
 

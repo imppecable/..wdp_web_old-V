@@ -173,7 +173,20 @@
 }
 
 .avatar.has-status {
+  cursor: pointer;
   box-shadow: 0 0 0 2px var(--bg-sidebar), 0 0 0 4.2px var(--accent);
+}
+
+.avatar.has-status.status-viewed {
+  box-shadow: 0 0 0 2px var(--bg-sidebar), 0 0 0 4.2px var(--text-muted, #667781);
+}
+
+#chat-head .avatar.has-status {
+  box-shadow: 0 0 0 2px var(--bg-header), 0 0 0 4px var(--accent);
+}
+
+#chat-head .avatar.has-status.status-viewed {
+  box-shadow: 0 0 0 2px var(--bg-header), 0 0 0 4px var(--text-muted, #667781);
 }
 
 /* ── Chat List Rows (72px fixed height — zero CLS) ──────────────────────── */
@@ -2375,7 +2388,10 @@
 #sv-stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 #sv-content { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
 #sv-content img, #sv-content video { width: 100%; height: 100%; object-fit: contain; }
-.sv-text { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; padding: 28px; font-size: 1.45rem; text-align: center; white-space: pre-wrap; background: linear-gradient(135deg, #005c4b, #111b21); }
+.sv-text { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; padding: 28px; font-size: 1.45rem; text-align: center; white-space: pre-wrap; word-break: break-word; background: linear-gradient(135deg, #005c4b, #111b21); }
+.sv-audio-card { position: relative; z-index: 4; width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; padding: 28px; background: linear-gradient(135deg, #0b3b36, #111b21); }
+.sv-audio-label { font-size: 1.05rem; font-weight: 600; color: rgba(255, 255, 255, 0.92); letter-spacing: 0.02em; }
+.sv-audio-card audio { width: min(320px, 86vw); }
 #sv-caption { position: relative; z-index: 3; padding: 14px 18px 26px; text-align: center; font-size: 0.96rem; background: linear-gradient(transparent, rgba(0, 0, 0, 0.8)); }
 #sv-caption:empty { display: none; }
 .sv-tap { position: absolute; top: 110px; bottom: 90px; width: 40%; z-index: 2; }
