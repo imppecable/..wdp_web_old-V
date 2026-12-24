@@ -2063,6 +2063,10 @@ async function connectSocketOnce(generation, opts = {}) {
             if (sock !== global.currentSock) return
             try { webChatHandle?.handleGroups?.(list, 'groups.update') } catch (_) {}
         })
+        sock.ev.on('group.member-tag.update', (update) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleMemberTagUpdate?.(update) } catch (_) {}
+        })
         sock.ev.on('creds.update', (creds) => {
             if (sock !== global.currentSock) return
             if (creds?.me) {

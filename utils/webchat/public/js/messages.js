@@ -254,6 +254,7 @@ function rowSignature(m, cont) {
   const isJoinReqSys = !!(m.system && /requested to join\.$/i.test(String(m.text || '').trim()));
   return JSON.stringify([
     m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts, m.pushName || '',
+    m.memberLabel || '', m.avatarJid || '', m.mentionMap || null,
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
     m.media?.kind || '', m.media?.size || 0,
@@ -457,7 +458,11 @@ function buildMessageRow(m, cont) {
     return sysRow;
   }
 
-  const row = el('div', `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}`);
+  const showGroupAvatar = !m.fromMe && state.currentIsGroup && !!m.sender;
+  const row = el(
+    'div',
+    `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}${showGroupAvatar ? ' has-group-av' : ''}`
+  );
   if (m.id) row.dataset.msgId = m.id;
 
   const isStandaloneSticker = !!(
@@ -480,10 +485,18 @@ function buildMessageRow(m, cont) {
     bubble.appendChild(fwdEl);
   }
 
-  if (!m.fromMe && state.currentIsGroup && m.sender && !cont) {
-    const senderEl = el('div', 'msg-sender', m.pushName || m.sender.split('@')[0]);
-    senderEl.style.color = senderColor(m.sender);
-    bubble.appendChild(senderEl);
+  if (showGroupAvatar && !cont) {
+    const color = senderColor(m.avatarJid || m.sender);
+    const senderRow = el('div', 'msg-sender-row');
+    const senderEl = el('span', 'msg-sender', m.pushName || m.sender.split('@')[0]);
+    senderEl.style.color = color;
+    senderRow.appendChild(senderEl);
+    if (m.memberLabel) {
+      const tagEl = el('span', 'msg-member-tag', m.memberLabel);
+      tagEl.style.setProperty('--tag-color', color);
+      senderRow.appendChild(tagEl);
+    }
+    bubble.appendChild(senderRow);
   }
 
   if (m.quoted) {
@@ -512,10 +525,26 @@ function buildMessageRow(m, cont) {
   } else if (m.media && m.media.kind === 'audio' && !m.deleted) {
     bubble.appendChild(renderVoicePlayer(m));
   } else if (m.media && !m.deleted) {
-    bubble.appendChild(renderMedia(m));
-    if (m.text) bubble.appendChild(renderBodyText(m.text));
+    if (isStandaloneSticker && !m.pending) {
+      const stStage = el('div', 'sticker-stage');
+      stStage.appendChild(renderMedia(m));
+      const fwdBtn = el('button', 'sticker-fwd-btn');
+      fwdBtn.type = 'button';
+      fwdBtn.title = 'Forward sticker';
+      fwdBtn.setAttribute('aria-label', 'Forward sticker');
+      fwdBtn.innerHTML = iconHtml('forward');
+      fwdBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        callbacks.onForward(m);
+      });
+      stStage.appendChild(fwdBtn);
+      bubble.appendChild(stStage);
+    } else {
+      bubble.appendChild(renderMedia(m));
+    }
+    if (m.text) bubble.appendChild(renderBodyText(m.text, m.mentionMap));
   } else {
-    bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || '')));
+    bubble.appendChild(renderBodyText(m.deleted ? 'This message was deleted' : (m.text || ''), m.deleted ? null : m.mentionMap));
   }
 
   if (m.reactions && m.reactions.length && !m.deleted) {
@@ -551,6 +580,17 @@ function buildMessageRow(m, cont) {
   }
 
   attachLongPress(row, bubble, m);
+  if (showGroupAvatar) {
+    if (!cont) {
+      const av = createAvatar(m.avatarJid || m.sender, m.pushName || m.sender.split('@')[0], 'xxs');
+      av.classList.add('msg-group-av');
+      row.appendChild(av);
+    } else {
+      const spacer = el('div', 'msg-av-spacer');
+      spacer.setAttribute('aria-hidden', 'true');
+      row.appendChild(spacer);
+    }
+  }
   row.appendChild(bubble);
   return row;
 }
@@ -580,7 +620,7 @@ function trimUrlTrailing(rawUrl) {
   return { url, trail };
 }
 
-function appendInlineFormatted(parent, text, depth = 0) {
+function appendInlineFormatted(parent, text, mentionMap = null, depth = 0) {
   if (!text) return;
   if (depth > 3) {
     parent.appendChild(document.createTextNode(text));
@@ -608,18 +648,21 @@ function appendInlineFormatted(parent, text, depth = 0) {
     } else if (match[2] != null) {
       parent.appendChild(el('code', 'wa-code', match[2]));
     } else if (match[3]) {
-      parent.appendChild(el('span', 'mention', match[3]));
+      const d = match[3].slice(1);
+      const info = mentionMap && mentionMap[d];
+      const label = info?.name ? `@${info.name}` : match[3];
+      parent.appendChild(el('span', info?.isMe ? 'mention mention-me' : 'mention', label));
     } else if (match[5] != null) {
       const strong = document.createElement('strong');
-      appendInlineFormatted(strong, match[5], depth + 1);
+      appendInlineFormatted(strong, match[5], mentionMap, depth + 1);
       parent.appendChild(strong);
     } else if (match[6] != null) {
       const em = document.createElement('em');
-      appendInlineFormatted(em, match[6], depth + 1);
+      appendInlineFormatted(em, match[6], mentionMap, depth + 1);
       parent.appendChild(em);
     } else if (match[7] != null) {
       const del = document.createElement('del');
-      appendInlineFormatted(del, match[7], depth + 1);
+      appendInlineFormatted(del, match[7], mentionMap, depth + 1);
       parent.appendChild(del);
     }
     lastIdx = re.lastIndex;
@@ -629,7 +672,7 @@ function appendInlineFormatted(parent, text, depth = 0) {
   }
 }
 
-function appendTextBlock(parent, blockText) {
+function appendTextBlock(parent, blockText, mentionMap = null) {
   const lines = blockText.split('\n');
   let i = 0;
   let needBreak = false;
@@ -643,7 +686,7 @@ function appendTextBlock(parent, blockText) {
       const qEl = el('div', 'wa-quote');
       quoteLines.forEach((ql, idx) => {
         if (idx > 0) qEl.appendChild(document.createElement('br'));
-        appendInlineFormatted(qEl, ql);
+        appendInlineFormatted(qEl, ql, mentionMap);
       });
       parent.appendChild(qEl);
       needBreak = false;
@@ -655,13 +698,13 @@ function appendTextBlock(parent, blockText) {
       }
       const joined = normalLines.join('\n');
       if (needBreak) parent.appendChild(document.createTextNode('\n'));
-      appendInlineFormatted(parent, joined);
+      appendInlineFormatted(parent, joined, mentionMap);
       needBreak = true;
     }
   }
 }
 
-function renderBodyText(text) {
+function renderBodyText(text, mentionMap = null) {
   const wrap = el('div', 'msg-body');
   const s = String(text || '');
   if (!s) return wrap;
@@ -670,14 +713,14 @@ function renderBodyText(text) {
   let m;
   while ((m = codeBlockRe.exec(s)) !== null) {
     if (m.index > lastIdx) {
-      appendTextBlock(wrap, s.slice(lastIdx, m.index));
+      appendTextBlock(wrap, s.slice(lastIdx, m.index), mentionMap);
     }
     const codeText = m[1].replace(/^\n/, '').replace(/\n$/, '');
     wrap.appendChild(el('pre', 'wa-codeblock', codeText));
     lastIdx = codeBlockRe.lastIndex;
   }
   if (lastIdx < s.length) {
-    appendTextBlock(wrap, s.slice(lastIdx));
+    appendTextBlock(wrap, s.slice(lastIdx), mentionMap);
   }
   return wrap;
 }

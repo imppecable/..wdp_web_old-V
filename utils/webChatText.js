@@ -135,6 +135,7 @@ function unwrapMessage(m) {
     let inner = m || {};
     for (let i = 0; i < 6 && inner; i++) {
         const next =
+            inner.deviceSentMessage?.message ||
             inner.ephemeralMessage?.message ||
             inner.viewOnceMessage?.message ||
             inner.viewOnceMessageV2?.message ||
@@ -142,9 +143,16 @@ function unwrapMessage(m) {
             inner.documentWithCaptionMessage?.message ||
             inner.editedMessage?.message ||
             inner.lottieStickerMessage?.message ||
+            inner.audioStickerMessage?.message ||
             inner.botForwardedMessage?.message ||
             inner.botInvokeMessage?.message ||
             inner.associatedChildMessage?.message ||
+            inner.groupMentionedMessage?.message ||
+            inner.limitSharingMessage?.message ||
+            inner.questionMessage?.message ||
+            inner.questionReplyMessage?.message ||
+            inner.pollCreationMessageV4?.message ||
+            inner.commentMessage?.message ||
             inner.groupStatusMessage?.message ||
             inner.groupStatusMessageV2?.message;
         if (!next) break;
@@ -461,8 +469,8 @@ function boldItalic(text) {
     });
 }
 
-// Protocol types arrive as numbers (0, 14) or as enum names ("REVOKE", "MESSAGE_EDIT").
-const PROTO_TYPE_NAMES = { REVOKE: 0, MESSAGE_EDIT: 14 };
+// Protocol types arrive as numbers (0, 14, 30) or as enum names ("REVOKE", "MESSAGE_EDIT", "GROUP_MEMBER_LABEL_CHANGE").
+const PROTO_TYPE_NAMES = { REVOKE: 0, MESSAGE_EDIT: 14, GROUP_MEMBER_LABEL_CHANGE: 30 };
 function protoTypeOf(proto) {
     const t = proto?.type;
     if (typeof t === 'number') return t;
@@ -557,8 +565,55 @@ function messageText(msg, opts) {
         const txt = lm.description || lm.title || '';
         if (String(txt).trim()) return String(txt).trim();
     }
-    if (inner.callLogMessage) {
-        const c = inner.callLogMessage;
+    if (inner.buttonsResponseMessage) {
+        const txt = inner.buttonsResponseMessage.selectedDisplayText || inner.buttonsResponseMessage.selectedButtonId || '';
+        if (String(txt).trim()) return String(txt).trim();
+    }
+    if (inner.listResponseMessage) {
+        const txt = inner.listResponseMessage.title || inner.listResponseMessage.description || '';
+        if (String(txt).trim()) return String(txt).trim();
+    }
+    if (inner.templateButtonReplyMessage) {
+        const txt = inner.templateButtonReplyMessage.selectedDisplayText || '';
+        if (String(txt).trim()) return String(txt).trim();
+    }
+    if (inner.interactiveResponseMessage) {
+        const txt = inner.interactiveResponseMessage.body?.text || '';
+        if (String(txt).trim()) return String(txt).trim();
+    }
+    if (inner.groupInviteMessage) {
+        const gn = cleanDisplayName(inner.groupInviteMessage.groupName || '');
+        return gn ? `🔗 Group invite: ${gn}` : '🔗 Group invite';
+    }
+    if (inner.stickerPackMessage) {
+        const sn = cleanDisplayName(inner.stickerPackMessage.name || '');
+        return sn ? `🩹 Sticker pack: ${sn}` : '🩹 Sticker pack';
+    }
+    if (inner.productMessage) {
+        const pn = cleanDisplayName(inner.productMessage.product?.title || '');
+        return pn ? `🛍️ ${pn}` : '🛍️ Product';
+    }
+    if (inner.orderMessage) {
+        const on = cleanDisplayName(inner.orderMessage.orderTitle || inner.orderMessage.message || '');
+        return on ? `🛍️ ${on}` : '🛍️ Order';
+    }
+    if (inner.pollCreationMessageV5) return '📊 Poll';
+    if (inner.pollResultSnapshotMessage || inner.pollResultSnapshotMessageV3) {
+        const snap = inner.pollResultSnapshotMessage || inner.pollResultSnapshotMessageV3;
+        const pn = cleanDisplayName(snap.name || '');
+        return pn ? `📊 Poll results: ${pn}` : '📊 Poll results';
+    }
+    if (inner.scheduledCallCreationMessage) {
+        const ct = cleanDisplayName(inner.scheduledCallCreationMessage.title || '');
+        return ct ? `📞 Scheduled call: ${ct}` : '📞 Scheduled call';
+    }
+    if (inner.newsletterAdminInviteMessage || inner.newsletterFollowerInviteMessageV2) {
+        const ni = inner.newsletterAdminInviteMessage || inner.newsletterFollowerInviteMessageV2;
+        const nn = cleanDisplayName(ni.newsletterName || '');
+        return nn ? `📢 Channel invite: ${nn}` : '📢 Channel invite';
+    }
+    if (inner.callLogMessage || inner.callLogMesssage) {
+        const c = inner.callLogMessage || inner.callLogMesssage;
         return `📞 Missed ${c.isVideo ? 'video' : 'voice'} call`;
     }
     if (inner.protocolMessage) {
@@ -570,6 +625,7 @@ function messageText(msg, opts) {
     }
     if (secretEditOf(inner)) return NOTICE_TEXT.edited;
     if (msg.messageStubType != null) return formatStubText(msg, opts?.resolveName);
+    if (isSilentRow(msg)) return '';
     return '· Unsupported message ·';
 }
 
@@ -780,11 +836,49 @@ function noticeOf(inner, outerKey) {
     };
 }
 
-// Protocol rows (deletes, edits, and other device-to-device messages) are never shown
-// in the chat. The target message carries the deleted / edited state instead.
+// Group member label/tag attached to contextInfo (e.g. "JuneX" pill next to sender name).
+function memberLabelOf(inner) {
+    const ctx = firstContext(inner);
+    const raw = ctx?.memberLabel?.label;
+    if (typeof raw !== 'string') return null;
+    const clean = cleanDisplayName(raw).slice(0, 30);
+    return clean || null;
+}
+
+// Non-chat control/key/metadata frames that never render as visible bubbles on WhatsApp.
+// Note: senderKeyDistributionMessage & messageContextInfo frequently ride alongside a real
+// message (e.g. conversation), so a row is only silent when EVERY present key is silent.
+const SILENT_ONLY_KEYS = new Set([
+    'senderKeyDistributionMessage',
+    'fastRatchetKeySenderKeyDistributionMessage',
+    'messageContextInfo',
+    'protocolMessage',
+    'keepInChatMessage',
+    'pinInChatMessage',
+    'encReactionMessage',
+    'encEventResponseMessage',
+    'encCommentMessage',
+    'stickerSyncRmrMessage',
+    'placeholderMessage',
+    'messageHistoryBundle',
+    'messageHistoryNotice',
+    'statusNotificationMessage',
+    'pollUpdateMessage',
+    'reactionMessage',
+    'call',
+    'bcallMessage',
+    'requestPhoneNumberMessage',
+]);
+
+// Protocol rows (deletes, edits, key distributions, pin/keep control frames, and other
+// device-to-device messages) are never shown as chat bubbles.
 function isSilentRow(m) {
-    const inner = unwrapMessage(m?.message || {});
-    return !!(inner.protocolMessage || findSecretEnc(inner));
+    if (!m || !m.message || typeof m.message !== 'object') return false;
+    const inner = unwrapMessage(m.message);
+    if (inner.protocolMessage || findSecretEnc(inner)) return true;
+    const keys = Object.keys(inner).filter((k) => inner[k] != null);
+    if (!keys.length) return m.messageStubType == null && !isViewOnceMsg(m);
+    return keys.every((k) => SILENT_ONLY_KEYS.has(k));
 }
 
 // Slim DTO sent to the browser. Media messages carry a descriptor so the page
@@ -800,11 +894,13 @@ function slimMessage(m, meta, meJids, opts) {
     const system = !!(meta?.system || isSystemStub(m));
     const channel = forwardedNewsletterOf(inner) || meta?.channel || null;
     const forwarded = isForwardedMsg(inner) || !!meta?.forwarded || !!channel;
+    const memberLabel = memberLabelOf(inner) || meta?.memberLabel || null;
     return {
         id: m?.key?.id || '',
         fromMe: !!m?.key?.fromMe,
         sender: m?.key?.participant || m?.key?.remoteJid || '',
         pushName: m?.pushName || '',
+        memberLabel,
         text: meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m, opts))),
         ts: msgTs(m) || null,
         media: exposeMedia ? {
@@ -864,6 +960,7 @@ module.exports = {
     quotedDescriptor,
     extractMentions,
     forwardedNewsletterOf,
+    memberLabelOf,
     isForwardedMsg,
     pollDto,
     editedTextFromProtocol,

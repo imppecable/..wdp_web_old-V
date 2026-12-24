@@ -50,7 +50,7 @@ const {
     quotedDescriptor, editedTextFromProtocol, digits, protoTypeOf, secretEditOf,
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
-    isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
+    memberLabelOf, isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
 const { proto: waProto } = require('@whiskeysockets/baileys');
@@ -1227,6 +1227,14 @@ function attachChatUI(app, deps) {
                 const lastTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || 0);
                 const muteEnd = c.muteEndTime != null ? toTsMs(c.muteEndTime) : -1;
 
+                // Persist any group member tags/labels embedded on history-synced participants.
+                if (isGroup && Array.isArray(c.participant)) {
+                    for (const p of c.participant) {
+                        const lbl = cleanDisplayName(p?.memberLabel?.label || '');
+                        if (lbl && p?.userJid) recordMemberLabel(canon, p.userJid, lbl);
+                    }
+                }
+
                 // Extract preview, status ticks, media kind, and group sender from inline most-recent message if present.
                 let preview = '';
                 let lastFromMe;
@@ -1234,7 +1242,7 @@ function attachChatUI(app, deps) {
                 let lastMedia;
                 let lastSender;
                 const inlineMsg = c.messages?.[0]?.message || c.messages?.[0];
-                if (inlineMsg && (inlineMsg.message || inlineMsg.messageStubType != null || isViewOnceMsg(inlineMsg))) {
+                if (inlineMsg && !isSilentRow(inlineMsg) && (inlineMsg.message || inlineMsg.messageStubType != null || isViewOnceMsg(inlineMsg))) {
                     preview = String(messageText(inlineMsg, { resolveName: resolveStubActorName }) || '').slice(0, 120);
                     if (inlineMsg.key?.id) lastMsgId = String(inlineMsg.key.id);
                     if ((inlineMsg.message && !inlineMsg.messageStubType) || isViewOnceMsg(inlineMsg)) {
@@ -1278,6 +1286,7 @@ function attachChatUI(app, deps) {
                 if (!m?.key) continue;
                 logMessage(m, { silent: true });
                 syncedMessages++;
+                if (isSilentRow(m)) continue;
                 const rawJid = String(m.key.remoteJid || '');
                 if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@newsletter') || rawJid.endsWith('@broadcast')) continue;
                 const canon = canonicalChat(rawJid);
@@ -2168,6 +2177,8 @@ function attachChatUI(app, deps) {
                 isReactionPreview = false;
             } else if (preview && isSystemNoticeText(preview)) {
                 preview = normalizeStubNoticeText(preview);
+            } else if (preview && preview.includes('@')) {
+                preview = replaceMentionsInText(preview, [], myDigits());
             }
             const safeName = cleanDisplayName(c.name) || c.number || c.jid.split('@')[0];
             const lastSender = (c.isGroup && !lastFromMe && !isReactionPreview && !isBlocked && !isSuspended)
@@ -2261,6 +2272,124 @@ function attachChatUI(app, deps) {
         return { kind: 'media', opened: false, canView: false };
     }
 
+    function myDisplayName() {
+        const sock = getSock();
+        const raw =
+            sock?.user?.name ||
+            sock?.authState?.creds?.me?.name ||
+            lastKnownMe?.name ||
+            '';
+        const cleaned = cleanDisplayName(raw);
+        if (cleaned) return cleaned;
+        const pn = myPnJid();
+        if (pn) {
+            const pb = cleanDisplayName(chatStore.phonebookName?.(pn) || '');
+            if (pb) return pb;
+        }
+        return 'You';
+    }
+
+    function resolveMentionTarget(rawId, mentionJids, mine) {
+        const d = digits(rawId);
+        if (!d) return null;
+        if (mine && mine.has(d)) {
+            return { name: myDisplayName(), jid: myPnJid() || '', isMe: true };
+        }
+        // Prefer exact JID from contextInfo.mentionedJid if one matches these digits.
+        const candidates = [];
+        for (const mj of (Array.isArray(mentionJids) ? mentionJids : [])) {
+            if (digits(mj) === d) candidates.push(String(mj));
+        }
+        candidates.push(`${d}@lid`, `${d}@s.whatsapp.net`);
+        for (const cand of candidates) {
+            const canon = canonicalChat(cand);
+            if (isMetaAiJid(canon)) return { name: 'Meta AI', jid: canon, isMe: false };
+            const entry = chatStore.phonebookEntry?.(canon) || (cand !== canon ? chatStore.phonebookEntry?.(cand) : null);
+            if (entry?.saved && cleanDisplayName(entry.name)) {
+                return { name: cleanDisplayName(entry.name), jid: canon, isMe: false };
+            }
+            const push = cleanDisplayName(
+                entry?.name ||
+                notifyNames.get(canon) ||
+                notifyNames.get(cand) ||
+                chatStore.senderName?.(canon) ||
+                chatStore.senderName?.(cand) ||
+                ''
+            );
+            if (push && !/^\d{6,15}$/.test(push)) {
+                return { name: push, jid: canon, isMe: false };
+            }
+            if (canon.endsWith('@s.whatsapp.net') && canon !== `${d}@lid`) {
+                const pnDigits = digits(canon);
+                if (pnDigits && pnDigits !== d) {
+                    return { name: `+${pnDigits}`, jid: canon, isMe: false };
+                }
+            }
+        }
+        return null;
+    }
+
+    function buildMentionMap(text, mentions, mine) {
+        const s = typeof text === 'string' ? text : '';
+        const list = Array.isArray(mentions) ? mentions : [];
+        if (!s.includes('@') && !list.length) return null;
+        const keys = new Set();
+        const re = /@(\d{6,15})\b/g;
+        let m;
+        while ((m = re.exec(s)) !== null) keys.add(m[1]);
+        for (const mj of list) {
+            const d = digits(mj);
+            if (d) keys.add(d);
+        }
+        if (!keys.size) return null;
+        const out = {};
+        let count = 0;
+        for (const d of keys) {
+            const info = resolveMentionTarget(d, list, mine);
+            if (info?.name) {
+                out[d] = info;
+                count++;
+            }
+        }
+        return count ? out : null;
+    }
+
+    function replaceMentionsInText(text, mentions, mine) {
+        if (typeof text !== 'string' || !text.includes('@')) return text;
+        const map = buildMentionMap(text, mentions, mine);
+        if (!map) return text;
+        return text.replace(/@(\d{6,15})\b/g, (full, d) => (map[d]?.name ? `@${map[d].name}` : full));
+    }
+
+    function recordMemberLabel(groupJid, memberJid, label, altMemberJid) {
+        try {
+            const gCanon = canonicalChat(groupJid);
+            if (!gCanon || !gCanon.endsWith('@g.us') || !memberJid) return;
+            const rawM = String(memberJid).trim();
+            const altM = altMemberJid ? String(altMemberJid).trim() : '';
+            if (rawM && altM) {
+                if (rawM.endsWith('@lid') && altM.endsWith('@s.whatsapp.net')) getJidMap().link(rawM, altM);
+                else if (altM.endsWith('@lid') && rawM.endsWith('@s.whatsapp.net')) getJidMap().link(altM, rawM);
+            }
+            const mCanon = canonicalChat(rawM);
+            const clean = cleanDisplayName(String(label || '')).slice(0, 30);
+            chatStore.setMemberLabel?.(gCanon, mCanon || rawM, clean);
+            if (rawM && rawM !== mCanon) chatStore.setMemberLabel?.(gCanon, rawM, clean);
+            if (altM && altM !== mCanon && altM !== rawM) chatStore.setMemberLabel?.(gCanon, altM, clean);
+        } catch (_) {}
+    }
+
+    function handleMemberTagUpdate(update) {
+        try {
+            const list = Array.isArray(update) ? update : [update];
+            for (const entry of list) {
+                if (!entry?.groupId || !entry?.participant) continue;
+                recordMemberLabel(entry.groupId, entry.participant, entry.label || '', entry.participantAlt || '');
+                emitEvent('message', { jid: canonicalChat(entry.groupId) });
+            }
+        } catch (_) {}
+    }
+
     // A message row rebuilt from SQLite (after a restart, or older history). When the saved
     // message body exists, rebuild the full DTO so media, quotes and polls still show.
     function dbRowToDto(r, meta, mine) {
@@ -2284,15 +2413,18 @@ function attachChatUI(app, deps) {
         const system = !!(meta.system || (!r.fromMe && !vo && isSystemNoticeText(r.text)));
         const text = system && r.text ? normalizeStubNoticeText(r.text) : r.text;
         const channel = meta.channel || null;
+        const hidden = !vo && !meta.poll && text === '· Unsupported message ·';
         return {
             ...r, text, chatJid: undefined, media: null, viewOnce: vo, system,
+            memberLabel: meta.memberLabel || null,
             status: meta.status ?? null,
             // Stored reactions are { emoji, senders }; the page expects { emoji, count, byMe }.
             reactions: (meta.reactions || []).map((x) => ({
                 emoji: x.emoji, count: (x.senders || []).length, byMe: (x.senders || []).includes('me'),
             })),
             quoted: meta.quoted || null, edited: !!meta.edited, deleted: false,
-            mentions: [], forwarded: !!(meta.forwarded || channel), channel, poll: null,
+            mentions: Array.isArray(meta.mentions) ? meta.mentions : [],
+            forwarded: !!(meta.forwarded || channel), channel, poll: null, hidden,
         };
     }
 
@@ -2339,12 +2471,30 @@ function attachChatUI(app, deps) {
     function enrichQuotedNames(dtos, jids, canon, mine) {
         const isGroup = canon.endsWith('@g.us');
         const dmSavedName = !isGroup ? savedContactName(canon) : null;
+        const memberLabels = isGroup ? (chatStore.getMemberLabels?.(canon) || new Map()) : null;
         for (const d of dtos) {
             // Saved address-book contact names always win over raw WhatsApp pushNames
             // on both incoming sender labels and quoted reply cards.
             if (!d.fromMe && !d.system) {
                 const senderSaved = isGroup ? savedContactName(d.sender) : dmSavedName;
                 if (senderSaved) d.pushName = senderSaved;
+                if (isGroup && d.sender) {
+                    const senderCanon = canonicalChat(d.sender);
+                    d.avatarJid = senderCanon || d.sender;
+                    if (!d.memberLabel && memberLabels && memberLabels.size) {
+                        let lbl = memberLabels.get(senderCanon) || memberLabels.get(d.sender) || null;
+                        if (!lbl) {
+                            for (const rj of getJidMap().related(d.sender)) {
+                                if (memberLabels.has(rj)) { lbl = memberLabels.get(rj); break; }
+                            }
+                        }
+                        if (lbl) d.memberLabel = lbl;
+                    }
+                }
+            }
+            if (!d.system && !d.deleted && d.text) {
+                const mm = buildMentionMap(d.text, d.mentions, mine);
+                if (mm) d.mentionMap = mm;
             }
             if (d.quoted) {
                 // Shallow-copy so we never mutate cached meta objects in place.
@@ -2385,6 +2535,9 @@ function attachChatUI(app, deps) {
                         d.quoted.pushName = chatDisplayName(targetJid, null) ||
                             String(d.quoted.sender || canon).split('@')[0];
                     }
+                }
+                if (d.quoted.text && d.quoted.text.includes('@')) {
+                    d.quoted.text = replaceMentionsInText(d.quoted.text, [], mine);
                 }
             }
             if (d.deleted) { d.text = 'This message was deleted'; d.media = null; d.viewOnce = null; d.poll = null; }
@@ -3730,6 +3883,9 @@ function attachChatUI(app, deps) {
                 }]);
                 return;
             }
+            // Drop silent control/key/pin/history frames before indexing so they
+            // never turn into "· Unsupported message ·" ghost bubbles.
+            if (isSilentRow(msg)) return;
             if (msg?.key?.remoteJid === 'status@broadcast' && msg.key.id && extractMedia(inner)) {
                 chatStore.saveRaw('status@broadcast', msg.key.id, msgTs(msg), msg);
             }
@@ -3760,10 +3916,18 @@ function attachChatUI(app, deps) {
                 }
                 const fwdChan = forwardedNewsletterOf(inner);
                 const fwdFlag = isForwardedMsg(inner);
-                if (fwdChan || fwdFlag) {
+                const msgMentions = extractMentions(inner);
+                const mLabel = canon.endsWith('@g.us') ? memberLabelOf(inner) : null;
+                if (mLabel) {
+                    const sJid = msg.key?.fromMe ? (myPnJid() || myLidJid()) : (msg.key?.participant || msg.participant);
+                    if (sJid) recordMemberLabel(canon, sJid, mLabel, msg.key?.participantAlt);
+                }
+                if (fwdChan || fwdFlag || msgMentions.length || mLabel) {
                     const patch = {};
                     if (fwdFlag) patch.forwarded = true;
                     if (fwdChan) patch.channel = fwdChan;
+                    if (msgMentions.length) patch.mentions = msgMentions;
+                    if (mLabel) patch.memberLabel = mLabel;
                     chatStore.setMsgMeta(canon, msgId, patch);
                 }
                 const q = quotedFromContext(inner);
@@ -3991,9 +4155,17 @@ function attachChatUI(app, deps) {
 
     function handleProtocol(inner, msg) {
         const proto = inner.protocolMessage;
+        const type = protoTypeOf(proto);
+        if (type === 30) { // GROUP_MEMBER_LABEL_CHANGE
+            const gJid = msg?.key?.remoteJid;
+            const pJid = msg?.key?.participant || (msg?.key?.fromMe ? (myPnJid() || myLidJid()) : null);
+            if (gJid && pJid) {
+                recordMemberLabel(gJid, pJid, proto?.memberLabel?.label || '', msg?.key?.participantAlt || '');
+            }
+            return;
+        }
         const target = proto?.key;
         if (!target?.id) return;
-        const type = protoTypeOf(proto);
         const chats = addressesOf(target.remoteJid, msg?.key?.remoteJid);
         const id = String(target.id);
         if (type === 0) { // REVOKE — "delete for everyone"
@@ -4102,6 +4274,7 @@ function attachChatUI(app, deps) {
         handleBlocklist,
         handleHistorySync,
         handleHistoryStatus,
+        handleMemberTagUpdate,
         invalidateJoinRequests,
         bootstrapChats,
         onSocketOpen,

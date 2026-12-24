@@ -1604,6 +1604,154 @@ test('Group chat parity: announce subtitle, pending join requests banner/approve
     );
 });
 
+test('Mentions resolution (@LID -> name + isMe pill), silent control frame filtering & group member labels', async (t) => {
+    const { isSilentRow, messageText, unwrapMessage, memberLabelOf } = require('../utils/webChatText');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-mentions-tags-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const GROUP_JID = '120363077788899900@g.us';
+    const ME_LID_DIGITS = '79887280914666';
+    const SUPREMES_PN = '2348099887766@s.whatsapp.net';
+    const SUPREMES_LID = '155511122233344@lid';
+    const ISAAC_PN = '2348055443322@s.whatsapp.net';
+
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: `${ME_LID_DIGITS}:12@lid`, name: 'impeccable✌️😎' },
+        authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', lid: `${ME_LID_DIGITS}:12@lid`, name: 'impeccable✌️😎' } } },
+    };
+
+    const baseSec = Math.floor(Date.now() / 1000) - 300;
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx.cleanup(true));
+
+    ctx.handle.handleLidMapping({ lid: SUPREMES_LID, pn: SUPREMES_PN });
+    ctx.handle.handleContacts([{ id: SUPREMES_PN, name: 'supremes', lid: SUPREMES_LID }], 'sync');
+
+    // Sync group with participant memberLabel ("JuneX"), a silent senderKeyDistributionMessage,
+    // a real piggybacked senderKeyDistributionMessage, and an @mention of our LID + another member's LID
+    ctx.handle.handleHistorySync({
+        syncType: 0,
+        progress: 100,
+        chats: [{
+            id: GROUP_JID,
+            name: 'June Hosting',
+            conversationTimestamp: baseSec + 40,
+            participant: [
+                { userJid: SUPREMES_LID, memberLabel: { label: 'JuneX' } },
+            ],
+        }],
+        contacts: [],
+        messages: [
+            {
+                key: { id: 'SILENT_SKDM', remoteJid: GROUP_JID, participant: ISAAC_PN, fromMe: false },
+                pushName: 'isaac',
+                message: { senderKeyDistributionMessage: { groupId: GROUP_JID }, messageContextInfo: {} },
+                messageTimestamp: baseSec + 10,
+            },
+            {
+                key: { id: 'SILENT_HIST_BUNDLE', remoteJid: GROUP_JID, participant: ISAAC_PN, fromMe: false },
+                pushName: 'isaac',
+                message: { messageHistoryBundle: {} },
+                messageTimestamp: baseSec + 12,
+            },
+            {
+                key: { id: 'SILENT_PIN', remoteJid: GROUP_JID, participant: ISAAC_PN, fromMe: false },
+                pushName: 'isaac',
+                message: { pinInChatMessage: { type: 1 } },
+                messageTimestamp: baseSec + 14,
+            },
+            {
+                key: { id: 'PIGGYBACK_REAL', remoteJid: GROUP_JID, participant: ISAAC_PN, fromMe: false },
+                pushName: 'isaac',
+                message: { senderKeyDistributionMessage: { groupId: GROUP_JID }, conversation: 'Real message with key' },
+                messageTimestamp: baseSec + 20,
+            },
+            {
+                key: { id: 'MENTION_MSG', remoteJid: GROUP_JID, participant: SUPREMES_LID, fromMe: false },
+                pushName: 'supremes',
+                message: {
+                    extendedTextMessage: {
+                        text: `@${ME_LID_DIGITS} whats funny cc @155511122233344`,
+                        contextInfo: {
+                            mentionedJid: [`${ME_LID_DIGITS}@lid`, SUPREMES_LID],
+                        },
+                    },
+                },
+                messageTimestamp: baseSec + 30,
+            },
+            {
+                key: { id: 'QUOTED_MENTION', remoteJid: GROUP_JID, participant: ISAAC_PN, fromMe: false },
+                pushName: 'isaac',
+                message: {
+                    extendedTextMessage: {
+                        text: 'haha',
+                        contextInfo: {
+                            stanzaId: 'MENTION_MSG',
+                            participant: SUPREMES_LID,
+                            quotedMessage: { conversation: `@${ME_LID_DIGITS} whats funny` },
+                        },
+                    },
+                },
+                messageTimestamp: baseSec + 40,
+            },
+        ],
+    });
+
+    // Also test live protocolMessage GROUP_MEMBER_LABEL_CHANGE (type 30) for isaac
+    ctx.handle.logMessage({
+        key: { id: 'TAG_PROTO_1', remoteJid: GROUP_JID, participant: ISAAC_PN, fromMe: false },
+        message: { protocolMessage: { type: 30, memberLabel: { label: 'Mod' } } },
+        messageTimestamp: baseSec + 45,
+    });
+
+    // Verify SQLite read path too (drop in-memory cache)
+    ctx.store.messages.delete(GROUP_JID);
+
+    const msgsRes = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_JID)}`);
+    const ids = msgsRes.messages.map((m) => m.id);
+    assert.ok(!ids.includes('SILENT_SKDM'), 'senderKeyDistributionMessage-only frame is hidden');
+    assert.ok(!ids.includes('SILENT_HIST_BUNDLE'), 'messageHistoryBundle frame is hidden');
+    assert.ok(!ids.includes('SILENT_PIN'), 'pinInChatMessage frame is hidden');
+    assert.ok(!ids.includes('TAG_PROTO_1'), 'member label protocol message is hidden');
+    assert.ok(ids.includes('PIGGYBACK_REAL'), 'real message carrying senderKeyDistributionMessage is preserved');
+
+    const byId = new Map(msgsRes.messages.map((m) => [m.id, m]));
+    const mentionMsg = byId.get('MENTION_MSG');
+    assert.equal(mentionMsg?.memberLabel, 'JuneX', 'member label from historySync attaches to group messages');
+    assert.equal(mentionMsg?.avatarJid, SUPREMES_PN, 'LID group sender canonicalizes avatarJid to PN');
+    assert.deepEqual(mentionMsg?.mentionMap?.[ME_LID_DIGITS], {
+        name: 'impeccable✌️😎',
+        jid: '2348158109977@s.whatsapp.net',
+        isMe: true,
+    });
+    assert.equal(mentionMsg?.mentionMap?.['155511122233344']?.name, 'supremes');
+    assert.equal(mentionMsg?.mentionMap?.['155511122233344']?.isMe, false);
+
+    const quotedMsg = byId.get('QUOTED_MENTION');
+    assert.equal(quotedMsg?.memberLabel, 'Mod', 'GROUP_MEMBER_LABEL_CHANGE protocol updates member label');
+    assert.equal(quotedMsg?.quoted?.text, '@impeccable✌️😎 whats funny', 'quoted mention resolves raw LID to name');
+
+    // Verify chat list preview resolves @LID mentions too
+    ctx.handle.logMessage({
+        key: { id: 'LATEST_MENTION', remoteJid: GROUP_JID, participant: SUPREMES_LID, fromMe: false },
+        pushName: 'supremes',
+        message: { extendedTextMessage: { text: `@${ME_LID_DIGITS} ping`, contextInfo: { mentionedJid: [`${ME_LID_DIGITS}@lid`] } } },
+        messageTimestamp: baseSec + 50,
+    });
+    const chatsRes = await ctx.get('/api/chats');
+    const grp = chatsRes.chats.find((c) => c.jid === GROUP_JID);
+    assert.equal(grp?.preview, '@impeccable✌️😎 ping');
+
+    // Unit checks on silent detection, new unwraps, memberLabelOf & message types
+    assert.equal(isSilentRow({ message: { senderKeyDistributionMessage: {} } }), true);
+    assert.equal(isSilentRow({ message: { senderKeyDistributionMessage: {}, conversation: 'hi' } }), false);
+    assert.equal(messageText({ message: { deviceSentMessage: { message: { conversation: 'from companion' } } } }), 'from companion');
+    assert.equal(messageText({ message: { groupInviteMessage: { groupName: 'Devs' } } }), '🔗 Group invite: Devs');
+    assert.equal(messageText({ message: { stickerPackMessage: { name: 'Pepe Pack' } } }), '🩹 Sticker pack: Pepe Pack');
+    assert.equal(messageText({ message: { callLogMesssage: { isVideo: true } } }), '📞 Missed video call');
+    assert.equal(memberLabelOf(unwrapMessage({ extendedTextMessage: { text: 'yo', contextInfo: { memberLabel: { label: 'JuneX' } } } })), 'JuneX');
+});
+
 
 
 

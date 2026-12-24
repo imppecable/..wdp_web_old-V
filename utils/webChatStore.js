@@ -99,9 +99,18 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             last_sender     TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_webchat_chats_ts ON webchat_chats(last_ts DESC);
+        CREATE TABLE IF NOT EXISTS webchat_member_labels (
+            group_jid  TEXT NOT NULL,
+            member_jid TEXT NOT NULL,
+            label      TEXT NOT NULL,
+            updated_ts INTEGER NOT NULL,
+            PRIMARY KEY (group_jid, member_jid)
+        );
     `);
-    // Reaction rows written by earlier builds show up as "❤️ Reaction" bubbles. Remove them.
+    // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
+    // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
     db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('❤️ Reaction');
+    db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('· Unsupported message ·');
     // Prune blank non-group ghost rows created by stale app-state pin actions (no messages, no timestamp, no preview).
     try {
         db.prepare(
@@ -952,6 +961,38 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             if (count > MAX_ROWS) pruneOverflowStmt.run(MAX_ROWS);
         } catch (_) {}
     }
+    const setMemberLabelStmt = db.prepare(
+        `INSERT INTO webchat_member_labels (group_jid, member_jid, label, updated_ts)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(group_jid, member_jid) DO UPDATE SET label = excluded.label, updated_ts = excluded.updated_ts`
+    );
+    const delMemberLabelStmt = db.prepare(
+        'DELETE FROM webchat_member_labels WHERE group_jid = ? AND member_jid = ?'
+    );
+    const getMemberLabelsStmt = db.prepare(
+        'SELECT member_jid, label FROM webchat_member_labels WHERE group_jid = ?'
+    );
+
+    function setMemberLabel(groupJid, memberJid, label) {
+        if (!groupJid || !memberJid) return;
+        const clean = cleanDisplayName(String(label || '')).slice(0, 30);
+        try {
+            if (!clean) delMemberLabelStmt.run(String(groupJid), String(memberJid));
+            else setMemberLabelStmt.run(String(groupJid), String(memberJid), clean, Date.now());
+        } catch (_) {}
+    }
+
+    function getMemberLabels(groupJid) {
+        const out = new Map();
+        if (!groupJid) return out;
+        try {
+            for (const row of getMemberLabelsStmt.all(String(groupJid))) {
+                if (row?.member_jid && row?.label) out.set(String(row.member_jid), String(row.label));
+            }
+        } catch (_) {}
+        return out;
+    }
+
     setInterval(prune, 6 * 60 * 60 * 1000).unref?.();
 
     function flush() {
@@ -1009,6 +1050,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getFlag,
         clearFlagAll,
         listFlagged,
+        setMemberLabel,
+        getMemberLabels,
         latestKey,
         oldestKey,
         recordCall,
