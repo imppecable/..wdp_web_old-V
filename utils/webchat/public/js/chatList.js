@@ -108,6 +108,9 @@ const MEDIA_ICON_MAP = {
 };
 
 function formatPreviewForRow(c) {
+  if (c.blocked) {
+    return { text: c.preview || (c.isBusiness ? 'You blocked this business' : 'You blocked this person'), icon: '' };
+  }
   let text = String(c.preview || '');
   let kind = c.lastMediaKind || null;
   if (!c.isReactionPreview && text) {
@@ -125,7 +128,7 @@ function formatPreviewForRow(c) {
 }
 
 function patchTick(tickEl, c) {
-  const show = Boolean(c.lastFromMe && !c.isReactionPreview && c.preview);
+  const show = Boolean(!c.blocked && c.lastFromMe && !c.isReactionPreview && c.preview);
   tickEl.hidden = !show;
   if (!show) return;
   const st = c.lastStatus;
@@ -156,6 +159,7 @@ function patchChatRow(entry, c) {
 
   entry.item.classList.toggle('active', active);
   entry.item.classList.toggle('has-unread', unread > 0);
+  entry.item.classList.toggle('is-blocked', !!c.blocked);
 
   const rawName = String(c.name || '');
   const hasVisibleName = rawName.replace(INVISIBLE_NAME_RE, '').length > 0;

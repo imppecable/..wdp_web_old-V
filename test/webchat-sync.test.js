@@ -1035,6 +1035,151 @@ test('view-once messages (<unavailable type=view_once>, wrapped & opened), saved
     assert.equal(gById.get('G_LEFT_LEGACY')?.system, true, 'legacy multi-line Unicode leave row auto-detected as centered system pill');
 });
 
+test('Blocked contacts parity (person vs business, blocklist bootstrap, unblock API, send guard, 30-day raw sticker retention & status reply quotes)', async (t) => {
+    const { quotedFromContext, formatStubText } = require('../utils/webChatText');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-blocked-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const PERSON_PN = '2348011122233@s.whatsapp.net';
+    const PERSON_LID = '14711122233344@lid';
+    const BIZ_PN = '2348044455566@s.whatsapp.net';
+    const blockCalls = [];
+
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' },
+        authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' } } },
+        signalRepository: {
+            lidMapping: {
+                async getPNForLID(lid) { return lid === PERSON_LID ? '2348011122233:0@s.whatsapp.net' : null; },
+            },
+        },
+        async fetchBlocklist() { return [PERSON_LID, BIZ_PN]; },
+        async updateBlockStatus(jid, action) { blockCalls.push({ jid, action }); },
+        async sendMessage() { return { key: { id: 'SHOULD_NOT_SEND', fromMe: true } }; },
+    };
+
+    const baseSec = Math.floor((Date.now() - 5 * 24 * 60 * 60 * 1000) / 1000);
+    const ctx1 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+
+    try {
+        ctx1.handle.handleContacts([
+            { id: PERSON_PN, name: 'Glory (Sam)', lid: PERSON_LID },
+            { id: BIZ_PN, verifiedName: 'TSUNAMI WSV' },
+        ], 'sync');
+
+        ctx1.handle.handleHistorySync({
+            syncType: 0,
+            progress: 100,
+            chats: [
+                { id: PERSON_PN, conversationTimestamp: baseSec + 10 },
+                { id: BIZ_PN, conversationTimestamp: baseSec + 20 },
+            ],
+            contacts: [],
+            messages: [
+                {
+                    key: { id: 'OLD_STICKER_1', remoteJid: PERSON_PN, fromMe: false },
+                    message: { stickerMessage: { mimetype: 'image/webp', url: 'https://mmg.whatsapp.net/s1' } },
+                    messageTimestamp: baseSec,
+                },
+                {
+                    key: { id: 'STATUS_REPLY_1', remoteJid: PERSON_PN, fromMe: true },
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Send me this',
+                            contextInfo: {
+                                stanzaId: 'ST_99',
+                                participant: PERSON_PN,
+                                remoteJid: 'status@broadcast',
+                                quotedMessage: { imageMessage: { caption: 'My status' } },
+                            },
+                        },
+                    },
+                    messageTimestamp: baseSec + 10,
+                },
+                {
+                    key: { id: 'BIZ_MSG_1', remoteJid: BIZ_PN, fromMe: false },
+                    message: { conversation: 'Promo offer' },
+                    messageTimestamp: baseSec + 20,
+                },
+            ],
+        });
+
+        // Also store an expired 3-day-old status raw row so restart prune() verifies only status@broadcast prunes at 2 days
+        ctx1.chatStore.saveRaw('status@broadcast', 'OLD_STATUS_RAW', Date.now() - 3 * 24 * 60 * 60 * 1000, {
+            key: { id: 'OLD_STATUS_RAW', remoteJid: 'status@broadcast' },
+            message: { imageMessage: { mimetype: 'image/jpeg' } },
+        });
+
+        // Bootstrap fetches blocklist and resolves LID -> PN automatically
+        await ctx1.handle.bootstrapChats(mockSock);
+
+        const chats1 = await ctx1.get('/api/chats');
+        const byJid1 = new Map(chats1.chats.map((c) => [c.jid, c]));
+        assert.equal(byJid1.get(PERSON_PN)?.blocked, true);
+        assert.equal(byJid1.get(PERSON_PN)?.isBusiness, false);
+        assert.equal(byJid1.get(PERSON_PN)?.preview, 'You blocked this person');
+        assert.equal(byJid1.get(PERSON_PN)?.lastFromMe, false);
+        assert.equal(byJid1.get(PERSON_PN)?.lastMediaKind, null);
+
+        assert.equal(byJid1.get(BIZ_PN)?.blocked, true);
+        assert.equal(byJid1.get(BIZ_PN)?.isBusiness, true);
+        assert.equal(byJid1.get(BIZ_PN)?.preview, 'You blocked this business');
+
+        const msgs1 = await ctx1.get(`/api/messages?jid=${encodeURIComponent(PERSON_PN)}`);
+        assert.equal(msgs1.blocked, true);
+        assert.equal(msgs1.isBusiness, false);
+        const sr = msgs1.messages.find((m) => m.id === 'STATUS_REPLY_1');
+        assert.equal(sr?.quoted?.statusReply, true, 'status reply quotes carry statusReply flag for "Name • Status" header');
+        assert.equal(sr?.quoted?.pushName, 'Glory (Sam)');
+
+        // Sending while blocked is rejected with 403
+        const blockedSend = await ctx1.post('/api/send', { jid: PERSON_PN, text: 'hello?' });
+        assert.equal(blockedSend.status, 403);
+        assert.equal(blockedSend.json.ok, false);
+        assert.match(blockedSend.json.error, /blocked/i);
+
+        // Unblocking via API calls updateBlockStatus and restores real chat preview
+        const unblockRes = await ctx1.post('/api/chat/block', { jid: PERSON_PN, blocked: false });
+        assert.equal(unblockRes.status, 200);
+        assert.equal(unblockRes.json.ok, true);
+        assert.equal(unblockRes.json.blocked, false);
+        assert.equal(blockCalls.length, 1);
+        assert.equal(blockCalls[0].action, 'unblock');
+        assert.equal(blockCalls[0].jid, PERSON_LID, 'unblock prefers linked LID to avoid PN lookup');
+
+        const chatsAfter = await ctx1.get('/api/chats');
+        const personAfter = chatsAfter.chats.find((c) => c.jid === PERSON_PN);
+        assert.equal(personAfter?.blocked, false);
+        assert.equal(personAfter?.preview, 'Send me this');
+    } finally {
+        await ctx1.cleanup(true);
+    }
+
+    // Verify blocklist, business flags & 30-day raw sticker retention survive full restart + prune()!
+    const ctx2 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx2.cleanup(true));
+    ctx2.chatStore.prune();
+    assert.ok(ctx2.chatStore.getRaw(PERSON_PN, 'OLD_STICKER_1'), '5-day-old chat sticker raw row survives prune (30-day retention)');
+    assert.equal(ctx2.chatStore.getRaw('status@broadcast', 'OLD_STATUS_RAW'), null, '3-day-old status@broadcast raw row is pruned at 2 days');
+    const chats2 = await ctx2.get('/api/chats');
+    const bizAfterRestart = chats2.chats.find((c) => c.jid === BIZ_PN);
+    assert.equal(bizAfterRestart?.blocked, true, 'blocked flag persists across restart');
+    assert.equal(bizAfterRestart?.isBusiness, true, 'business flag persists across restart');
+    assert.equal(bizAfterRestart?.preview, 'You blocked this business');
+
+    // Verify stub formatting & quotedFromContext directly
+    assert.equal(formatStubText({ messageStubType: 144, messageStubParameters: ['2348099999999@s.whatsapp.net'] }, () => ({ name: 'Alex', isPush: true })), '~Alex requested to join.');
+    assert.equal(formatStubText({ messageStubType: 122, messageStubParameters: ['block'] }), 'You blocked this contact');
+    assert.equal(formatStubText({ messageStubType: 122, messageStubParameters: ['unblock'] }), 'You unblocked this contact');
+    const qNormal = quotedFromContext({
+        extendedTextMessage: {
+            contextInfo: { stanzaId: 'M1', participant: PERSON_PN, quotedMessage: { conversation: 'hi' } },
+        },
+    });
+    assert.equal(qNormal.statusReply, undefined);
+});
+
+
 
 
 

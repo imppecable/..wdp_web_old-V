@@ -50,6 +50,8 @@ export const state = {
   currentJid: null,
   currentName: '',
   currentIsGroup: false,
+  currentBlocked: false,
+  currentIsBusiness: false,
   readOnly: false,
   groupCanSend: null,
 

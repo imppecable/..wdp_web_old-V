@@ -216,12 +216,16 @@ const STUB_TYPE_NAMES = {
     CALL_MISSED_VIDEO: 41,
     CALL_MISSED_GROUP_VOICE: 45,
     CALL_MISSED_GROUP_VIDEO: 46,
+    GROUP_PARTICIPANT_ADD_REQUEST_JOIN: 71,
+    BLOCK_CONTACT: 122,
+    GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST: 144,
+    GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: 172,
 };
 
-// Group lifecycle stubs rendered as centered system pills in the thread (matches WhatsApp).
-const GROUP_SYSTEM_STUB_CODES = new Set([20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 32]);
+// Group & contact lifecycle stubs rendered as centered system pills in the thread (matches WhatsApp).
+const GROUP_SYSTEM_STUB_CODES = new Set([20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 32, 71, 122, 144, 172]);
 
-const SYSTEM_NOTICE_TEXT_RE = /^(?:You left\.|.+ left\.|.+ joined|.+ was removed|.+ is now an admin|.+ is no longer an admin|Group admin updated|Created this group|Changed the group name.*|Changed this group's icon|Reset the group invite link|Changed the group description)$/s;
+const SYSTEM_NOTICE_TEXT_RE = /^(?:You left\.|.+ left\.|.+ joined|.+ requested to join\.|.+ was removed|.+ is now an admin|.+ is no longer an admin|Group admin updated|Created this group|Changed the group name.*|Changed this group's icon|Reset the group invite link|Changed the group description|You (?:blocked|unblocked) this (?:contact|person|business).*)$/s;
 
 function isSystemNoticeText(text) {
     if (typeof text !== 'string') return false;
@@ -371,6 +375,14 @@ function formatStubText(msg, resolveName) {
             return '📞 Missed group voice call';
         case 46: // CALL_MISSED_GROUP_VIDEO
             return '📞 Missed group video call';
+        case 71: // GROUP_PARTICIPANT_ADD_REQUEST_JOIN
+        case 144: // GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST
+        case 172: // GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD
+            return who ? `${who} requested to join.` : 'Someone requested to join.';
+        case 122: // BLOCK_CONTACT
+            return String(params[0] || '').toLowerCase() === 'unblock'
+                ? 'You unblocked this contact'
+                : 'You blocked this contact';
         case 1: // REVOKE
             return 'This message was deleted';
         default:
@@ -571,6 +583,7 @@ function quotedFromContext(inner) {
     const qm = ctx.quotedMessage || {};
     const viewOnce = isViewOnceContent(qm);
     const media = extractMedia(unwrapMessage(qm));
+    const statusReply = ctx.remoteJid === 'status@broadcast';
     return {
         id: String(ctx.stanzaId || ''),
         sender: ctx.participant || '',
@@ -578,6 +591,7 @@ function quotedFromContext(inner) {
         text: media ? (media.caption || '') : (viewOnce ? '' : messageText({ message: qm })),
         mediaKind: media ? media.kind : null,
         viewOnce: viewOnce || undefined,
+        statusReply: statusReply || undefined,
         fromMe: null,
     };
 }

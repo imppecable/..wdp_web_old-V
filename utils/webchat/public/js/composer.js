@@ -27,7 +27,8 @@ export function initComposer(cbs) {
 export function updateComposerState() {
   const restricted = !!state.currentIsGroup && state.groupCanSend === false;
   const readOnly = !!state.readOnly;
-  const canSend = state.connected && !!state.currentJid && !restricted && !readOnly;
+  const blocked = !state.currentIsGroup && !readOnly && !!state.currentBlocked;
+  const canSend = state.connected && !!state.currentJid && !restricted && !readOnly && !blocked;
 
   for (const id of ['send-text', 'send-btn', 'attach-btn', 'emoji-btn', 'mic-btn', 'head-poll']) {
     const node = $(id);
@@ -36,9 +37,25 @@ export function updateComposerState() {
   const searchBtn = $('head-search');
   if (searchBtn) searchBtn.disabled = !(state.connected && !!state.currentJid);
 
-  $('send-form').hidden = restricted || readOnly || !!state.rec;
+  const isOwnChat = !!(state.myNumber && state.currentJid && state.currentJid.startsWith(state.myNumber + '@'));
+  const blockBtn = $('head-block');
+  if (blockBtn) {
+    const showBlockBtn = !!state.currentJid && !state.currentIsGroup && !readOnly && !isOwnChat;
+    blockBtn.hidden = !showBlockBtn;
+    blockBtn.disabled = !state.connected;
+    blockBtn.classList.toggle('is-blocked', blocked);
+    const label = blocked ? 'Unblock contact' : 'Block contact';
+    blockBtn.title = label;
+    blockBtn.setAttribute('aria-label', label);
+  }
+
+  $('send-form').hidden = restricted || readOnly || blocked || !!state.rec;
   $('admin-only-bar').hidden = !restricted;
   $('readonly-bar').hidden = !readOnly;
+  const blockedBar = $('blocked-bar');
+  if (blockedBar) blockedBar.hidden = !blocked;
+  const unblockBtn = $('blocked-unblock-btn');
+  if (unblockBtn) unblockBtn.disabled = !state.connected;
   syncSendOrMicButton();
 }
 

@@ -13,6 +13,7 @@ let callbacks = {
   onComposerUpdate: () => {},
   onOpenChat: () => {},
   onMessagesChanged: () => {},
+  onToggleBlock: () => {},
 };
 
 // Keyed DOM cache for the active conversation — zero media flicker on updates!
@@ -82,10 +83,14 @@ export async function loadMessages(force = false) {
     if (jid !== state.currentJid) return;
 
     const msgs = r.messages || [];
-    const sig = jid + '|' + JSON.stringify(msgs);
+    const blocked = !!r.blocked;
+    const isBusiness = !!r.isBusiness;
+    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|` + JSON.stringify(msgs);
     const unchanged = !force && sig === lastMemorySig && !state.pending.length;
     lastMemorySig = sig;
     state.memory = msgs;
+    state.currentBlocked = blocked;
+    state.currentIsBusiness = isBusiness;
     if (!state.history.length) state.hasMore = !!r.hasMore;
     if (r.groupAccess) state.groupCanSend = r.groupAccess.canSend !== false;
     state.presence = r.presence || null;
@@ -104,7 +109,11 @@ export function renderPresence() {
   if (!pc) return;
   let text = '';
   let cls = 'head-sub';
-  if (state.presence === 'composing') {
+  if (state.currentBlocked) {
+    text = state.currentJid && state.currentJid.endsWith('@s.whatsapp.net')
+      ? '+' + state.currentJid.split('@')[0]
+      : '';
+  } else if (state.presence === 'composing') {
     text = 'typing…';
     cls = 'head-sub typing';
   } else if (state.presence === 'recording') {
@@ -324,6 +333,25 @@ export function renderMessages(scrollToBottomIfNear = true) {
     }
   }
 
+  // WhatsApp parity: show centered "You blocked this person/business. Tap to unblock." pill at bottom of thread.
+  if (state.currentBlocked && !state.currentIsGroup && !state.readOnly) {
+    const label = state.currentIsBusiness
+      ? 'You blocked this business. Tap to unblock.'
+      : 'You blocked this person. Tap to unblock.';
+    let blockedRow = box.querySelector('.blocked-sys-row');
+    if (!blockedRow) {
+      blockedRow = el('div', 'sys-row blocked-sys-row');
+      const pill = el('button', 'sys-pill clickable', label);
+      pill.type = 'button';
+      pill.addEventListener('click', () => callbacks.onToggleBlock(false));
+      blockedRow.appendChild(pill);
+    } else {
+      const pill = blockedRow.querySelector('.sys-pill');
+      if (pill && pill.textContent !== label) pill.textContent = label;
+    }
+    desired.push(blockedRow);
+  }
+
   // Reconcile children cleanly
   const desiredSet = new Set(desired);
   for (const child of Array.from(box.children)) {
@@ -412,7 +440,9 @@ function buildMessageRow(m, cont) {
   if (m.quoted) {
     const q = el('div', 'quote-card');
     q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
-    q.appendChild(el('div', 'quote-name', m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || 'Message'));
+    const baseQName = m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || 'Message';
+    const qNameLabel = m.quoted.statusReply ? `${baseQName} • Status` : baseQName;
+    q.appendChild(el('div', 'quote-name', qNameLabel));
     const qText = el('div', 'quote-text');
     if (m.quoted.viewOnce) {
       const voIco = el('span', 'quote-vo-ico');
@@ -738,7 +768,7 @@ function attachSwipeReply(row, bubble, m) {
 
   let x0 = null, y0 = null, dx = 0, locked = false;
   row.addEventListener('touchstart', (ev) => {
-    if (isInteractiveTarget(ev.target)) { x0 = null; return; }
+    if (state.readOnly || state.currentBlocked || isInteractiveTarget(ev.target)) { x0 = null; return; }
     const t = ev.touches[0];
     x0 = t.clientX; y0 = t.clientY; dx = 0; locked = false;
   }, { passive: true });
@@ -821,7 +851,7 @@ function openMessageContext(m, bubble) {
   const rect = bubble.getBoundingClientRect();
 
   // 1. Reaction pill bar (if message is active & not deleted)
-  if (!m.deleted && !state.readOnly && state.connected) {
+  if (!m.deleted && !state.readOnly && !state.currentBlocked && state.connected) {
     const rxBar = $('rx-bar');
     rxBar.textContent = '';
     const fill = (emojis, expanded) => {
@@ -875,7 +905,7 @@ function openMessageContext(m, bubble) {
     menu.appendChild(btn);
   };
 
-  if (!m.deleted && !m.history && !state.readOnly) {
+  if (!m.deleted && !m.history && !state.readOnly && !state.currentBlocked) {
     addItem('reply', 'Reply', () => callbacks.onReply(m));
   }
   if (m.text && !m.deleted) {

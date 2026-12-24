@@ -64,6 +64,9 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     state.currentJid = jid;
     state.currentName = name || jid.split('@')[0];
     state.currentIsGroup = !!isGroup;
+    const chatSummary = state.chats.find((c) => c.jid === jid);
+    state.currentBlocked = !!chatSummary?.blocked;
+    state.currentIsBusiness = !!chatSummary?.isBusiness;
     state.readOnly = String(jid).endsWith('@newsletter');
     state.historyGen++;
     state.groupCanSend = null;
@@ -109,8 +112,38 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
   });
 
   // Never auto-focus composer on touch devices (prevents keyboard pop-up when just reading)
-  if (!isTouchDevice() && !state.readOnly) {
+  if (!isTouchDevice() && !state.readOnly && !state.currentBlocked) {
     $('send-text')?.focus();
+  }
+}
+
+let blockInFlight = false;
+async function toggleBlockCurrent(wantBlocked) {
+  if (!state.currentJid || state.currentIsGroup || state.readOnly || blockInFlight) return;
+  const targetJid = state.currentJid;
+  const targetName = state.currentName || targetJid.split('@')[0];
+  const nextBlocked = typeof wantBlocked === 'boolean' ? wantBlocked : !state.currentBlocked;
+  blockInFlight = true;
+  const unblockBtn = $('blocked-unblock-btn');
+  const headBtn = $('head-block');
+  if (unblockBtn) unblockBtn.disabled = true;
+  if (headBtn) headBtn.disabled = true;
+  try {
+    const r = await postJson('/api/chat/block', { jid: targetJid, blocked: nextBlocked });
+    if (state.currentJid === targetJid) {
+      state.currentBlocked = !!r.blocked;
+      state.currentIsBusiness = !!r.isBusiness;
+      renderPresence();
+      updateComposerState();
+      renderMessages(true);
+    }
+    loadChats(true);
+    toast(r.blocked ? `Blocked ${targetName}` : `Unblocked ${targetName}`);
+  } catch (err) {
+    toast(err?.message || 'Could not update block status', true);
+  } finally {
+    blockInFlight = false;
+    updateComposerState();
   }
 }
 
@@ -124,6 +157,8 @@ function closeChat(fromPopState = false) {
   resetThreadDom();
 
   state.currentJid = null;
+  state.currentBlocked = false;
+  state.currentIsBusiness = false;
   $('app').classList.remove('chat-open');
   $('chat-view').hidden = true;
   $('empty-state').hidden = false;
@@ -159,6 +194,8 @@ document.querySelectorAll('[data-tab]').forEach((btn) => {
 });
 
 $('back-btn')?.addEventListener('click', () => closeChat(false));
+$('head-block')?.addEventListener('click', () => toggleBlockCurrent(!state.currentBlocked));
+$('blocked-unblock-btn')?.addEventListener('click', () => toggleBlockCurrent(false));
 
 window.addEventListener('popstate', () => {
   if (!$('lightbox').hidden) { closeLightbox(); return; }
@@ -217,6 +254,7 @@ initMessages({
   onInfo: openInfoModal,
   onComposerUpdate: updateComposerState,
   onOpenChat: openChat,
+  onToggleBlock: toggleBlockCurrent,
 });
 
 initComposer({

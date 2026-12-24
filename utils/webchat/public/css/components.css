@@ -583,6 +583,22 @@
   user-select: text;
 }
 
+.sys-pill.clickable {
+  cursor: pointer;
+  border: none;
+  font-family: inherit;
+  user-select: none;
+  transition: opacity 0.15s ease, transform 0.12s ease;
+}
+
+.sys-pill.clickable:hover {
+  opacity: 0.9;
+}
+
+.sys-pill.clickable:active {
+  transform: scale(0.98);
+}
+
 .msg-row {
   display: flex;
   position: relative;
@@ -1275,6 +1291,52 @@
 .admin-only-bar button {
   color: var(--accent-text);
   font-weight: 600;
+}
+
+/* Blocked-contact bottom action bar (replaces composer — matches WhatsApp) */
+.blocked-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 16px calc(10px + var(--safe-bottom));
+  background: var(--bg-composer);
+  border-top: 1px solid var(--border);
+}
+
+.blocked-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 150px;
+  padding: 9px 22px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-composer-pill);
+  color: var(--text-primary);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.blocked-action-btn:hover:not(:disabled) {
+  background: var(--bg-active);
+}
+
+.blocked-action-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.blocked-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-secondary);
+}
+
+#head-block.is-blocked {
+  color: var(--danger, #e53935);
 }
 
 /* ── Popovers, Menus, Reaction Bar ──────────────────────────────────────── */

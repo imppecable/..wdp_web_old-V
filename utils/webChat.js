@@ -848,6 +848,9 @@ function attachChatUI(app, deps) {
                     addresses.add(j);
                     addresses.add(canonicalChat(j));
                 }
+                if (verified) {
+                    for (const j of addresses) chatStore.setFlag(j, 'business', true);
+                }
                 if (name) {
                     for (const j of addresses) chatStore.setContactName(j, name);
                     changed++;
@@ -864,6 +867,95 @@ function attachChatUI(app, deps) {
                 emitEvent('chats', { contacts: changed });
             }
         } catch (_) {}
+    }
+
+    function isBlockedChat(jid) {
+        try {
+            if (!jid) return false;
+            const canon = canonicalChat(jid);
+            if (!canon || canon.endsWith('@g.us') || canon.endsWith('@newsletter') || ownChatLabel(canon)) return false;
+            const jm = getJidMap();
+            for (const j of new Set([String(jid), canon, ...jm.related(canon), ...jm.related(String(jid))])) {
+                if (chatStore.getFlag(j, 'blocked')) return true;
+            }
+            return false;
+        } catch (_) { return false; }
+    }
+
+    function isBusinessChat(jid) {
+        try {
+            if (!jid) return false;
+            const canon = canonicalChat(jid);
+            if (!canon || canon.endsWith('@g.us') || canon.endsWith('@newsletter')) return false;
+            const jm = getJidMap();
+            for (const j of new Set([String(jid), canon, ...jm.related(canon), ...jm.related(String(jid))])) {
+                if (chatStore.getFlag(j, 'business')) return true;
+            }
+            return false;
+        } catch (_) { return false; }
+    }
+
+    function handleBlocklist(list, mode = 'set') {
+        try {
+            const arr = Array.isArray(list) ? list.filter((x) => typeof x === 'string' && /@(s\.whatsapp\.net|lid|bot)$/.test(x)) : [];
+            const jm = getJidMap();
+            const touched = new Set();
+            if (mode === 'set') {
+                for (const prev of (chatStore.listFlagged?.('blocked') || [])) {
+                    touched.add(canonicalChat(prev));
+                }
+                chatStore.clearFlagAll?.('blocked');
+                for (const raw of arr) {
+                    const canon = canonicalChat(raw);
+                    for (const j of new Set([raw, canon, ...jm.related(raw), ...jm.related(canon)])) {
+                        chatStore.setFlag(j, 'blocked', true);
+                    }
+                    touched.add(canon);
+                }
+            } else {
+                const blocked = mode !== 'remove';
+                for (const raw of arr) {
+                    const canon = canonicalChat(raw);
+                    for (const j of new Set([raw, canon, ...jm.related(raw), ...jm.related(canon)])) {
+                        chatStore.setFlag(j, 'blocked', blocked);
+                    }
+                    touched.add(canon);
+                }
+            }
+            if (touched.size > 0 || mode === 'set') {
+                emitEvent('chats', { blocklist: true });
+                for (const j of touched) emitEvent('message', { jid: j });
+            }
+            return arr.length;
+        } catch (_) { return 0; }
+    }
+
+    async function syncBlocklist(sock) {
+        if (!sock || typeof sock.fetchBlocklist !== 'function') return 0;
+        try {
+            const rawList = await withTimeout(sock.fetchBlocklist(), 15000);
+            const list = Array.isArray(rawList) ? rawList.filter((x) => typeof x === 'string' && x) : [];
+            const jm = getJidMap();
+            const lidMap = sock.signalRepository?.lidMapping;
+            for (const j of list) {
+                if (j.endsWith('@lid')) {
+                    try { await jm.enrich(j, sock); } catch (_) {}
+                    if (typeof lidMap?.getPNForLID === 'function') {
+                        try {
+                            const pnRaw = await lidMap.getPNForLID(j);
+                            if (pnRaw) {
+                                const d = digits(pnRaw);
+                                if (d) handleLidMapping({ lid: j, pn: `${d}@s.whatsapp.net` });
+                            }
+                        } catch (_) {}
+                    }
+                }
+            }
+            return handleBlocklist(list, 'set');
+        } catch (err) {
+            log(`[ WEB ] Blocklist sync skipped: ${err?.message || err}`, 'yellow');
+            return 0;
+        }
     }
 
     // Group metadata updates (groups.upsert / groups.update / groupFetchAllParticipating).
@@ -1187,6 +1279,10 @@ function attachChatUI(app, deps) {
                         appStateCollections++;
                     } catch (_) {}
                 }
+
+                // 3. Fetch WhatsApp blocklist so blocked contacts show "You blocked this person/business"
+                // and block composer input immediately on already-paired sessions.
+                await syncBlocklist(activeSock);
 
                 rememberMe(activeSock.authState?.creds?.me || activeSock.user);
                 syncState.lastSyncAt = Date.now();
@@ -1867,6 +1963,15 @@ function attachChatUI(app, deps) {
                 lastMediaKind = null;
                 isReactionPreview = true;
             }
+            const isBlocked = !c.isGroup && isBlockedChat(c.jid);
+            const isBusiness = !c.isGroup && isBusinessChat(c.jid);
+            if (isBlocked) {
+                preview = isBusiness ? 'You blocked this business' : 'You blocked this person';
+                lastFromMe = false;
+                lastStatus = null;
+                lastMediaKind = null;
+                isReactionPreview = false;
+            }
             const safeName = cleanDisplayName(c.name) || c.number || c.jid.split('@')[0];
             return {
                 jid: c.jid,
@@ -1879,6 +1984,8 @@ function attachChatUI(app, deps) {
                 lastStatus,
                 lastMediaKind,
                 isReactionPreview,
+                blocked: isBlocked,
+                isBusiness,
                 unreadMentions: totalUnread > 0 ? (c.unreadMentions || 0) : 0,
                 count: c.count,
                 muted: c.muted,
@@ -2169,10 +2276,14 @@ function attachChatUI(app, deps) {
         const hasMore = all.length > list.length
             || (cursorTs > 0 && chatStore.pageBefore(jids, cursorTs, 1, cursorId).length > 0);
         const access = jid.endsWith('@g.us') ? await groupAccess(jid) : null;
+        const blocked = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBlockedChat(canonJid);
+        const isBusiness = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBusinessChat(canonJid);
         res.json({
             ok: true,
             jid,
             groupAccess: access ? { announce: access.announce, canSend: access.canSend, known: access.known } : null,
+            blocked,
+            isBusiness,
             presence: getPresenceAny(jids),
             lastSeen: lastSeenAny(jids),
             messages: dtos,
@@ -2578,6 +2689,52 @@ function attachChatUI(app, deps) {
         }
     });
 
+    // Block / unblock a 1:1 contact on WhatsApp and persist immediately in WebChat.
+    app.post('/api/chat/block', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid, blocked } = req.body || {};
+            if (typeof jid !== 'string' || !JID_RE.test(jid)) {
+                return res.status(400).json({ ok: false, error: 'invalid jid' });
+            }
+            if (typeof blocked !== 'boolean') {
+                return res.status(400).json({ ok: false, error: 'blocked must be true or false' });
+            }
+            const canon = canonicalChat(jid);
+            if (!canon || canon.endsWith('@g.us') || canon.endsWith('@newsletter') || ownChatLabel(canon)) {
+                return res.status(400).json({ ok: false, error: 'only direct contacts can be blocked or unblocked' });
+            }
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            if (typeof sock.updateBlockStatus !== 'function') {
+                return res.status(501).json({ ok: false, error: 'blocking is not supported by this bot version' });
+            }
+            const action = blocked ? 'block' : 'unblock';
+            const related = getJidMap().related(canon);
+            // Unblocking with a LID avoids needing a PN lookup in signalRepository;
+            // blocking prefers PN when available, falling back to any related address.
+            const candidates = blocked
+                ? Array.from(new Set([canon, jid, ...related]))
+                : Array.from(new Set([...related.filter((r) => r.endsWith('@lid')), canon, jid, ...related]));
+            let lastErr = null;
+            let done = false;
+            for (const target of candidates) {
+                if (!/@(s\.whatsapp\.net|lid)$/.test(target)) continue;
+                try {
+                    await withTimeout(sock.updateBlockStatus(target, action), 15000);
+                    done = true;
+                    break;
+                } catch (err) {
+                    lastErr = err;
+                }
+            }
+            if (!done) throw (lastErr || new Error('Could not update block status'));
+            handleBlocklist(candidates, blocked ? 'add' : 'remove');
+            res.json({ ok: true, jid: canon, blocked, isBusiness: isBusinessChat(canon) });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || String(e) });
+        }
+    });
+
     // Star / unstar. Synced to the phone's starred messages (Baileys chatModify).
     app.post('/api/star', requireAuth, jsonParser, async (req, res) => {
         try {
@@ -2822,6 +2979,9 @@ function attachChatUI(app, deps) {
             if (typeof jid !== 'string' || !JID_RE.test(jid)) {
                 return res.status(400).json({ ok: false, error: 'invalid jid' });
             }
+            if (!jid.endsWith('@g.us') && isBlockedChat(jid)) {
+                return res.status(403).json({ ok: false, error: 'You blocked this contact. Unblock to send a message.' });
+            }
             if (await blockedByAdminOnly(jid)) return res.status(403).json({ ok: false, error: ADMIN_ONLY_MSG });
             // Quoted reply: Baileys needs the full stored message (key +
             // message + timestamp) to render the quote on the other side.
@@ -3048,6 +3208,11 @@ function attachChatUI(app, deps) {
             const silent = opts?.silent === true;
             // Learn LID ↔ PN pairs from the message's alternate address.
             linkKey(msg?.key);
+            if (msg?.verifiedBizName && msg?.key?.remoteJid && !msg.key.remoteJid.endsWith('@g.us') && msg.key.remoteJid !== 'status@broadcast') {
+                const bizChat = canonicalChat(msg.key.remoteJid);
+                chatStore.setFlag(msg.key.remoteJid, 'business', true);
+                if (bizChat) chatStore.setFlag(bizChat, 'business', true);
+            }
             const inner = unwrapMessage(msg?.message || {});
             rememberSecret(msg, inner);
             if (inner.protocolMessage) {
@@ -3431,6 +3596,7 @@ function attachChatUI(app, deps) {
         handleLidMapping,
         handleMessagesDelete,
         handleContacts,
+        handleBlocklist,
         handleHistorySync,
         handleHistoryStatus,
         bootstrapChats,

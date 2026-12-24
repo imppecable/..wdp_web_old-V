@@ -2099,6 +2099,14 @@ async function connectSocketOnce(generation, opts = {}) {
             if (sock !== global.currentSock) return
             try { webChatHandle?.handleChats?.(chats, 'chats.set') } catch (_) {}
         })
+        sock.ev.on('blocklist.set', ({ blocklist } = {}) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleBlocklist?.(blocklist, 'set') } catch (_) {}
+        })
+        sock.ev.on('blocklist.update', ({ blocklist, type } = {}) => {
+            if (sock !== global.currentSock) return
+            try { webChatHandle?.handleBlocklist?.(blocklist, type === 'remove' ? 'remove' : 'add') } catch (_) {}
+        })
         sock.ev.on('call', (calls) => {
             if (sock !== global.currentSock) return
             for (const c of calls || []) {

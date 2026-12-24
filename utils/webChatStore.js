@@ -77,7 +77,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         CREATE TABLE IF NOT EXISTS webchat_flags (
             chat_jid      TEXT PRIMARY KEY,
             pinned        INTEGER NOT NULL DEFAULT 0,
-            manual_unread INTEGER NOT NULL DEFAULT 0
+            manual_unread INTEGER NOT NULL DEFAULT 0,
+            blocked       INTEGER NOT NULL DEFAULT 0,
+            business      INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS webchat_chats (
             chat_jid        TEXT PRIMARY KEY,
@@ -117,6 +119,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_chats ADD COLUMN last_media TEXT',
         'ALTER TABLE webchat_chats ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_chats ADD COLUMN last_reaction TEXT',
+        'ALTER TABLE webchat_flags ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE webchat_flags ADD COLUMN business INTEGER NOT NULL DEFAULT 0',
     ]) {
         try { db.exec(sql); } catch (_) {}
     }
@@ -822,8 +826,10 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     /* ── read state (unread badges) ────────────────────────────────────── */
 
     // Pinned and manually-marked-unread flags, kept beside the archive flag.
+    const ALLOWED_FLAGS = new Set(['pinned', 'manual_unread', 'blocked', 'business']);
     function setFlag(chatJid, column, on) {
         try {
+            if (!ALLOWED_FLAGS.has(column)) return;
             db.prepare(`INSERT INTO webchat_flags (chat_jid, ${column}) VALUES (?, ?)
                 ON CONFLICT(chat_jid) DO UPDATE SET ${column} = excluded.${column}`)
                 .run(String(chatJid), on ? 1 : 0);
@@ -831,8 +837,21 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     }
     function getFlag(chatJid, column) {
         try {
+            if (!ALLOWED_FLAGS.has(column)) return false;
             return db.prepare(`SELECT ${column} AS v FROM webchat_flags WHERE chat_jid = ?`).get(String(chatJid))?.v === 1;
         } catch (_) { return false; }
+    }
+    function clearFlagAll(column) {
+        try {
+            if (!ALLOWED_FLAGS.has(column)) return;
+            db.prepare(`UPDATE webchat_flags SET ${column} = 0 WHERE ${column} = 1`).run();
+        } catch (_) {}
+    }
+    function listFlagged(column) {
+        try {
+            if (!ALLOWED_FLAGS.has(column)) return [];
+            return db.prepare(`SELECT chat_jid FROM webchat_flags WHERE ${column} = 1`).all().map((r) => r.chat_jid);
+        } catch (_) { return []; }
     }
 
     // Call history. A final outcome overrides an earlier "ringing"; otherwise the first write wins.
@@ -898,17 +917,19 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         }
     }
 
-    // Retention: drop messages older than 30 days, cap the table at MAX_ROWS.
-    setInterval(() => {
+    // Retention: drop messages & chat raw media older than 30 days (statuses after 2 days), cap at MAX_ROWS.
+    function prune() {
         try {
             pruneStmt.run(Date.now() - RETENTION_MS);
             pruneMetaStmt.run(Date.now() - RETENTION_MS);
             db.prepare("DELETE FROM webchat_messages WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
-            db.prepare('DELETE FROM webchat_raw WHERE ts < ?').run(Date.now() - 2 * 24 * 60 * 60 * 1000);
+            db.prepare("DELETE FROM webchat_raw WHERE chat_jid = 'status@broadcast' AND ts < ?").run(Date.now() - 2 * 24 * 60 * 60 * 1000);
+            db.prepare('DELETE FROM webchat_raw WHERE ts < ?').run(Date.now() - RETENTION_MS);
             const count = countStmt.get().c;
             if (count > MAX_ROWS) pruneOverflowStmt.run(MAX_ROWS);
         } catch (_) {}
-    }, 6 * 60 * 60 * 1000).unref?.();
+    }
+    setInterval(prune, 6 * 60 * 60 * 1000).unref?.();
 
     function flush() {
         savePhonebook();
@@ -962,6 +983,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         isArchived,
         setFlag,
         getFlag,
+        clearFlagAll,
+        listFlagged,
         latestKey,
         oldestKey,
         recordCall,
@@ -971,6 +994,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         recordOwnStatus,
         ownStatuses,
         listCalls,
+        prune,
         flush,
         close,
     };
