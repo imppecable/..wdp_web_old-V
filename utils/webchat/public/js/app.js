@@ -73,6 +73,8 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     state.groupCanSend = null;
     state.groupAnnounce = false;
     state.groupAmAdmin = false;
+    state.groupParticipantsPreview = '';
+    state.pinnedMessage = null;
     state.pendingRequestsCount = 0;
     state.memory = [];
     state.history = [];
@@ -84,6 +86,8 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     setReply(null);
     setEditing(null);
     $('in-search').hidden = true;
+    const pinBar = $('pinned-msg-bar');
+    if (pinBar) pinBar.hidden = true;
     const jrBar = $('join-requests-bar');
     if (jrBar) jrBar.hidden = true;
   }
@@ -289,6 +293,7 @@ initMessages({
   onInfo: openInfoModal,
   onComposerUpdate: updateComposerState,
   onOpenChat: openChat,
+  onOpenStatus: openStatusViewer,
   onToggleBlock: toggleBlockCurrent,
 });
 

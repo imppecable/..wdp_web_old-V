@@ -106,6 +106,13 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             updated_ts INTEGER NOT NULL,
             PRIMARY KEY (group_jid, member_jid)
         );
+        CREATE TABLE IF NOT EXISTS webchat_pinned_msgs (
+            chat_jid   TEXT PRIMARY KEY,
+            msg_id     TEXT NOT NULL,
+            text       TEXT NOT NULL DEFAULT '',
+            ts         INTEGER NOT NULL,
+            expires_ts INTEGER NOT NULL DEFAULT 0
+        );
     `);
     // Reaction rows and silent-control "· Unsupported message ·" rows written by earlier builds
     // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
@@ -833,6 +840,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             messageSecret: extra.messageSecret ?? null,
             viewOnce: extra.viewOnce ?? null,
             system: !!extra.system,
+            forwarded: !!extra.forwarded,
+            channel: extra.channel ?? null,
+            mentions: Array.isArray(extra.mentions) ? extra.mentions : [],
+            memberLabel: extra.memberLabel ?? null,
+            statusMention: extra.statusMention ?? null,
+            groupInvite: extra.groupInvite ?? null,
         };
     }
 
@@ -866,6 +879,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 status: null, reactions: [], edited: false, deleted: false, quoted: null,
                 editText: null, poll: null, pollSecret: null, messageSecret: null,
                 viewOnce: null, system: false,
+                forwarded: false, channel: null, mentions: [], memberLabel: null,
+                statusMention: null, groupInvite: null,
             };
             let status = existing.status;
             if (typeof patch.status === 'number') {
@@ -882,6 +897,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 messageSecret: pick('messageSecret'),
                 viewOnce: pick('viewOnce'),
                 system: !!pick('system'),
+                forwarded: !!pick('forwarded'),
+                channel: pick('channel'),
+                mentions: pick('mentions'),
+                memberLabel: pick('memberLabel'),
+                statusMention: pick('statusMention'),
+                groupInvite: pick('groupInvite'),
             };
             upsertMetaStmt.run(
                 chatJid,
@@ -1035,6 +1056,53 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         return out;
     }
 
+    const setPinnedMsgStmt = db.prepare(
+        `INSERT INTO webchat_pinned_msgs (chat_jid, msg_id, text, ts, expires_ts)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(chat_jid) DO UPDATE SET
+            msg_id = excluded.msg_id,
+            text = CASE WHEN excluded.text <> '' THEN excluded.text ELSE webchat_pinned_msgs.text END,
+            ts = excluded.ts,
+            expires_ts = excluded.expires_ts`
+    );
+    const clearPinnedMsgStmt = db.prepare('DELETE FROM webchat_pinned_msgs WHERE chat_jid = ? AND (? = \'\' OR msg_id = ?)');
+    const getPinnedMsgStmt = db.prepare('SELECT msg_id, text, ts, expires_ts FROM webchat_pinned_msgs WHERE chat_jid = ?');
+
+    function setPinnedMsg(chatJid, { msgId, text = '', ts = Date.now(), expiresTs = 0 } = {}) {
+        if (!chatJid || !msgId) return;
+        try {
+            const existing = getPinnedMsgStmt.get(String(chatJid));
+            if (existing && existing.ts > Number(ts)) return; // never overwrite newer pin with older history
+            setPinnedMsgStmt.run(
+                String(chatJid),
+                String(msgId),
+                String(text || '').slice(0, 240),
+                Number(ts) || Date.now(),
+                Number(expiresTs) || 0
+            );
+        } catch (_) {}
+    }
+
+    function clearPinnedMsg(chatJid, msgId = '') {
+        if (!chatJid) return;
+        try { clearPinnedMsgStmt.run(String(chatJid), String(msgId || ''), String(msgId || '')); } catch (_) {}
+    }
+
+    function getPinnedMsg(chatJid) {
+        if (!chatJid) return null;
+        try {
+            const row = getPinnedMsgStmt.get(String(chatJid));
+            if (!row || !row.msg_id) return null;
+            if (row.expires_ts && row.expires_ts > 0 && row.expires_ts < Date.now()) {
+                clearPinnedMsgStmt.run(String(chatJid), String(row.msg_id), String(row.msg_id));
+                return null;
+            }
+            return { msgId: row.msg_id, text: row.text || '', ts: row.ts, expiresTs: row.expires_ts || 0 };
+        } catch (_) {
+            return null;
+        }
+    }
+
     setInterval(prune, 6 * 60 * 60 * 1000).unref?.();
 
     function flush() {
@@ -1094,6 +1162,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         listFlagged,
         setMemberLabel,
         getMemberLabels,
+        setPinnedMsg,
+        clearPinnedMsg,
+        getPinnedMsg,
         latestKey,
         oldestKey,
         recordCall,

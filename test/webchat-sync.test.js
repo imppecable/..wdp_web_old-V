@@ -1916,6 +1916,277 @@ test('HistorySync top-level participant extraction, LID groupMetadata learning, 
     }
 });
 
+test('Group invite link previews + join API, all 4 status-mention encodings, pinned message banner, group member subtitle & doc pageCount/size', async (t) => {
+    const GROUP_JID = '120363423796737468@g.us';
+    const MIMI_LID = '144000444555666@lid';
+    const MIMI_PN = '2348058885649@s.whatsapp.net';
+    const BSHOP_PN = '2348011112222@s.whatsapp.net';
+    const IFY_PN = '2348022223333@s.whatsapp.net';
+    const CODE_3 = 'LANLJNdUcpHGPWqhiTZVFQ';
+    const CODE_4 = 'IOD3SOTkAI6FXbxfrbc9HC';
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-webchat-invites-sm-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const baseSec = Math.floor(Date.now() / 1000) - 600;
+
+    let acceptedCode = null;
+    const sentPins = [];
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '199999999999999:12@lid', name: 'Owner' },
+        sendMessage: async (jid, content) => {
+            sentPins.push({ jid, content });
+            return { key: { id: 'SENT_PIN_' + sentPins.length, remoteJid: jid, fromMe: true } };
+        },
+        groupMetadata: async (jid) => {
+            if (jid === GROUP_JID) {
+                return {
+                    id: GROUP_JID,
+                    subject: 'IUTH 200l Nurses',
+                    announce: false,
+                    participants: [
+                        { id: IFY_PN, admin: 'admin' },
+                        { id: MIMI_LID, phoneNumber: MIMI_PN, admin: null },
+                        { id: BSHOP_PN, admin: null },
+                        { id: '199999999999999@lid', phoneNumber: '2348158109977@s.whatsapp.net', admin: null },
+                    ],
+                };
+            }
+            if (jid === '120363999000111@g.us') {
+                return { id: jid, subject: 'Group 3 Reproductive health', participants: [] };
+            }
+            return null;
+        },
+        groupGetInviteInfo: async (code) => {
+            if (code === CODE_3) return { id: '120363999000111@g.us', subject: 'Group 3 Reproductive health', size: 28 };
+            if (code === CODE_4) return { id: '120363999000222@g.us', subject: 'Group 4 (Reproductive Health)', size: 19 };
+            throw new Error('not found');
+        },
+        groupAcceptInvite: async (code) => {
+            acceptedCode = code;
+            return '120363999000111@g.us';
+        },
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    try {
+
+    ctx.handle.handleContacts([
+        { id: IFY_PN, name: 'Ify Digital Agency' },
+        { id: BSHOP_PN, name: 'Bshop' },
+        { id: MIMI_PN, notify: 'Mimi' },
+    ], 'sync');
+
+    const fakeThumb = Buffer.alloc(32, 0xff);
+    ctx.handle.handleHistorySync({
+        syncType: 0,
+        chats: [{ id: GROUP_JID, name: 'IUTH 200l Nurses', conversationTimestamp: baseSec + 90 }],
+        messages: [
+            // Pinned bank account message + pinInChat control frame
+            {
+                key: { id: 'BANK_PIN_TARGET', remoteJid: GROUP_JID, fromMe: false },
+                participant: BSHOP_PN,
+                message: { conversation: '1916671131 Access bank' },
+                messageTimestamp: baseSec,
+            },
+            {
+                key: { id: 'PIN_FRAME_1', remoteJid: GROUP_JID, fromMe: false },
+                participant: IFY_PN,
+                message: {
+                    pinInChatMessage: {
+                        key: { id: 'BANK_PIN_TARGET', remoteJid: GROUP_JID, fromMe: false },
+                        type: 1,
+                        senderTimestampMs: (baseSec + 5) * 1000,
+                    },
+                },
+                messageTimestamp: baseSec + 5,
+            },
+            // URL-only group invite link
+            {
+                key: { id: 'INV_3', remoteJid: GROUP_JID, fromMe: false },
+                participant: BSHOP_PN,
+                message: { conversation: `https://chat.whatsapp.com/${CODE_3}?s=cl&p=a&iam=2` },
+                messageTimestamp: baseSec + 10,
+            },
+            // Text + group invite link
+            {
+                key: { id: 'INV_4', remoteJid: GROUP_JID, fromMe: false },
+                participant: BSHOP_PN,
+                message: { conversation: `Follow this link to join my WhatsApp group: https://chat.whatsapp.com/${CODE_4}?s=sw&p=a&iam=2` },
+                messageTimestamp: baseSec + 20,
+            },
+            // Native groupInviteMessage proto
+            {
+                key: { id: 'INV_NATIVE', remoteJid: GROUP_JID, fromMe: false },
+                participant: BSHOP_PN,
+                message: {
+                    groupInviteMessage: {
+                        groupJid: '120363777888999@g.us',
+                        inviteCode: 'NATIVEINVITECODE12345',
+                        groupName: 'Clinical Skills Lab',
+                        caption: 'Join our lab group',
+                        jpegThumbnail: fakeThumb,
+                    },
+                },
+                messageTimestamp: baseSec + 25,
+            },
+            // Mimi's status mention as bare protocolMessage type 25 (previously dropped!)
+            {
+                key: { id: 'SM_PROTO25', remoteJid: GROUP_JID, fromMe: false },
+                participant: MIMI_LID,
+                pushName: 'Mimi',
+                message: {
+                    protocolMessage: {
+                        key: { remoteJid: 'status@broadcast', id: 'ST_MIMI_1', fromMe: false },
+                        type: 25,
+                    },
+                },
+                messageTimestamp: baseSec + 30,
+            },
+            // Wrapped groupStatusMentionMessage
+            {
+                key: { id: 'SM_WRAPPER', remoteJid: GROUP_JID, fromMe: false },
+                participant: BSHOP_PN,
+                message: {
+                    groupStatusMentionMessage: {
+                        message: {
+                            protocolMessage: {
+                                key: { remoteJid: 'status@broadcast', id: 'ST_BSHOP_1', fromMe: false },
+                                type: 25,
+                            },
+                        },
+                    },
+                },
+                messageTimestamp: baseSec + 35,
+            },
+            // HistorySync status mention stub 210 with quotedStatus thumbnail
+            {
+                key: { id: 'SM_STUB210', remoteJid: GROUP_JID, fromMe: false },
+                participant: MIMI_LID,
+                messageStubType: 210,
+                statusMentionMessageInfo: {
+                    quotedStatus: {
+                        imageMessage: { caption: 'Check this', jpegThumbnail: fakeThumb },
+                    },
+                },
+                messageTimestamp: baseSec + 40,
+            },
+            // Document with pageCount & fileLength
+            {
+                key: { id: 'DOC_RESP', remoteJid: GROUP_JID, fromMe: false },
+                participant: BSHOP_PN,
+                message: {
+                    documentMessage: {
+                        fileName: 'Diagnostics procedures for respiratory system.docx',
+                        mimetype: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                        fileLength: 24576,
+                        pageCount: 24,
+                    },
+                },
+                messageTimestamp: baseSec + 50,
+            },
+        ],
+    });
+
+    const res = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_JID)}`);
+    const byId = new Map(res.messages.map((m) => [m.id, m]));
+
+    // 1. Group header participant subtitle & pinned message banner
+    assert.ok(res.groupAccess?.participantsPreview?.includes('Ify Digital Agency'), 'group subtitle includes saved member names');
+    assert.ok(res.groupAccess?.participantsPreview?.includes('You'), 'group subtitle includes You');
+    assert.equal(res.pinnedMessage?.msgId, 'BANK_PIN_TARGET');
+    assert.equal(res.pinnedMessage?.text, '1916671131 Access bank');
+    assert.ok(!byId.has('PIN_FRAME_1'), 'pinInChatMessage control frame stays hidden from bubble list');
+
+    // 2. Group invite link previews hydrated via groupGetInviteInfo
+    const inv3 = byId.get('INV_3');
+    assert.equal(inv3?.groupInvite?.code, CODE_3);
+    assert.equal(inv3?.groupInvite?.name, 'Group 3 Reproductive health');
+    assert.equal(inv3?.groupInvite?.urlOnly, true);
+
+    const inv4 = byId.get('INV_4');
+    assert.equal(inv4?.groupInvite?.code, CODE_4);
+    assert.equal(inv4?.groupInvite?.name, 'Group 4 (Reproductive Health)');
+    assert.equal(inv4?.groupInvite?.urlOnly, false);
+
+    const invNative = byId.get('INV_NATIVE');
+    assert.equal(invNative?.groupInvite?.code, 'NATIVEINVITECODE12345');
+    assert.equal(invNative?.groupInvite?.name, 'Clinical Skills Lab');
+    assert.equal(invNative?.groupInvite?.groupJid, '120363777888999@g.us');
+    assert.ok(invNative?.groupInvite?.thumbnail?.startsWith('data:image/jpeg;base64,'));
+
+    // 3. Status mention messages (protocol type 25, wrapper & stub 210) render as real user cards
+    const smProto = byId.get('SM_PROTO25');
+    assert.ok(smProto, 'protocolMessage type 25 (STATUS_MENTION_MESSAGE) is no longer dropped');
+    assert.equal(smProto?.system, false);
+    assert.equal(smProto?.statusMention?.isGroup, true);
+    assert.equal(smProto?.statusMention?.posterLabel, "+234 805 888 5649's status");
+    assert.equal(smProto?.senderIsPush, true);
+    assert.equal(smProto?.senderPhone, '+234 805 888 5649');
+
+    const smWrap = byId.get('SM_WRAPPER');
+    assert.ok(smWrap, 'groupStatusMentionMessage wrapper is captured');
+    assert.equal(smWrap?.system, false);
+    assert.equal(smWrap?.statusMention?.isGroup, true);
+    assert.equal(smWrap?.statusMention?.posterLabel, "Bshop's status");
+
+    const smStub = byId.get('SM_STUB210');
+    assert.ok(smStub, 'HistorySync stub 210 (STATUS_MENTION) is captured');
+    assert.equal(smStub?.system, false);
+    assert.equal(smStub?.statusMention?.isGroup, true);
+    assert.ok(smStub?.statusMention?.thumbnail?.startsWith('data:image/jpeg;base64,'), 'quotedStatus thumbnail extracted');
+
+    // 4. Document exposes size & pageCount
+    const doc = byId.get('DOC_RESP');
+    assert.equal(doc?.media?.kind, 'document');
+    assert.equal(doc?.media?.size, 24576);
+    assert.equal(doc?.media?.pageCount, 24);
+
+    // 5. POST /api/group/join calls groupAcceptInvite
+    const joinRes = await ctx.post('/api/group/join', { code: CODE_3 });
+    assert.equal(joinRes.status, 200);
+    assert.equal(joinRes.json.ok, true);
+    assert.equal(acceptedCode, CODE_3);
+    assert.equal(joinRes.json.jid, '120363999000111@g.us');
+    assert.equal(joinRes.json.name, 'Group 3 Reproductive health');
+
+    // 6. Unpinning clears the pinned banner
+    ctx.handle.logMessage({
+        key: { id: 'UNPIN_FRAME_1', remoteJid: GROUP_JID, fromMe: false },
+        participant: IFY_PN,
+        message: {
+            pinInChatMessage: {
+                key: { id: 'BANK_PIN_TARGET', remoteJid: GROUP_JID, fromMe: false },
+                type: 2,
+                senderTimestampMs: (baseSec + 80) * 1000,
+            },
+        },
+        messageTimestamp: baseSec + 80,
+    });
+    const resAfterUnpin = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_JID)}`);
+    assert.equal(resAfterUnpin.pinnedMessage, null, 'UNPIN_FOR_ALL clears the pinned message banner');
+
+    // 7. POST /api/pin persists pinned message and survives restart (also tests dbRowToDto fallback)
+    const pinApiRes = await ctx.post('/api/pin', { jid: GROUP_JID, msgId: 'BANK_PIN_TARGET', pin: true });
+    assert.equal(pinApiRes.status, 200);
+    assert.equal(pinApiRes.json.ok, true);
+    assert.equal(sentPins.length, 1);
+    } finally {
+        await ctx.cleanup(true);
+    }
+
+    const ctx2 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx2.cleanup(true));
+
+    const resRestart = await ctx2.get(`/api/messages?jid=${encodeURIComponent(GROUP_JID)}`);
+    const byId2 = new Map(resRestart.messages.map((m) => [m.id, m]));
+    assert.equal(resRestart.pinnedMessage?.msgId, 'BANK_PIN_TARGET', 'pinned message persists across restart');
+    assert.equal(byId2.get('SM_PROTO25')?.statusMention?.isGroup, true, 'statusMention persists across restart');
+    assert.ok(byId2.get('SM_STUB210')?.statusMention?.thumbnail?.startsWith('data:image/jpeg;base64,'), 'statusMention thumbnail persists across restart');
+    assert.equal(byId2.get('INV_3')?.groupInvite?.code, CODE_3, 'groupInvite persists across restart');
+    assert.equal(byId2.get('INV_3')?.groupInvite?.name, 'Group 3 Reproductive health', 'groupInvite hydrates after restart');
+    assert.equal(byId2.get('INV_NATIVE')?.groupInvite?.name, 'Clinical Skills Lab', 'native groupInvite persists across restart');
+});
+
 
 
 

@@ -57,6 +57,8 @@ export const state = {
   groupCanSend: null,
   groupAnnounce: false,
   groupAmAdmin: false,
+  groupParticipantsPreview: '',
+  pinnedMessage: null,
   pendingRequestsCount: 0,
   dismissedJoinBanners: new Set(),
 

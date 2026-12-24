@@ -50,7 +50,7 @@ const {
     quotedDescriptor, editedTextFromProtocol, digits, msgSenderOf, protoTypeOf, secretEditOf,
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
-    memberLabelOf, isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
+    memberLabelOf, statusMentionOf, groupInviteOf, isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
 const { proto: waProto } = require('@whiskeysockets/baileys');
@@ -2279,37 +2279,70 @@ function attachChatUI(app, deps) {
         return null;
     }
 
-    // Resolve the display label for an incoming group sender (or group quoted sender):
-    // 1. Saved address-book contact name (wins over raw push names).
-    // 2. Clean non-numeric push name from the message, contacts notify, phonebook, or prior messages.
+    // Human-readable international phone format for unsaved group headers & status cards
+    // (e.g. 2348058885649 -> "+234 805 888 5649", 15551234567 -> "+1 555 123 4567").
+    function formatPhonePretty(raw) {
+        const d = String(raw || '').replace(/\D+/g, '');
+        if (!d) return '';
+        if (d.length === 13 && d.startsWith('234')) {
+            return `+234 ${d.slice(3, 6)} ${d.slice(6, 9)} ${d.slice(9)}`;
+        }
+        if (d.length === 11 && d.startsWith('1')) {
+            return `+1 ${d.slice(1, 4)} ${d.slice(4, 7)} ${d.slice(7)}`;
+        }
+        if (d.length >= 10 && d.length <= 15) {
+            const ccLen = d.length >= 12 ? 3 : (d.length === 11 ? 2 : 1);
+            const cc = d.slice(0, ccLen);
+            const rest = d.slice(ccLen);
+            const chunks = rest.length >= 9
+                ? [rest.slice(0, 3), rest.slice(3, 6), rest.slice(6)]
+                : [rest.slice(0, 3), rest.slice(3)];
+            return `+${cc} ${chunks.filter(Boolean).join(' ')}`;
+        }
+        return `+${d}`;
+    }
+
+    // Resolve structured display details for an incoming group sender:
+    // 1. Saved address-book contact name (isSaved: true, no "~" prefix).
+    // 2. Clean non-numeric push name (isPush: true, plus linked pretty phone when known).
     // 3. Formatted +phone number when a PN JID is known (preferring PN over raw LID).
-    // Never returns a group JID (@g.us) or blank/invisible characters.
-    function resolveGroupSenderName(senderJid, rawPushName) {
+    function resolveGroupSenderInfo(senderJid, rawPushName) {
         const raw = String(senderJid || '').trim();
-        if (raw && !raw.endsWith('@g.us') && !raw.endsWith('@newsletter')) {
+        const valid = !!raw && !raw.endsWith('@g.us') && !raw.endsWith('@newsletter');
+        const cands = valid
+            ? Array.from(new Set([canonicalChat(raw), raw, ...getJidMap().related(raw)].filter(
+                (c) => c && !c.endsWith('@g.us') && !c.endsWith('@newsletter')
+            )))
+            : [];
+        const pn = cands.find((c) => c.endsWith('@s.whatsapp.net') && digits(c)) || '';
+        const pnDigits = pn ? digits(pn) : '';
+        const phonePretty = pnDigits ? formatPhonePretty(pnDigits) : '';
+
+        if (valid) {
             const saved = savedContactName(raw);
-            if (saved) return saved;
+            if (saved) return { name: saved, isSaved: true, isPush: false, phonePretty, pnJid: pn };
         }
         const cleanMsgPush = cleanDisplayName(rawPushName || '');
-        if (cleanMsgPush && !/^\+?\d{6,}$/.test(cleanMsgPush)) return cleanMsgPush;
-        if (raw && !raw.endsWith('@g.us') && !raw.endsWith('@newsletter')) {
-            const canon = canonicalChat(raw);
-            const cands = Array.from(new Set([canon, raw, ...getJidMap().related(raw)].filter(
-                (c) => c && !c.endsWith('@g.us') && !c.endsWith('@newsletter')
-            )));
-            for (const c of cands) {
-                const n = cleanDisplayName(notifyNames.get(c) || '');
-                if (n) return n;
-                const pb = chatStore.phonebookEntry?.(c);
-                const pbName = pb?.name ? cleanDisplayName(pb.name) : '';
-                if (pbName) return pbName;
-                const sn = cleanDisplayName(chatStore.senderName?.(c) || '');
-                if (sn) return sn;
-            }
-            const pn = cands.find((c) => c.endsWith('@s.whatsapp.net') && digits(c));
-            if (pn) return `+${digits(pn)}`;
+        if (cleanMsgPush && !/^\+?\d{6,}$/.test(cleanMsgPush)) {
+            return { name: cleanMsgPush, isSaved: false, isPush: true, phonePretty, pnJid: pn };
         }
-        return cleanMsgPush || '';
+        for (const c of cands) {
+            const n = cleanDisplayName(notifyNames.get(c) || '');
+            if (n) return { name: n, isSaved: false, isPush: true, phonePretty, pnJid: pn };
+            const pb = chatStore.phonebookEntry?.(c);
+            const pbName = pb?.name ? cleanDisplayName(pb.name) : '';
+            if (pbName) return { name: pbName, isSaved: !!pb?.saved, isPush: !pb?.saved, phonePretty, pnJid: pn };
+            const sn = cleanDisplayName(chatStore.senderName?.(c) || '');
+            if (sn) return { name: sn, isSaved: false, isPush: true, phonePretty, pnJid: pn };
+        }
+        if (pnDigits) {
+            return { name: `+${pnDigits}`, isSaved: false, isPush: false, phonePretty, pnJid: pn };
+        }
+        return { name: cleanMsgPush || '', isSaved: false, isPush: false, phonePretty, pnJid: pn };
+    }
+
+    function resolveGroupSenderName(senderJid, rawPushName) {
+        return resolveGroupSenderInfo(senderJid, rawPushName).name;
     }
 
     function viewOnceFromTextFallback(text) {
@@ -2460,12 +2493,22 @@ function attachChatUI(app, deps) {
         const vo = (meta.viewOnce && typeof meta.viewOnce === 'object')
             ? { ...meta.viewOnce, canView: false }
             : viewOnceFromTextFallback(r.text);
-        const system = !!(meta.system || (!r.fromMe && !vo && isSystemNoticeText(r.text)));
+        const system = !meta.statusMention && !!(meta.system || (!r.fromMe && !vo && isSystemNoticeText(r.text)));
         const text = system && r.text ? normalizeStubNoticeText(r.text) : r.text;
         const channel = meta.channel || null;
-        const hidden = !vo && !meta.poll && text === '· Unsupported message ·';
+        const legacySmMatch = typeof text === 'string' && text.startsWith('◎ @ ');
+        const statusMention = meta.statusMention || (legacySmMatch ? {
+            isGroup: !!(r.chatJid && String(r.chatJid).endsWith('@g.us')) || /this group was mentioned/i.test(text),
+            statusId: null,
+            thumbnail: null,
+            statusText: '',
+        } : null);
+        const groupInvite = meta.groupInvite || groupInviteOf(null, text) || null;
+        const hidden = !vo && !meta.poll && !statusMention && text === '· Unsupported message ·';
         return {
             ...r, text, chatJid: undefined, media: null, viewOnce: vo, system,
+            statusMention,
+            groupInvite,
             memberLabel: meta.memberLabel || null,
             status: meta.status ?? null,
             // Stored reactions are { emoji, senders }; the page expects { emoji, count, byMe }.
@@ -2476,6 +2519,92 @@ function attachChatUI(app, deps) {
             mentions: Array.isArray(meta.mentions) ? meta.mentions : [],
             forwarded: !!(meta.forwarded || channel), channel, poll: null, hidden,
         };
+    }
+
+    // Group invite code metadata cache (`chat.whatsapp.com/<code>` -> { subject, id, ... }).
+    const inviteInfoCache = new Map();
+    const INVITE_INFO_TTL = 30 * 60 * 1000;
+    const INVITE_INFO_RETRY = 2 * 60 * 1000;
+
+    async function resolveGroupInviteInfo(code) {
+        const clean = String(code || '').trim();
+        if (!/^[A-Za-z0-9]{15,30}$/.test(clean)) return null;
+        const hit = inviteInfoCache.get(clean);
+        if (hit && Date.now() - hit.ts < (hit.ok ? INVITE_INFO_TTL : INVITE_INFO_RETRY)) return hit.value;
+        const sock = getSock();
+        if (!sock || typeof sock.groupGetInviteInfo !== 'function') return null;
+        try {
+            const meta = await withTimeout(sock.groupGetInviteInfo(clean), 2500);
+            const name = cleanDisplayName(meta?.subject || '') || '';
+            const val = {
+                name,
+                groupJid: meta?.id ? String(meta.id) : null,
+                size: typeof meta?.size === 'number' ? meta.size : null,
+            };
+            inviteInfoCache.set(clean, { ts: Date.now(), ok: true, value: val });
+            return val;
+        } catch (_) {
+            inviteInfoCache.set(clean, { ts: Date.now(), ok: false, value: null });
+            return null;
+        }
+    }
+
+    async function hydrateGroupInvites(dtos) {
+        if (!Array.isArray(dtos) || !dtos.length) return;
+        const needCodes = [];
+        for (const d of dtos) {
+            if (d.groupInvite && d.groupInvite.code && !d.groupInvite.name) {
+                if (!needCodes.includes(d.groupInvite.code)) needCodes.push(d.groupInvite.code);
+            }
+        }
+        if (!needCodes.length) return;
+        const toFetch = needCodes.slice(0, 6);
+        const resolved = new Map();
+        await Promise.race([
+            Promise.allSettled(toFetch.map(async (code) => {
+                const info = await resolveGroupInviteInfo(code);
+                if (info) resolved.set(code, info);
+            })),
+            new Promise((r) => setTimeout(r, 1500)),
+        ]);
+        for (const d of dtos) {
+            if (!d.groupInvite || !d.groupInvite.code) continue;
+            const info = resolved.get(d.groupInvite.code) || inviteInfoCache.get(d.groupInvite.code)?.value;
+            if (info) {
+                d.groupInvite = {
+                    ...d.groupInvite,
+                    name: d.groupInvite.name || info.name || '',
+                    groupJid: d.groupInvite.groupJid || info.groupJid || null,
+                    size: info.size ?? d.groupInvite.size ?? null,
+                };
+            }
+        }
+    }
+
+    // Track pin-in-chat control frames (both live `pinInChatMessage` and HistorySync `msg.pinInChat`).
+    function recordPinInChat(chatJid, pinObj, fallbackTs) {
+        try {
+            const canon = canonicalChat(chatJid || pinObj?.key?.remoteJid);
+            const targetId = pinObj?.key?.id ? String(pinObj.key.id) : '';
+            if (!canon || !targetId) return;
+            const rawType = pinObj?.type;
+            const isPin = rawType === 1 || rawType === 'PIN_FOR_ALL';
+            const isUnpin = rawType === 2 || rawType === 'UNPIN_FOR_ALL' || rawType === 0;
+            const ts = toTsMs(pinObj?.senderTimestampMs) || fallbackTs || Date.now();
+            if (isUnpin) {
+                chatStore.clearPinnedMsg?.(canon, targetId);
+                return;
+            }
+            if (!isPin) return;
+            const durSec = Number(pinObj?.messageAddOnContextInfo?.messageAddOnDurationInSecs) || 0;
+            const expiresTs = durSec > 0 ? ts + durSec * 1000 : 0;
+            let text = lookupMessageText(canon, targetId);
+            if (!text) {
+                const idx = chatStore.getIndexed?.(canon, targetId);
+                if (idx?.text) text = idx.text;
+            }
+            chatStore.setPinnedMsg?.(canon, { msgId: targetId, text: text || '', ts, expiresTs });
+        } catch (_) {}
     }
 
     // Fill missing ticks (status == null) on outgoing messages in self-chat and 1:1 DMs:
@@ -2530,10 +2659,15 @@ function attachChatUI(app, deps) {
             }
             // Saved address-book contact names always win over raw WhatsApp pushNames
             // on both incoming sender labels and quoted reply cards.
+            let senderInfo = null;
             if (!d.fromMe && !d.system) {
                 if (isGroup) {
-                    const resolved = resolveGroupSenderName(d.sender, d.pushName);
-                    if (resolved) d.pushName = resolved;
+                    senderInfo = resolveGroupSenderInfo(d.sender, d.pushName);
+                    if (senderInfo.name) d.pushName = senderInfo.name;
+                    if (senderInfo.isPush) {
+                        d.senderIsPush = true;
+                        if (senderInfo.phonePretty) d.senderPhone = senderInfo.phonePretty;
+                    }
                     if (d.sender) {
                         const senderCanon = canonicalChat(d.sender);
                         d.avatarJid = (senderCanon && !senderCanon.endsWith('@g.us')) ? senderCanon : d.sender;
@@ -2550,6 +2684,27 @@ function attachChatUI(app, deps) {
                 } else if (dmSavedName) {
                     d.pushName = dmSavedName;
                 }
+            }
+            if (d.statusMention) {
+                const sm = { ...d.statusMention };
+                if (d.fromMe) {
+                    sm.posterLabel = 'Your status';
+                } else if (isGroup) {
+                    const who = (senderInfo?.isSaved && senderInfo.name)
+                        ? senderInfo.name
+                        : (senderInfo?.phonePretty || senderInfo?.name || d.pushName || '');
+                    sm.posterLabel = who ? `${who}'s status` : 'Status update';
+                    sm.posterJid = d.avatarJid || d.sender || '';
+                } else {
+                    const who = dmSavedName || chatDisplayName(canon, null) || formatPhonePretty(digits(canon));
+                    sm.posterLabel = who ? `${who}'s status` : 'Status update';
+                    sm.posterJid = canon;
+                }
+                if (!sm.thumbnail && sm.statusId) {
+                    const rawStatus = chatStore.getRaw?.('status@broadcast', sm.statusId);
+                    if (rawStatus) sm.hasStatusMedia = true;
+                }
+                d.statusMention = sm;
             }
             if (!d.system && !d.deleted && d.text) {
                 const mm = buildMentionMap(d.text, d.mentions, mine);
@@ -2654,6 +2809,7 @@ function attachChatUI(app, deps) {
             if (jid.endsWith('@g.us')) await groupAccess(jid);
             applyDmStatusInference(oldDtos, canonJid);
             enrichQuotedNames(oldDtos, jids, canonJid, mineOld);
+            await hydrateGroupInvites(oldDtos);
             return res.json({
                 ok: true, jid, history: true, hasMore,
                 messages: oldDtos,
@@ -2707,6 +2863,7 @@ function attachChatUI(app, deps) {
         const access = jid.endsWith('@g.us') ? await groupAccess(jid) : null;
         applyDmStatusInference(dtos, canonJid);
         enrichQuotedNames(dtos, jids, canonJid, mine);
+        await hydrateGroupInvites(dtos);
         // Cursor = oldest message on screen. With nothing in memory, ask the
         // index for anything at all, so chats that only exist in SQLite still page.
         const cursorTs = dtos.length ? (dtos[0].ts || 0) : Number.MAX_SAFE_INTEGER;
@@ -2726,11 +2883,28 @@ function attachChatUI(app, deps) {
             const meta = await loadChannelMeta(jid);
             if (meta?.name) channelInfo = { name: meta.name };
         }
+        let pinnedMessage = chatStore.getPinnedMsg?.(canonJid) || null;
+        if (pinnedMessage && !pinnedMessage.text && pinnedMessage.msgId) {
+            const foundText = lookupMessageText(canonJid, pinnedMessage.msgId)
+                || chatStore.getIndexed?.(canonJid, pinnedMessage.msgId)?.text
+                || '';
+            if (foundText) {
+                pinnedMessage = { ...pinnedMessage, text: foundText };
+                chatStore.setPinnedMsg?.(canonJid, pinnedMessage);
+            }
+        }
         res.json({
             ok: true,
             jid,
-            groupAccess: access ? { announce: access.announce, amAdmin: access.amAdmin, canSend: access.canSend, known: access.known } : null,
+            groupAccess: access ? {
+                announce: access.announce,
+                amAdmin: access.amAdmin,
+                canSend: access.canSend,
+                known: access.known,
+                participantsPreview: access.participantsPreview || '',
+            } : null,
             pendingRequestsCount,
+            pinnedMessage,
             channelInfo,
             blocked,
             isBusiness,
@@ -2979,9 +3153,46 @@ function attachChatUI(app, deps) {
             await sock.sendMessage(found.msg.key.remoteJid, {
                 pin: { type: pin ? 1 : 0, time: 86400, key: found.msg.key },
             });
+            const canonPin = canonicalChat(found.msg.key.remoteJid);
+            if (pin) {
+                const text = String(messageText(found.msg, { resolveName: resolveStubActorName }) || '').slice(0, 240);
+                chatStore.setPinnedMsg?.(canonPin, { msgId, text, ts: Date.now(), expiresTs: Date.now() + 86400 * 1000 });
+            } else {
+                chatStore.clearPinnedMsg?.(canonPin, msgId);
+            }
+            emitEvent('message', { jid: canonPin });
             res.json({ ok: true });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
+        }
+    });
+
+    // Accept a WhatsApp group invite link (`chat.whatsapp.com/<code>`) from a Group invite card.
+    app.post('/api/group/join', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const code = String(req.body?.code || '').trim();
+            if (!/^[A-Za-z0-9]{15,30}$/.test(code)) {
+                return res.status(400).json({ ok: false, error: 'invalid invite code' });
+            }
+            const sock = getSock();
+            if (!sock || typeof sock.groupAcceptInvite !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            const joinedJid = await withTimeout(sock.groupAcceptInvite(code), 10000);
+            let name = '';
+            if (joinedJid && typeof sock.groupMetadata === 'function') {
+                try {
+                    const meta = await withTimeout(sock.groupMetadata(joinedJid), 4000);
+                    if (meta) {
+                        handleGroups([meta], 'join');
+                        name = cleanDisplayName(meta.subject || '') || '';
+                    }
+                } catch (_) {}
+            }
+            emitEvent('chats', { jid: joinedJid || '', action: 'join' });
+            res.json({ ok: true, jid: joinedJid || null, name });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || 'Could not join group' });
         }
     });
 
@@ -3932,7 +4143,26 @@ function attachChatUI(app, deps) {
             }
             const inner = unwrapMessage(msg?.message || {});
             rememberSecret(msg, inner);
-            if (inner.protocolMessage) {
+            // Track live & synced pin-in-chat updates (before silent control frames are dropped).
+            if (inner.pinInChatMessage) {
+                recordPinInChat(msg?.key?.remoteJid, inner.pinInChatMessage, msgTs(msg));
+                if (!silent) emitEvent('message', { jid: canonicalChat(msg?.key?.remoteJid) });
+            } else if (msg?.pinInChat) {
+                recordPinInChat(msg?.key?.remoteJid, msg.pinInChat, msgTs(msg));
+            }
+            if (Array.isArray(msg?.messageAddOns)) {
+                for (const addon of msg.messageAddOns) {
+                    const pinM = addon?.messageAddOn?.pinInChatMessage;
+                    if (pinM) {
+                        recordPinInChat(
+                            msg?.key?.remoteJid,
+                            { ...pinM, messageAddOnContextInfo: addon.addOnContextInfo || pinM.messageAddOnContextInfo },
+                            toTsMs(addon.senderTimestampMs) || msgTs(msg)
+                        );
+                    }
+                }
+            }
+            if (inner.protocolMessage && protoTypeOf(inner.protocolMessage) !== 25) {
                 handleProtocol(inner, msg);
                 if (!silent) emitEvent('message', { jid: canonicalChat(msg?.key?.remoteJid) });
                 return;
@@ -3994,16 +4224,20 @@ function attachChatUI(app, deps) {
                 const fwdFlag = isForwardedMsg(inner);
                 const msgMentions = extractMentions(inner);
                 const mLabel = canon.endsWith('@g.us') ? memberLabelOf(inner) : null;
+                const sMention = statusMentionOf(msg, inner);
+                const gInvite = groupInviteOf(inner, messageText(msg, textOpts));
                 if (mLabel) {
                     const sJid = msg.key?.fromMe ? (myPnJid() || myLidJid()) : (msg.key?.participant || msg.participant);
                     if (sJid) recordMemberLabel(canon, sJid, mLabel, msg.key?.participantAlt);
                 }
-                if (fwdChan || fwdFlag || msgMentions.length || mLabel) {
+                if (fwdChan || fwdFlag || msgMentions.length || mLabel || sMention || gInvite) {
                     const patch = {};
                     if (fwdFlag) patch.forwarded = true;
                     if (fwdChan) patch.channel = fwdChan;
                     if (msgMentions.length) patch.mentions = msgMentions;
                     if (mLabel) patch.memberLabel = mLabel;
+                    if (sMention) patch.statusMention = sMention;
+                    if (gInvite) patch.groupInvite = gInvite;
                     chatStore.setMsgMeta(canon, msgId, patch);
                 }
                 const q = quotedFromContext(inner);
@@ -4121,11 +4355,25 @@ function attachChatUI(app, deps) {
                     groupWarned.add(jid);
                     log(`[ WEB ] Admin-only group ${digits(jid)}: owner not found among members, sending blocked`, 'yellow');
                 }
-                groupLastKnown.set(jid, { announce, amAdmin });
-                value = { isGroup: true, known: true, announce, amAdmin, canSend: !announce || amAdmin };
+                // Build WhatsApp-style participant subtitle ("Ify Digital Agency, Maket Sell..., You").
+                const previewNames = [];
+                for (const p of (meta?.participants || [])) {
+                    if (previewNames.length >= 6) break;
+                    const pIds = [p?.phoneNumber, p?.id, p?.lid].filter(Boolean).map(String);
+                    if (pIds.some((x) => mine.has(digits(x)))) continue;
+                    const pick = pIds.find((x) => x.endsWith('@s.whatsapp.net')) || pIds[0];
+                    if (!pick) continue;
+                    const info = resolveGroupSenderInfo(pick, '');
+                    const lbl = info.isSaved ? info.name : (info.isPush ? `~ ${info.name}` : (info.phonePretty || info.name));
+                    if (lbl && !previewNames.includes(lbl)) previewNames.push(lbl);
+                }
+                if (me) previewNames.push('You');
+                const participantsPreview = previewNames.join(', ');
+                groupLastKnown.set(jid, { announce, amAdmin, participantsPreview });
+                value = { isGroup: true, known: true, announce, amAdmin, canSend: !announce || amAdmin, participantsPreview };
             } catch (_) {
                 const last = groupLastKnown.get(jid);
-                if (last) value = { isGroup: true, known: false, announce: last.announce, amAdmin: last.amAdmin, canSend: !last.announce || last.amAdmin };
+                if (last) value = { isGroup: true, known: false, announce: last.announce, amAdmin: last.amAdmin, canSend: !last.announce || last.amAdmin, participantsPreview: last.participantsPreview || '' };
             }
         }
         groupAccessCache.set(jid, { ts: Date.now(), value });

@@ -230,6 +230,7 @@ const STUB_TYPE_NAMES = {
     GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST: 144,
     GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: 172,
     GROUP_DEACTIVATED: 203,
+    STATUS_MENTION: 210,
 };
 
 // Group & contact lifecycle stubs rendered as centered system pills in the thread (matches WhatsApp).
@@ -469,13 +470,113 @@ function boldItalic(text) {
     });
 }
 
-// Protocol types arrive as numbers (0, 14, 30) or as enum names ("REVOKE", "MESSAGE_EDIT", "GROUP_MEMBER_LABEL_CHANGE").
-const PROTO_TYPE_NAMES = { REVOKE: 0, MESSAGE_EDIT: 14, GROUP_MEMBER_LABEL_CHANGE: 30 };
+// Protocol types arrive as numbers (0, 14, 25, 30) or as enum names.
+const PROTO_TYPE_NAMES = { REVOKE: 0, MESSAGE_EDIT: 14, STATUS_MENTION_MESSAGE: 25, GROUP_MEMBER_LABEL_CHANGE: 30 };
 function protoTypeOf(proto) {
     const t = proto?.type;
     if (typeof t === 'number') return t;
     if (typeof t === 'string' && t in PROTO_TYPE_NAMES) return PROTO_TYPE_NAMES[t];
     return NaN;
+}
+
+// Convert a small protobuf jpegThumbnail (Buffer, Uint8Array, base64 string, or plain
+// numeric-keyed object) into a compact data URI (<= 32 KB). Returns null if absent/invalid.
+function tinyThumbDataUri(raw) {
+    if (!raw) return null;
+    try {
+        let buf = null;
+        if (Buffer.isBuffer(raw)) buf = raw;
+        else if (raw instanceof Uint8Array) buf = Buffer.from(raw);
+        else if (typeof raw === 'string' && raw.length > 16) {
+            if (raw.startsWith('data:image/')) return raw.length <= 45000 ? raw : null;
+            buf = Buffer.from(raw, 'base64');
+        } else if (typeof raw === 'object' && raw.type === 'Buffer' && Array.isArray(raw.data)) {
+            buf = Buffer.from(raw.data);
+        } else if (typeof raw === 'object') {
+            const vals = Object.values(raw);
+            if (vals.length > 16 && vals.length <= 32768 && vals.every((n) => typeof n === 'number')) {
+                buf = Buffer.from(vals);
+            }
+        }
+        if (!buf || buf.length < 16 || buf.length > 32768) return null;
+        return `data:image/jpeg;base64,${buf.toString('base64')}`;
+    } catch (_) {
+        return null;
+    }
+}
+
+// Detect all 4 WhatsApp encodings of a status-mention message (in groups or 1:1 DMs):
+// 1. groupStatusMentionMessage / groupStatusMentionMessageV2
+// 2. statusMentionMessage / statusMentionMessageV2
+// 3. bare protocolMessage { type: 25 (STATUS_MENTION_MESSAGE) }
+// 4. HistorySync WebMessageInfo { messageStubType: 210 (STATUS_MENTION) } or statusMentionMessageInfo
+function statusMentionOf(msg, innerArg) {
+    if (!msg && !innerArg) return null;
+    const inner = innerArg || (msg?.message ? unwrapMessage(msg.message) : {});
+    const grpWrap = inner.groupStatusMentionMessage || inner.groupStatusMentionMessageV2 || null;
+    const dmWrap = inner.statusMentionMessage || inner.statusMentionMessageV2 || null;
+    const bareProto = inner.protocolMessage && protoTypeOf(inner.protocolMessage) === 25 ? inner.protocolMessage : null;
+    const stubIsMention = stubCodeOf(msg?.messageStubType) === 210;
+    const info = msg?.statusMentionMessageInfo || null;
+    if (!grpWrap && !dmWrap && !bareProto && !stubIsMention && !info) return null;
+
+    const proto = grpWrap?.message?.protocolMessage || dmWrap?.message?.protocolMessage || bareProto || null;
+    const remote = String(msg?.key?.remoteJid || '');
+    const isGroup = !!(grpWrap || remote.endsWith('@g.us'));
+    const statusId = proto?.key?.id ? String(proto.key.id) : null;
+    let thumbnail = null;
+    let statusText = '';
+    if (info?.quotedStatus && typeof info.quotedStatus === 'object') {
+        const qs = unwrapMessage(info.quotedStatus);
+        const qThumb = qs.imageMessage?.jpegThumbnail || qs.videoMessage?.jpegThumbnail || qs.extendedTextMessage?.jpegThumbnail || null;
+        thumbnail = tinyThumbDataUri(qThumb);
+        statusText = cleanDisplayName(qs.conversation || qs.extendedTextMessage?.text || qs.imageMessage?.caption || qs.videoMessage?.caption || '').slice(0, 120);
+    }
+    return {
+        isGroup,
+        statusId,
+        thumbnail,
+        statusText,
+    };
+}
+
+const GROUP_INVITE_URL_RE = /https?:\/\/chat\.whatsapp\.com\/(?:invite\/)?([A-Za-z0-9]{15,30})(?:[/?#][^\s<>"'`]*)?/i;
+
+// Extract a WhatsApp group invite card from either a native groupInviteMessage,
+// an extendedTextMessage carrying a chat.whatsapp.com invite link, or plain text.
+function groupInviteOf(inner, fallbackText = '') {
+    if (inner?.groupInviteMessage) {
+        const gi = inner.groupInviteMessage;
+        const code = String(gi.inviteCode || '').trim();
+        const name = cleanDisplayName(gi.groupName || '') || '';
+        const groupJid = gi.groupJid ? String(gi.groupJid) : null;
+        if (code || name) {
+            return {
+                code: code || null,
+                name,
+                groupJid,
+                thumbnail: tinyThumbDataUri(gi.jpegThumbnail),
+                urlOnly: !cleanDisplayName(gi.caption || ''),
+            };
+        }
+    }
+    const ext = inner?.extendedTextMessage || null;
+    const text = String(ext?.text || inner?.conversation || fallbackText || '');
+    const m = text.match(GROUP_INVITE_URL_RE) || String(ext?.matchedText || '').match(GROUP_INVITE_URL_RE);
+    if (!m) return null;
+    const matchedUrl = m[0];
+    const code = m[1];
+    let title = cleanDisplayName(ext?.title || '') || '';
+    if (/^whatsapp group invite$/i.test(title)) title = '';
+    const trimmed = text.trim();
+    const urlOnly = !!trimmed && trimmed === matchedUrl;
+    return {
+        code,
+        name: title,
+        groupJid: null,
+        thumbnail: tinyThumbDataUri(ext?.jpegThumbnail),
+        urlOnly,
+    };
 }
 
 // The encrypted-edit block (secretEncryptedMessage) can sit under any wrapper
@@ -515,6 +616,13 @@ function messageText(msg, opts) {
     if (isViewOnceMsg(msg)) {
         return viewOnceLabel(viewOnceInfo(msg));
     }
+    const sm = statusMentionOf(msg);
+    if (sm) {
+        if (sm.isGroup) return '◎ @ This group was mentioned in a status';
+        return msg.key?.fromMe
+            ? '◎ @ You mentioned them in a status'
+            : '◎ @ Mentioned you in a status';
+    }
     if (!msg.message) {
         return msg.messageStubType != null ? formatStubText(msg, opts?.resolveName) : '';
     }
@@ -524,14 +632,6 @@ function messageText(msg, opts) {
     if (inner.richResponseMessage) {
         const richText = extractRichResponseText(inner.richResponseMessage);
         if (richText) return richText;
-    }
-    if (inner.groupStatusMentionMessage || inner.groupStatusMentionMessageV2) {
-        return '◎ @ This group was mentioned in a status';
-    }
-    if (inner.statusMentionMessage || inner.statusMentionMessageV2) {
-        return msg.key?.fromMe
-            ? '◎ @ You mentioned them in a status'
-            : '◎ @ Mentioned you in a status';
     }
     if (inner.ptvMessage) return '🎬 Video note';
     if (inner.eventMessage) {
@@ -633,10 +733,9 @@ function messageText(msg, opts) {
 function mediaKindOf(msg) {
     if (!msg) return null;
     if (isViewOnceMsg(msg)) return 'viewonce';
+    if (statusMentionOf(msg)) return 'statusMention';
     if (!msg.message) return null;
     const inner = unwrapMessage(msg.message);
-    if (inner.groupStatusMentionMessage || inner.groupStatusMentionMessageV2 ||
-        inner.statusMentionMessage || inner.statusMentionMessageV2) return 'statusMention';
     if (inner.imageMessage || inner.albumMessage) return 'image';
     if (inner.videoMessage || inner.ptvMessage) return 'video';
     if (inner.audioMessage) return inner.audioMessage.ptt ? 'ptt' : 'audio';
@@ -890,6 +989,7 @@ const SILENT_ONLY_KEYS = new Set([
 function isSilentRow(m) {
     if (!m || !m.message || typeof m.message !== 'object') return false;
     const inner = unwrapMessage(m.message);
+    if (statusMentionOf(m, inner)) return false;
     if (inner.protocolMessage || findSecretEnc(inner)) return true;
     const keys = Object.keys(inner).filter((k) => inner[k] != null);
     if (!keys.length) return m.messageStubType == null && !isViewOnceMsg(m);
@@ -906,27 +1006,34 @@ function slimMessage(m, meta, meJids, opts) {
     const vo = viewOnceInfo(m, meta);
     const exposeMedia = media && (!vo || vo.canView);
     const reactions = Array.isArray(meta?.reactions) ? meta.reactions : [];
-    const system = !!(meta?.system || isSystemStub(m));
+    const statusMention = statusMentionOf(m, inner) || meta?.statusMention || null;
+    const system = !statusMention && !!(meta?.system || isSystemStub(m));
     const channel = forwardedNewsletterOf(inner) || meta?.channel || null;
     const forwarded = isForwardedMsg(inner) || !!meta?.forwarded || !!channel;
     const memberLabel = memberLabelOf(inner) || meta?.memberLabel || null;
+    const text = meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m, opts)));
+    const groupInvite = groupInviteOf(inner, text) || meta?.groupInvite || null;
     return {
         id: m?.key?.id || '',
         fromMe: !!m?.key?.fromMe,
         sender: msgSenderOf(m),
         pushName: m?.pushName || '',
         memberLabel,
-        text: meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m, opts))),
+        text,
         ts: msgTs(m) || null,
         media: exposeMedia ? {
             kind: media.kind,
             mime: media.mime,
             fileName: media.fileName,
+            size: toLongNumber(media.content?.fileLength) || null,
+            pageCount: Number(media.content?.pageCount) || null,
             seconds: typeof media.content?.seconds === 'number' ? media.content.seconds : null,
             waveform: media.content?.waveform ? Array.from(media.content.waveform) : null,
         } : null,
         viewOnce: vo,
         system,
+        statusMention,
+        groupInvite,
         status: (meta && meta.status != null) ? meta.status : extractMessageStatus(m),
         reactions: reactions.map((r) => ({
             emoji: r.emoji,
@@ -977,6 +1084,9 @@ module.exports = {
     extractMentions,
     forwardedNewsletterOf,
     memberLabelOf,
+    statusMentionOf,
+    groupInviteOf,
+    tinyThumbDataUri,
     isForwardedMsg,
     pollDto,
     editedTextFromProtocol,

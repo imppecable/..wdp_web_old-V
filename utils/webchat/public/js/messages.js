@@ -12,6 +12,7 @@ let callbacks = {
   onInfo: () => {},
   onComposerUpdate: () => {},
   onOpenChat: () => {},
+  onOpenStatus: () => {},
   onMessagesChanged: () => {},
   onToggleBlock: () => {},
 };
@@ -28,7 +29,20 @@ export function initMessages(cbs) {
   bindLightbox();
   bindAdminsModal();
   bindJoinRequestsModal();
+  bindPinnedBanner();
   bindGlobalDismiss();
+}
+
+function bindPinnedBanner() {
+  const bar = $('pinned-msg-bar');
+  if (!bar) return;
+  const go = () => {
+    if (state.pinnedMessage?.msgId) jumpToMessage(state.pinnedMessage.msgId);
+  };
+  bar.addEventListener('click', go);
+  bar.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); }
+  });
 }
 
 export function resetThreadDom() {
@@ -89,8 +103,10 @@ export async function loadMessages(force = false) {
     const suspended = !!r.suspended;
     const groupAnnounce = !!r.groupAccess?.announce;
     const groupAmAdmin = !!r.groupAccess?.amAdmin;
+    const groupParticipantsPreview = String(r.groupAccess?.participantsPreview || '');
+    const pinnedMessage = r.pinnedMessage && r.pinnedMessage.msgId ? r.pinnedMessage : null;
     const pendingRequestsCount = Number(r.pendingRequestsCount) || 0;
-    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|${suspended ? 1 : 0}|${groupAmAdmin ? 1 : 0}|` + JSON.stringify(msgs);
+    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|${suspended ? 1 : 0}|${groupAmAdmin ? 1 : 0}|${pinnedMessage?.msgId || ''}|` + JSON.stringify(msgs);
     const unchanged = !force && sig === lastMemorySig && !state.pending.length;
     lastMemorySig = sig;
     state.memory = msgs;
@@ -99,6 +115,8 @@ export async function loadMessages(force = false) {
     state.currentSuspended = suspended;
     state.groupAnnounce = groupAnnounce;
     state.groupAmAdmin = groupAmAdmin;
+    state.groupParticipantsPreview = groupParticipantsPreview;
+    state.pinnedMessage = pinnedMessage;
     state.pendingRequestsCount = pendingRequestsCount;
     if (r.channelInfo?.name && state.readOnly) {
       state.currentName = r.channelInfo.name;
@@ -111,6 +129,7 @@ export async function loadMessages(force = false) {
     state.lastSeen = r.lastSeen || null;
 
     renderPresence();
+    renderPinnedBanner();
     renderJoinRequestsBanner();
     callbacks.onComposerUpdate();
     if (!unchanged) renderMessages(true);
@@ -144,12 +163,24 @@ export function renderPresence() {
   } else if (state.currentIsGroup) {
     if (state.currentSuspended) text = 'This group is suspended';
     else if (state.groupAnnounce) text = 'only admins can send messages';
-    else text = 'Group conversation';
+    else text = state.groupParticipantsPreview || 'Group conversation';
   } else if (state.readOnly) {
     text = 'WhatsApp Channel';
   }
   if (pc.textContent !== text) pc.textContent = text;
   if (pc.className !== cls) pc.className = cls;
+}
+
+export function renderPinnedBanner() {
+  const bar = $('pinned-msg-bar');
+  const txt = $('pinned-msg-text');
+  if (!bar || !txt) return;
+  const pm = state.pinnedMessage;
+  const show = !!(pm && pm.msgId && pm.text);
+  bar.hidden = !show;
+  if (show && txt.textContent !== pm.text) {
+    txt.textContent = pm.text;
+  }
 }
 
 export function renderJoinRequestsBanner() {
@@ -254,11 +285,14 @@ function rowSignature(m, cont) {
   const isJoinReqSys = !!(m.system && /requested to join\.$/i.test(String(m.text || '').trim()));
   return JSON.stringify([
     m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts, m.sender || '', m.pushName || '',
+    !!m.senderIsPush, m.senderPhone || '',
     m.memberLabel || '', m.avatarJid || '', m.mentionMap || null,
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
-    m.media?.kind || '', m.media?.size || 0,
+    m.media?.kind || '', m.media?.size || 0, m.media?.pageCount || 0,
     !!m.forwarded, m.channel?.jid || '',
+    m.statusMention ? [m.statusMention.posterLabel, m.statusMention.statusId, !!m.statusMention.thumbnail, !!m.statusMention.hasStatusMedia] : null,
+    m.groupInvite ? [m.groupInvite.code, m.groupInvite.name, !!m.groupInvite.urlOnly, !!m.groupInvite.thumbnail] : null,
     isJoinReqSys && state.groupAmAdmin && !state.currentSuspended ? 1 : 0,
   ]);
 }
@@ -486,7 +520,10 @@ function buildMessageRow(m, cont) {
     const senderFallback = hasRealSender
       ? (String(m.sender).endsWith('@s.whatsapp.net') ? '+' + m.sender.split('@')[0] : m.sender.split('@')[0])
       : '';
-    const senderLabel = m.pushName || senderFallback;
+    const rawLabel = m.pushName || senderFallback;
+    const senderLabel = (m.senderIsPush && rawLabel && !rawLabel.startsWith('~') && !rawLabel.startsWith('+'))
+      ? `~ ${rawLabel}`
+      : rawLabel;
     if (senderLabel) {
       const senderRow = el('div', 'msg-sender-row');
       const senderEl = el('span', 'msg-sender', senderLabel);
@@ -496,6 +533,9 @@ function buildMessageRow(m, cont) {
         const tagEl = el('span', 'msg-member-tag', m.memberLabel);
         tagEl.style.setProperty('--tag-color', color);
         senderRow.appendChild(tagEl);
+      }
+      if (m.senderPhone && !isStandaloneSticker) {
+        senderRow.appendChild(el('span', 'msg-sender-phone', m.senderPhone));
       }
       bubble.appendChild(senderRow);
     }
@@ -530,6 +570,13 @@ function buildMessageRow(m, cont) {
 
   if (m.poll) {
     bubble.appendChild(renderPoll(m));
+  } else if (m.statusMention && !m.deleted) {
+    bubble.appendChild(renderStatusMentionCard(m));
+  } else if (m.groupInvite && !m.deleted) {
+    bubble.appendChild(renderGroupInviteCard(m));
+    if (!m.groupInvite.urlOnly && m.text) {
+      bubble.appendChild(renderBodyText(m.text, m.mentionMap));
+    }
   } else if (m.viewOnce && !m.deleted) {
     bubble.appendChild(renderViewOnce(m));
   } else if (m.media && m.media.kind === 'audio' && !m.deleted) {
@@ -563,7 +610,31 @@ function buildMessageRow(m, cont) {
 
   bubble.appendChild(renderMeta(m));
 
-  if (m.channel && m.channel.jid && !m.deleted) {
+  if (m.groupInvite && m.groupInvite.code && !m.deleted) {
+    const joinWrap = el('div', 'bubble-action-wrap');
+    const joinBtn = el('button', 'bubble-action-btn', 'Join group');
+    joinBtn.type = 'button';
+    joinBtn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      if (joinBtn.disabled) return;
+      joinBtn.disabled = true;
+      joinBtn.textContent = 'Joining…';
+      try {
+        const res = await postJson('/api/group/join', { code: m.groupInvite.code });
+        joinBtn.textContent = 'Joined';
+        toast(`Joined ${res.name || m.groupInvite.name || 'group'}`);
+        if (res.jid) {
+          callbacks.onOpenChat(res.jid, res.name || m.groupInvite.name || 'Group', true);
+        }
+      } catch (err) {
+        joinBtn.disabled = false;
+        joinBtn.textContent = 'Join group';
+        toast(err.message || 'Could not join group');
+      }
+    });
+    joinWrap.appendChild(joinBtn);
+    bubble.appendChild(joinWrap);
+  } else if (m.channel && m.channel.jid && !m.deleted) {
     const chanWrap = el('div', 'bubble-action-wrap');
     const chanBtn = el('button', 'bubble-action-btn', 'View channel');
     chanBtn.type = 'button';
@@ -863,16 +934,107 @@ function renderMedia(m) {
     a.href = src;
     a.target = '_blank';
     a.rel = 'noopener';
-    const ic = el('span', 'doc-ico');
-    ic.innerHTML = iconHtml('file');
+    const fileName = m.media.fileName || 'Document';
+    const extMatch = fileName.match(/\.([A-Za-z0-9]{1,6})$/);
+    let ext = extMatch ? extMatch[1].toUpperCase() : '';
+    if (!ext && m.media.mime) {
+      if (/wordprocessingml|msword/i.test(m.media.mime)) ext = 'DOCX';
+      else if (/pdf/i.test(m.media.mime)) ext = 'PDF';
+      else if (/spreadsheetml|excel/i.test(m.media.mime)) ext = 'XLSX';
+      else if (/presentationml|powerpoint/i.test(m.media.mime)) ext = 'PPTX';
+      else if (/zip/i.test(m.media.mime)) ext = 'ZIP';
+    }
+    const badgeInfo = (() => {
+      if (/^DOCX?$/.test(ext)) return { cls: 'doc-word', label: 'W' };
+      if (ext === 'PDF') return { cls: 'doc-pdf', label: 'PDF' };
+      if (/^XLSX?$|^CSV$/.test(ext)) return { cls: 'doc-xls', label: 'X' };
+      if (/^PPTX?$/.test(ext)) return { cls: 'doc-ppt', label: 'P' };
+      return { cls: '', label: '' };
+    })();
+    const ic = el('span', 'doc-ico' + (badgeInfo.cls ? ` ${badgeInfo.cls}` : ''));
+    if (badgeInfo.label) ic.textContent = badgeInfo.label;
+    else ic.innerHTML = iconHtml('file');
     const col = el('div', 'doc-col');
-    col.appendChild(el('span', 'doc-name', m.media.fileName || 'Document'));
-    const sub = [fmtBytes(m.media.size), m.media.mime].filter(Boolean).join(' · ');
-    col.appendChild(el('span', 'doc-sub', sub || 'Tap to download'));
-    a.append(ic, col);
+    col.appendChild(el('span', 'doc-name', fileName));
+    const pageStr = m.media.pageCount > 0 ? `${m.media.pageCount} ${m.media.pageCount === 1 ? 'page' : 'pages'}` : '';
+    const subParts = [pageStr, fmtBytes(m.media.size), ext].filter(Boolean);
+    col.appendChild(el('span', 'doc-sub', subParts.join(' • ') || m.media.mime || 'Tap to download'));
+    const dl = el('span', 'doc-dl');
+    dl.innerHTML = iconHtml('download');
+    a.append(ic, col, dl);
     wrap.appendChild(a);
   }
   return wrap;
+}
+
+function renderStatusMentionCard(m) {
+  const sm = m.statusMention || {};
+  const card = el('div', 'status-mention-card');
+  const col = el('div', 'sm-col');
+  col.appendChild(el('div', 'sm-title', sm.posterLabel || 'Status update'));
+  const sub = el('div', 'sm-sub');
+  const atBadge = el('span', 'sm-at', '@');
+  const subText = sm.isGroup
+    ? 'This group was mentioned.'
+    : (m.fromMe ? 'You mentioned them in a status.' : 'Mentioned you in a status.');
+  sub.append(atBadge, document.createTextNode(subText));
+  col.appendChild(sub);
+  card.appendChild(col);
+
+  const thumbSrc = sm.thumbnail
+    || (sm.hasStatusMedia && sm.statusId
+      ? `/api/media?jid=${encodeURIComponent('status@broadcast')}&id=${encodeURIComponent(sm.statusId)}`
+      : '');
+  if (thumbSrc) {
+    const thumbWrap = el('div', 'sm-thumb-wrap');
+    const img = el('img', 'sm-thumb');
+    img.src = thumbSrc;
+    img.alt = 'Status preview';
+    img.loading = 'lazy';
+    img.addEventListener('error', () => thumbWrap.remove());
+    thumbWrap.appendChild(img);
+    card.appendChild(thumbWrap);
+  }
+
+  card.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const posterJid = sm.posterJid || m.avatarJid || m.sender;
+    const posters = state.updates?.statuses || [];
+    const match = posterJid
+      ? posters.find((p) => p.jid === posterJid || (p.items || []).some((it) => sm.statusId && it.id === sm.statusId))
+      : null;
+    if (match) {
+      callbacks.onOpenStatus(match);
+    } else {
+      toast('Status is no longer available (24h expired)');
+    }
+  });
+  return card;
+}
+
+function renderGroupInviteCard(m) {
+  const gi = m.groupInvite || {};
+  const card = el('div', 'group-invite-card');
+  const avWrap = el('div', 'gi-avatar');
+  if (gi.thumbnail) {
+    const img = el('img', 'gi-thumb');
+    img.src = gi.thumbnail;
+    img.alt = gi.name || 'Group invite';
+    img.addEventListener('error', () => {
+      avWrap.textContent = '';
+      avWrap.innerHTML = iconHtml('brand');
+      avWrap.classList.add('gi-fallback');
+    });
+    avWrap.appendChild(img);
+  } else {
+    avWrap.classList.add('gi-fallback');
+    avWrap.innerHTML = iconHtml('brand');
+  }
+  const col = el('div', 'gi-col');
+  col.appendChild(el('div', 'gi-title', gi.name || 'WhatsApp Group'));
+  col.appendChild(el('div', 'gi-sub', gi.size ? `Group chat invite • ${gi.size} members` : 'Group chat invite'));
+  card.append(avWrap, col);
+  return card;
 }
 
 function renderVoicePlayer(m) {
