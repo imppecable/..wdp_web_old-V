@@ -247,7 +247,7 @@
 <div id="chat-head-menu" class="msg-menu chat-head-menu" role="menu" hidden></div>
 
 <!-- Mute Notifications Modal -->
-<div id="mute-modal" class="modal-backdrop" hidden>
+<div id="mute-modal" class="modal" hidden>
   <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="mute-modal-title">
     <header class="modal-head">
       <h3 id="mute-modal-title">Mute notifications</h3>
@@ -259,15 +259,15 @@
       <label class="mute-opt"><input type="radio" name="mute-dur" value="604800"> <span>1 week</span></label>
       <label class="mute-opt"><input type="radio" name="mute-dur" value="-1"> <span>Always</span></label>
     </div>
-    <footer class="modal-foot">
-      <button class="btn-ghost" data-close-modal="mute-modal" type="button">Cancel</button>
+    <footer class="modal-actions">
+      <button class="btn-secondary" data-close-modal="mute-modal" type="button">Cancel</button>
       <button id="mute-confirm" class="btn-primary" type="button">Mute</button>
     </footer>
   </div>
 </div>
 
 <!-- Add Member Modal -->
-<div id="add-member-modal" class="modal-backdrop" hidden>
+<div id="add-member-modal" class="modal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="add-member-title">
     <header class="modal-head">
       <h3 id="add-member-title">Add member</h3>
@@ -284,7 +284,7 @@
 </div>
 
 <!-- Reactions Breakdown Popup (WhatsApp-style list of who reacted) -->
-<div id="rx-list-modal" class="modal-backdrop rx-list-backdrop" hidden>
+<div id="rx-list-modal" class="modal rx-list-modal" hidden>
   <div class="modal-card rx-list-card" role="dialog" aria-modal="true" aria-label="Message reactions">
     <div class="rx-sheet-handle" aria-hidden="true"></div>
     <div class="rx-list-head">
