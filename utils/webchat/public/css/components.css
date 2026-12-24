@@ -559,6 +559,30 @@
   box-shadow: var(--shadow-bubble);
 }
 
+/* Centered group system pills ("~user left.", "X joined", etc.) — matches WhatsApp */
+.sys-row {
+  display: flex;
+  justify-content: center;
+  margin: 5px 0;
+  padding: 0 12px;
+}
+
+.sys-pill {
+  display: inline-block;
+  max-width: min(84%, 440px);
+  padding: 4px 11px;
+  border-radius: 8px;
+  background: var(--bg-date-pill);
+  color: var(--text-secondary);
+  font-size: 0.73rem;
+  line-height: 1.35;
+  text-align: center;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-shadow: var(--shadow-bubble);
+  user-select: text;
+}
+
 .msg-row {
   display: flex;
   position: relative;
@@ -731,11 +755,59 @@
 }
 
 .quote-text {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 0.78rem;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.quote-vo-ico {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.quote-vo-ico svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* WhatsApp-style View-Once pill ("① Photo" / "Opened") */
+.view-once-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.view-once-pill .view-once-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.view-once-pill.opened {
+  color: var(--text-secondary);
+  font-style: italic;
+  font-weight: 400;
+  cursor: default;
+}
+
+.view-once-pill.opened .view-once-ico {
+  color: var(--text-secondary);
 }
 
 /* Media inside bubbles — reserved boxes prevent layout jumps */

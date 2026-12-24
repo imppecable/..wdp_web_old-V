@@ -218,6 +218,79 @@ const STUB_TYPE_NAMES = {
     CALL_MISSED_GROUP_VIDEO: 46,
 };
 
+// Group lifecycle stubs rendered as centered system pills in the thread (matches WhatsApp).
+const GROUP_SYSTEM_STUB_CODES = new Set([20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 32]);
+
+const SYSTEM_NOTICE_TEXT_RE = /^(?:You left\.|.+ left\.|.+ joined|.+ was removed|.+ is now an admin|.+ is no longer an admin|Group admin updated|Created this group|Changed the group name.*|Changed this group's icon|Reset the group invite link|Changed the group description)$/s;
+
+function isSystemNoticeText(text) {
+    if (typeof text !== 'string') return false;
+    const s = text.trim();
+    if (!s || s.length > 240) return false;
+    return SYSTEM_NOTICE_TEXT_RE.test(s);
+}
+
+// Detect View-Once wrapper or viewOnce flag anywhere inside a raw message payload.
+function isViewOnceContent(m) {
+    let cur = m;
+    for (let i = 0; i < 6 && cur && typeof cur === 'object'; i++) {
+        if (cur.viewOnceMessage || cur.viewOnceMessageV2 || cur.viewOnceMessageV2Extension) return true;
+        if (
+            cur.imageMessage?.viewOnce ||
+            cur.videoMessage?.viewOnce ||
+            cur.ptvMessage?.viewOnce ||
+            cur.audioMessage?.viewOnce ||
+            cur.documentMessage?.viewOnce ||
+            cur.extendedTextMessage?.viewOnce
+        ) {
+            return true;
+        }
+        cur =
+            cur.ephemeralMessage?.message ||
+            cur.documentWithCaptionMessage?.message ||
+            cur.editedMessage?.message ||
+            cur.botForwardedMessage?.message ||
+            cur.botInvokeMessage?.message ||
+            cur.associatedChildMessage?.message ||
+            cur.groupStatusMessage?.message ||
+            cur.groupStatusMessageV2?.message ||
+            null;
+    }
+    return false;
+}
+
+// Live Web companions receive <unavailable type="view_once"/> as msg.key.isViewOnce === true
+// with no msg.message body; wrapped/history rows carry viewOnceMessage* or *.viewOnce === true.
+function isViewOnceMsg(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    if (msg.key?.isViewOnce === true) return true;
+    return isViewOnceContent(msg.message);
+}
+
+function viewOnceLabel(vo) {
+    if (!vo) return '';
+    if (vo.opened) return '① Opened';
+    if (vo.kind === 'image') return '① Photo';
+    if (vo.kind === 'video') return '① Video';
+    if (vo.kind === 'audio') return '① Voice message';
+    return '① View once';
+}
+
+function viewOnceInfo(msg, meta) {
+    const stored = meta?.viewOnce && typeof meta.viewOnce === 'object' ? meta.viewOnce : null;
+    const isVo = isViewOnceMsg(msg) || !!stored;
+    if (!isVo) return null;
+    const inner = unwrapMessage(msg?.message || {});
+    const media = extractMedia(inner);
+    const kind = media?.kind || stored?.kind || 'media';
+    const hasDownloadLoc = !!(media && (media.content?.url || media.content?.directPath || media.content?.mediaKey));
+    const st = (meta && meta.status != null) ? meta.status : extractMessageStatus(msg);
+    const strippedBody = !msg?.key?.isViewOnce && isViewOnceContent(msg?.message) && !hasDownloadLoc;
+    const opened = !!(stored?.opened || st === STATUS.PLAYED || strippedBody);
+    const canView = hasDownloadLoc && !opened;
+    return { kind, opened, canView };
+}
+
 function stubCodeOf(raw) {
     if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
     if (typeof raw === 'string') {
@@ -349,8 +422,18 @@ const NOTICE_TEXT = {
     edited: boldItalic('The message above was edited but June x got you covered') + ' ✏️',
 };
 
+function isSystemStub(msg) {
+    if (!msg || msg.message || msg.messageStubType == null) return false;
+    const code = stubCodeOf(msg.messageStubType);
+    if (!GROUP_SYSTEM_STUB_CODES.has(code)) return false;
+    return !!formatStubText(msg);
+}
+
 function messageText(msg, opts) {
     if (!msg) return '';
+    if (isViewOnceMsg(msg)) {
+        return viewOnceLabel(viewOnceInfo(msg));
+    }
     if (!msg.message) {
         return msg.messageStubType != null ? formatStubText(msg, opts?.resolveName) : '';
     }
@@ -411,7 +494,9 @@ function messageText(msg, opts) {
 
 // Media kind for chat-list preview icons (distinguishes voice notes from music audio).
 function mediaKindOf(msg) {
-    if (!msg || !msg.message) return null;
+    if (!msg) return null;
+    if (isViewOnceMsg(msg)) return 'viewonce';
+    if (!msg.message) return null;
     const inner = unwrapMessage(msg.message);
     if (inner.imageMessage || inner.albumMessage) return 'image';
     if (inner.videoMessage || inner.ptvMessage) return 'video';
@@ -484,13 +569,15 @@ function quotedFromContext(inner) {
     const ctx = firstContext(inner);
     if (!ctx || (!ctx.stanzaId && !ctx.quotedMessage)) return null;
     const qm = ctx.quotedMessage || {};
+    const viewOnce = isViewOnceContent(qm);
     const media = extractMedia(unwrapMessage(qm));
     return {
         id: String(ctx.stanzaId || ''),
         sender: ctx.participant || '',
         pushName: '',
-        text: media ? (media.caption || '') : messageText({ message: qm }),
+        text: media ? (media.caption || '') : (viewOnce ? '' : messageText({ message: qm })),
         mediaKind: media ? media.kind : null,
+        viewOnce: viewOnce || undefined,
         fromMe: null,
     };
 }
@@ -499,13 +586,15 @@ function quotedFromContext(inner) {
 // that do not carry contextInfo).
 function quotedDescriptor(msg) {
     const inner = unwrapMessage(msg?.message || {});
+    const viewOnce = isViewOnceMsg(msg);
     const media = extractMedia(inner);
     return {
         id: msg?.key?.id || '',
         sender: msg?.key?.participant || msg?.key?.remoteJid || '',
         pushName: msg?.pushName || '',
-        text: media ? (media.caption || '') : messageText(msg),
+        text: media ? (media.caption || '') : (viewOnce ? '' : messageText(msg)),
         mediaKind: media ? media.kind : null,
+        viewOnce: viewOnce || undefined,
         fromMe: !!msg?.key?.fromMe,
     };
 }
@@ -602,21 +691,26 @@ function isSilentRow(m) {
 function slimMessage(m, meta, meJids) {
     const inner = unwrapMessage(m?.message || {});
     const media = extractMedia(inner);
+    const vo = viewOnceInfo(m, meta);
+    const exposeMedia = media && (!vo || vo.canView);
     const reactions = Array.isArray(meta?.reactions) ? meta.reactions : [];
+    const system = !!(meta?.system || isSystemStub(m));
     return {
         id: m?.key?.id || '',
         fromMe: !!m?.key?.fromMe,
         sender: m?.key?.participant || m?.key?.remoteJid || '',
         pushName: m?.pushName || '',
-        text: meta?.editText != null ? meta.editText : (media ? media.caption : messageText(m)),
+        text: meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m))),
         ts: msgTs(m) || null,
-        media: media ? {
+        media: exposeMedia ? {
             kind: media.kind,
             mime: media.mime,
             fileName: media.fileName,
             seconds: typeof media.content?.seconds === 'number' ? media.content.seconds : null,
             waveform: media.content?.waveform ? Array.from(media.content.waveform) : null,
         } : null,
+        viewOnce: vo,
+        system,
         status: (meta && meta.status != null) ? meta.status : extractMessageStatus(m),
         reactions: reactions.map((r) => ({
             emoji: r.emoji,
@@ -647,6 +741,12 @@ module.exports = {
     unwrapMessage,
     extractRichResponseText,
     formatStubText,
+    isSystemStub,
+    isSystemNoticeText,
+    isViewOnceContent,
+    isViewOnceMsg,
+    viewOnceInfo,
+    viewOnceLabel,
     messageText,
     mediaKindOf,
     extractMedia,

@@ -89,8 +89,14 @@ function updateReplyBar() {
   } else if (state.replyTo) {
     bar.hidden = false;
     const m = state.replyTo;
-    $('reply-name').textContent = m.fromMe ? 'You' : (m.pushName || (m.sender || '').split('@')[0] || 'Contact');
-    $('reply-text').textContent = m.text || (m.media ? MEDIA_LABELS[m.media.kind] || 'Media' : '');
+    const labelName = m.fromMe
+      ? 'You'
+      : ((!state.currentIsGroup && state.currentName) || m.pushName || (m.sender || '').split('@')[0] || 'Contact');
+    $('reply-name').textContent = labelName;
+    const voText = m.viewOnce
+      ? (m.viewOnce.opened ? '① Opened' : `① ${MEDIA_LABELS[m.viewOnce.kind] || 'View once'}`)
+      : '';
+    $('reply-text').textContent = voText || m.text || (m.media ? MEDIA_LABELS[m.media.kind] || 'Media' : '');
   } else {
     bar.hidden = true;
   }

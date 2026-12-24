@@ -83,6 +83,7 @@ function buildChatRow(c) {
 const INVISIBLE_NAME_RE = /[\s\u00A0\u034F\u061C\u115F\u1160\u1680\u17B4\u17B5\u180E\u2000-\u200F\u2028-\u202F\u205F-\u206F\u2800\u3000\u3164\uFEFF\uFFA0]+/g;
 
 const MEDIA_PREFIX_RULES = [
+  { re: /^①\s*(Opened|Photo|Video|Voice message|View once)(?::\s*)?/u, kind: 'viewonce', fallback: 'View once' },
   { re: /^🖼️\s*(Photo|Album)(?::\s*)?/u, kind: 'image', fallback: 'Photo' },
   { re: /^🎬\s*(Video note|Video)(?::\s*)?/u, kind: 'video', fallback: 'Video' },
   { re: /^🎵\s*Audio(?::\s*)?/u, kind: 'audio', fallback: 'Audio' },
@@ -94,6 +95,7 @@ const MEDIA_PREFIX_RULES = [
 ];
 
 const MEDIA_ICON_MAP = {
+  viewonce: 'viewOnce',
   image: 'mediaPhoto',
   video: 'mediaVideo',
   audio: 'mediaAudio',

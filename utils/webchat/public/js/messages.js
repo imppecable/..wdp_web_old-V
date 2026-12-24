@@ -214,8 +214,9 @@ async function requestRemoteHistory(btn) {
 /* ── Keyed Message Reconciliation ───────────────────────────────────────── */
 function rowSignature(m, cont) {
   return JSON.stringify([
-    m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts,
-    m.reactions || null, m.poll || null, m.quoted?.id || '', cont,
+    m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts, m.pushName || '',
+    m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
+    !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
     m.media?.kind || '', m.media?.size || 0,
   ]);
 }
@@ -285,8 +286,9 @@ export function renderMessages(scrollToBottomIfNear = true) {
       }
 
       const cont = !!prev && !m.pending && !prev.pending &&
+        !m.system && !prev.system &&
         prev.sender === m.sender && prev.fromMe === m.fromMe &&
-        !prev.media && !m.media && !prev.poll && !m.poll &&
+        !prev.media && !m.media && !prev.poll && !m.poll && !prev.viewOnce && !m.viewOnce &&
         (!m.ts || !prev.ts || m.ts - prev.ts < 10 * 60 * 1000);
 
       const key = m.id || ('pending-' + m.ts + '-' + (m.text || '').slice(0, 16));
@@ -373,11 +375,20 @@ function patchMessageRowMeta(row, m, cont) {
 
 /* ── Build a Single Message Bubble ──────────────────────────────────────── */
 function buildMessageRow(m, cont) {
+  // Group system events ("~user left.", "X joined", etc.) render as compact
+  // centered pills in the middle of the chat — matching WhatsApp.
+  if (m.system && !m.deleted) {
+    const sysRow = el('div', 'sys-row');
+    if (m.id) sysRow.dataset.msgId = m.id;
+    sysRow.appendChild(el('span', 'sys-pill', m.text || ''));
+    return sysRow;
+  }
+
   const row = el('div', `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}`);
   if (m.id) row.dataset.msgId = m.id;
 
   const isStandaloneSticker = !!(
-    m.media && m.media.kind === 'sticker' && !m.text && !m.quoted && !m.forwarded && !m.deleted
+    m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.quoted && !m.forwarded && !m.deleted
   );
   const bubble = el(
     'div',
@@ -402,12 +413,23 @@ function buildMessageRow(m, cont) {
     const q = el('div', 'quote-card');
     q.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(m.quoted.id); });
     q.appendChild(el('div', 'quote-name', m.quoted.pushName || (m.quoted.sender || '').split('@')[0] || 'Message'));
-    q.appendChild(el('div', 'quote-text', m.quoted.text || MEDIA_LABELS[m.quoted.mediaKind] || ''));
+    const qText = el('div', 'quote-text');
+    if (m.quoted.viewOnce) {
+      const voIco = el('span', 'quote-vo-ico');
+      voIco.innerHTML = iconHtml('viewOnce');
+      qText.appendChild(voIco);
+    }
+    qText.appendChild(document.createTextNode(
+      m.quoted.text || MEDIA_LABELS[m.quoted.mediaKind] || (m.quoted.viewOnce ? 'View once' : '')
+    ));
+    q.appendChild(qText);
     bubble.appendChild(q);
   }
 
   if (m.poll) {
     bubble.appendChild(renderPoll(m));
+  } else if (m.viewOnce && !m.deleted) {
+    bubble.appendChild(renderViewOnce(m));
   } else if (m.media && m.media.kind === 'audio' && !m.deleted) {
     bubble.appendChild(renderVoicePlayer(m));
   } else if (m.media && !m.deleted) {
@@ -494,6 +516,49 @@ function renderReactions(m) {
 }
 
 /* ── Media, Lightbox & Custom Voice Note Player ─────────────────────────── */
+function renderViewOnce(m) {
+  const vo = m.viewOnce || {};
+  const opened = !!vo.opened;
+  const canView = !!vo.canView && !opened && !!m.media;
+  const label = opened
+    ? 'Opened'
+    : (MEDIA_LABELS[vo.kind] || 'View once');
+
+  const btn = el(
+    'button',
+    'view-once-pill' + (opened ? ' opened' : '') + (canView ? ' playable' : '')
+  );
+  btn.type = 'button';
+  const ico = el('span', 'view-once-ico');
+  ico.innerHTML = iconHtml(opened ? 'viewOnceOpened' : 'viewOnce');
+  const txt = el('span', 'view-once-label', label);
+  btn.append(ico, txt);
+
+  if (canView) {
+    btn.title = `Tap to open view-once ${label.toLowerCase()}`;
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const src = mediaUrl(m);
+      if (vo.kind === 'video') openLightbox('video', src, '');
+      else if (vo.kind === 'audio') {
+        const audio = new Audio(src);
+        audio.play().catch(() => toast('Could not play view-once voice message'));
+      } else {
+        openLightbox('image', src, '');
+      }
+    });
+  } else if (!opened) {
+    btn.title = 'View once — open on your phone';
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      toast('View once messages can only be opened on your phone');
+    });
+  } else {
+    btn.disabled = true;
+  }
+  return btn;
+}
+
 function mediaUrl(m) {
   const jid = m.mediaJid || state.currentJid;
   return `/api/media?jid=${encodeURIComponent(jid)}&id=${encodeURIComponent(m.id)}`;

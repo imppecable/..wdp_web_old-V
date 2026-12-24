@@ -753,6 +753,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             poll: extra.poll ?? null,
             pollSecret: extra.pollSecret ?? null,
             messageSecret: extra.messageSecret ?? null,
+            viewOnce: extra.viewOnce ?? null,
+            system: !!extra.system,
         };
     }
 
@@ -784,7 +786,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             if (!chatJid || !msgId || !patch) return;
             const existing = getMsgMeta(chatJid, String(msgId)) || {
                 status: null, reactions: [], edited: false, deleted: false, quoted: null,
-                editText: null, poll: null, pollSecret: null,
+                editText: null, poll: null, pollSecret: null, messageSecret: null,
+                viewOnce: null, system: false,
             };
             let status = existing.status;
             if (typeof patch.status === 'number') {
@@ -799,6 +802,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 poll: pick('poll'),
                 pollSecret: pick('pollSecret'),
                 messageSecret: pick('messageSecret'),
+                viewOnce: pick('viewOnce'),
+                system: !!pick('system'),
             };
             upsertMetaStmt.run(
                 chatJid,

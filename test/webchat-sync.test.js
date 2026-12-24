@@ -851,6 +851,190 @@ test('sticker persistence across restart (protobuf Long + Uint8Array + legacy se
     assert.equal(rThumb.headers.get('content-type'), 'image/png');
 });
 
+test('view-once messages (<unavailable type=view_once>, wrapped & opened), saved contact name over pushName in quotes, and centered group system pills', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-vo-sys-quote-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const ME_PN = '2348158109977@s.whatsapp.net';
+    const TOSIN_PN = '2347055334594@s.whatsapp.net';
+    const JXO_GRP = '120363099988877766@g.us';
+    const MEMBER_A = '2348099991111@s.whatsapp.net';
+    const baseSec = 1766560000;
+
+    const mockSock = {
+        user: { id: `${ME_PN.split('@')[0]}:1@s.whatsapp.net`, name: 'impeccable' },
+        authState: { creds: { me: { id: ME_PN, name: 'impeccable' } } },
+        async sendMessage(jid, payload) {
+            return {
+                key: { id: 'WEB_REPLY_1', remoteJid: jid, fromMe: true },
+                message: { conversation: payload.text || '' },
+                messageTimestamp: baseSec + 100,
+            };
+        },
+    };
+
+    const ctx1 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    try {
+        // Save "Brother Tosin" in address book (saved: true) while his WA pushName is "HORLAR WEALTH GADGET"
+        ctx1.handle.handleContacts([{ id: TOSIN_PN, name: 'Brother Tosin', notify: 'HORLAR WEALTH GADGET' }]);
+
+        const incomingNormal = {
+            key: { id: 'T_TXT', remoteJid: TOSIN_PN, fromMe: false },
+            message: { conversation: 'Brother' },
+            messageTimestamp: baseSec + 10,
+            pushName: 'HORLAR WEALTH GADGET',
+        };
+        ctx1.store.storeMessage(TOSIN_PN, incomingNormal);
+        ctx1.handle.logMessage(incomingNormal);
+
+        // Reply from WebChat (POST /api/send) -> must show saved contact "Brother Tosin", NOT "HORLAR WEALTH GADGET"!
+        const sendRes = await ctx1.post('/api/send', {
+            jid: TOSIN_PN,
+            text: 'Good morning',
+            quotedMsgId: 'T_TXT',
+        });
+        assert.equal(sendRes.status, 200);
+
+        // 1a. Live <unavailable type="view_once"> from WhatsApp Web (msg.key.isViewOnce === true, no msg.message)
+        ctx1.handle.logMessage({
+            key: { id: 'T_VO_LIVE', remoteJid: TOSIN_PN, fromMe: false, isViewOnce: true },
+            messageTimestamp: baseSec + 120,
+            pushName: 'HORLAR WEALTH GADGET',
+        });
+
+        // Reaction ❤️ to that view-once message
+        ctx1.handle.handleReactions([{
+            key: { id: 'T_VO_LIVE', remoteJid: TOSIN_PN, fromMe: false },
+            reaction: { key: { id: 'RX_VO', remoteJid: TOSIN_PN, fromMe: true }, text: '❤️' },
+        }]);
+
+        // Reply from main WhatsApp quoting the View-Once photo
+        ctx1.handle.logMessage({
+            key: { id: 'T_REPLY_VO', remoteJid: TOSIN_PN, fromMe: true },
+            message: {
+                extendedTextMessage: {
+                    text: 'Journey Mercy',
+                    contextInfo: {
+                        stanzaId: 'T_VO_LIVE',
+                        participant: TOSIN_PN,
+                        quotedMessage: {
+                            viewOnceMessageV2: {
+                                message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } },
+                            },
+                        },
+                    },
+                },
+            },
+            messageTimestamp: baseSec + 150,
+            status: 3,
+        });
+
+        // 1b. Wrapped viewOnceMessageV2 WITH downloadable media (unopened, canView=true)
+        ctx1.handle.logMessage({
+            key: { id: 'T_VO_DL', remoteJid: TOSIN_PN, fromMe: false },
+            message: {
+                viewOnceMessageV2: {
+                    message: {
+                        imageMessage: {
+                            viewOnce: true,
+                            mimetype: 'image/jpeg',
+                            url: 'https://mmg.whatsapp.net/vo-photo',
+                            mediaKey: Buffer.alloc(32, 3),
+                        },
+                    },
+                },
+            },
+            messageTimestamp: baseSec + 160,
+            pushName: 'HORLAR WEALTH GADGET',
+        });
+
+        // 1c. Wrapped viewOnceMessageV2 already stripped/opened (no url/directPath/mediaKey -> opened=true)
+        ctx1.handle.logMessage({
+            key: { id: 'T_VO_STRIPPED', remoteJid: TOSIN_PN, fromMe: false },
+            message: {
+                viewOnceMessageV2: {
+                    message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } },
+                },
+            },
+            messageTimestamp: baseSec + 170,
+            pushName: 'HORLAR WEALTH GADGET',
+        });
+
+        // Check before opening: T_VO_LIVE learned kind='image' from the reply quote and is unopened!
+        let tosin = await ctx1.get(`/api/messages?jid=${encodeURIComponent(TOSIN_PN)}`);
+        let byId = new Map(tosin.messages.map((m) => [m.id, m]));
+        assert.equal(byId.get('T_TXT')?.pushName, 'Brother Tosin', 'saved contact name overrides raw pushName on incoming DM');
+        assert.equal(byId.get('WEB_REPLY_1')?.quoted?.pushName, 'Brother Tosin', 'WebChat reply quote shows saved contact name, not pushName');
+        assert.equal(byId.get('T_VO_LIVE')?.viewOnce?.kind, 'image', 'live view-once learns media kind from quoting reply');
+        assert.equal(byId.get('T_VO_LIVE')?.viewOnce?.opened, false);
+        assert.equal(byId.get('T_VO_LIVE')?.reactions?.[0]?.emoji, '❤️');
+        assert.equal(byId.get('T_REPLY_VO')?.quoted?.viewOnce, true, 'quote card flags quoted view-once');
+        assert.equal(byId.get('T_REPLY_VO')?.quoted?.pushName, 'Brother Tosin');
+        assert.equal(byId.get('T_VO_DL')?.viewOnce?.canView, true);
+        assert.equal(byId.get('T_VO_DL')?.media?.kind, 'image');
+        assert.equal(byId.get('T_VO_STRIPPED')?.viewOnce?.opened, true);
+        assert.equal(byId.get('T_VO_STRIPPED')?.media, null);
+
+        // User opens T_VO_LIVE on their phone -> incoming played-self receipt flips it to Opened!
+        ctx1.handle.handleReceiptUpdate([{
+            key: { id: 'T_VO_LIVE', remoteJid: TOSIN_PN, fromMe: false },
+            receipt: { type: 'played-self' },
+        }]);
+        tosin = await ctx1.get(`/api/messages?jid=${encodeURIComponent(TOSIN_PN)}`);
+        byId = new Map(tosin.messages.map((m) => [m.id, m]));
+        assert.equal(byId.get('T_VO_LIVE')?.viewOnce?.opened, true, 'played-self receipt flips incoming view-once to Opened');
+
+        // 2. Group system stubs: live stub + multi-line Unicode legacy SQLite stub row
+        ctx1.handle.handleHistorySync({
+            syncType: 0,
+            progress: 100,
+            chats: [{ id: JXO_GRP, name: 'J.X.O', conversationTimestamp: baseSec + 300 }],
+            contacts: [{ id: MEMBER_A, notify: 'mwashilindiobedi' }],
+            messages: [
+                {
+                    key: { id: 'G_NORM', remoteJid: JXO_GRP, fromMe: false, participant: MEMBER_A },
+                    message: { conversation: 'Deploy today!' },
+                    messageTimestamp: baseSec + 200,
+                    pushName: 'mwashilindiobedi',
+                },
+                {
+                    key: { id: 'G_LEFT_1', remoteJid: JXO_GRP, fromMe: false },
+                    message: null,
+                    messageStubType: 32,
+                    messageStubParameters: [MEMBER_A],
+                    messageTimestamp: baseSec + 210,
+                },
+            ],
+        });
+        // Simulate pre-existing legacy SQLite row without webchat_meta.system (multi-line fancy Unicode name!)
+        ctx1.chatStore.logMessage({
+            key: { id: 'G_LEFT_LEGACY', remoteJid: JXO_GRP, fromMe: false },
+            message: { conversation: '~"\n█▀█▀█ left.' },
+            messageTimestamp: baseSec + 220,
+        });
+    } finally {
+        await ctx1.cleanup(true);
+    }
+
+    // ── Full restart verification (empty memory store!) ──
+    const ctx2 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx2.cleanup(true));
+
+    const tosin2 = await ctx2.get(`/api/messages?jid=${encodeURIComponent(TOSIN_PN)}`);
+    const byId2 = new Map(tosin2.messages.map((m) => [m.id, m]));
+    assert.equal(byId2.get('WEB_REPLY_1')?.quoted?.pushName, 'Brother Tosin', 'saved contact quote name persists across restart');
+    assert.equal(byId2.get('T_VO_LIVE')?.viewOnce?.opened, true, 'opened view-once state persists across restart');
+    assert.equal(byId2.get('T_VO_LIVE')?.reactions?.[0]?.emoji, '❤️');
+    assert.equal(byId2.get('T_REPLY_VO')?.quoted?.viewOnce, true, 'quoted view-once badge persists across restart');
+
+    const jxo2 = await ctx2.get(`/api/messages?jid=${encodeURIComponent(JXO_GRP)}`);
+    const gById = new Map(jxo2.messages.map((m) => [m.id, m]));
+    assert.equal(gById.get('G_NORM')?.system, false, 'normal group messages stay regular bubbles');
+    assert.equal(gById.get('G_LEFT_1')?.system, true, 'group leave stub renders as centered system pill');
+    assert.equal(gById.get('G_LEFT_1')?.text, '~mwashilindiobedi left.');
+    assert.equal(gById.get('G_LEFT_LEGACY')?.system, true, 'legacy multi-line Unicode leave row auto-detected as centered system pill');
+});
+
 
 
 

@@ -48,7 +48,8 @@ const {
     unwrapMessage, extractMedia, slimMessage, msgTs, STATUS, normalizeStatus,
     extractMessageStatus, cleanDisplayName, applyReaction, quotedFromContext,
     quotedDescriptor, editedTextFromProtocol, digits, protoTypeOf, secretEditOf,
-    messageText, mediaKindOf, isSilentRow, extractMentions,
+    messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
+    isSystemNoticeText, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
 const { proto: waProto } = require('@whiskeysockets/baileys');
@@ -664,6 +665,19 @@ function attachChatUI(app, deps) {
 
     // messages.update — delivery/read receipts (ticks); some builds also
     // deliver reactions or poll votes through here.
+    function markViewOnceOpened(chatJid, msgId) {
+        if (!chatJid || !msgId) return;
+        for (const rj of getJidMap().related(chatJid)) {
+            const meta = chatStore.getMsgMeta(rj, msgId);
+            if (meta?.viewOnce && !meta.viewOnce.opened) {
+                const updated = { ...meta.viewOnce, opened: true, canView: false };
+                chatStore.setMsgMeta(rj, msgId, { viewOnce: updated });
+                chatStore.updateIndexText?.(rj, msgId, viewOnceLabel(updated));
+                chatStore.updateChatPreviewForMsg?.(rj, msgId, viewOnceLabel(updated));
+            }
+        }
+    }
+
     function handleMessageUpdate(updates) {
         try {
             for (const { key, update } of updates || []) {
@@ -674,6 +688,7 @@ function attachChatUI(app, deps) {
                 const st = normalizeStatus(update?.status);
                 if (st != null) {
                     recordStatusMeta(chatJid, msgId, st);
+                    if (st === STATUS.PLAYED) markViewOnceOpened(chatJid, msgId);
                     emitEvent('chats', { jid: chatJid });
                 }
                 if (Array.isArray(update?.reactions)) {
@@ -729,13 +744,24 @@ function attachChatUI(app, deps) {
     function handleReceiptUpdate(receipts) {
         try {
             for (const { key, receipt } of receipts || []) {
-                if (!key?.id || !key?.remoteJid || !key?.fromMe) continue;
+                if (!key?.id || !key?.remoteJid) continue;
                 const type = receipt?.type;
-                const status = (type === 'read' || type === 'read-self' || type === 'played')
-                    ? STATUS.READ
-                    : STATUS.DELIVERY_ACK;
                 const chatJid = canonicalChat(key.remoteJid);
-                recordStatusMeta(chatJid, String(key.id), status);
+                const msgId = String(key.id);
+                if (type === 'played' || type === 'played-self') {
+                    markViewOnceOpened(chatJid, msgId);
+                }
+                if (!key.fromMe) {
+                    if (type === 'played' || type === 'played-self') {
+                        emitEvent('message', { jid: chatJid });
+                        emitEvent('chats', { jid: chatJid });
+                    }
+                    continue;
+                }
+                const status = (type === 'played' || type === 'played-self')
+                    ? STATUS.PLAYED
+                    : ((type === 'read' || type === 'read-self') ? STATUS.READ : STATUS.DELIVERY_ACK);
+                recordStatusMeta(chatJid, msgId, status);
                 emitEvent('message', { jid: chatJid });
                 emitEvent('chats', { jid: chatJid });
             }
@@ -970,10 +996,10 @@ function attachChatUI(app, deps) {
                 let lastMsgId = '';
                 let lastMedia;
                 const inlineMsg = c.messages?.[0]?.message || c.messages?.[0];
-                if (inlineMsg && (inlineMsg.message || inlineMsg.messageStubType != null)) {
+                if (inlineMsg && (inlineMsg.message || inlineMsg.messageStubType != null || isViewOnceMsg(inlineMsg))) {
                     preview = String(messageText(inlineMsg, { resolveName: resolveStubActorName }) || '').slice(0, 120);
                     if (inlineMsg.key?.id) lastMsgId = String(inlineMsg.key.id);
-                    if (inlineMsg.message && !inlineMsg.messageStubType) {
+                    if ((inlineMsg.message && !inlineMsg.messageStubType) || isViewOnceMsg(inlineMsg)) {
                         lastFromMe = !!inlineMsg.key?.fromMe;
                         lastMedia = mediaKindOf(inlineMsg);
                     } else if (preview) {
@@ -1906,6 +1932,24 @@ function attachChatUI(app, deps) {
         }
     }
 
+    function savedContactName(jid) {
+        if (!jid) return null;
+        const canon = canonicalChat(jid);
+        if (!canon || canon.endsWith('@g.us') || canon.endsWith('@newsletter')) return null;
+        const entry = chatStore.phonebookEntry?.(canon);
+        return entry?.saved ? cleanDisplayName(entry.name) || null : null;
+    }
+
+    function viewOnceFromTextFallback(text) {
+        if (typeof text !== 'string' || !text.startsWith('① ')) return null;
+        const rest = text.slice(2).trim().toLowerCase();
+        if (rest === 'opened') return { kind: 'media', opened: true, canView: false };
+        if (rest === 'photo') return { kind: 'image', opened: false, canView: false };
+        if (rest === 'video') return { kind: 'video', opened: false, canView: false };
+        if (rest === 'voice message' || rest === 'audio') return { kind: 'audio', opened: false, canView: false };
+        return { kind: 'media', opened: false, canView: false };
+    }
+
     // A message row rebuilt from SQLite (after a restart, or older history). When the saved
     // message body exists, rebuild the full DTO so media, quotes and polls still show.
     function dbRowToDto(r, meta, mine) {
@@ -1922,8 +1966,13 @@ function attachChatUI(app, deps) {
             if (!dto.ts && r.ts) dto.ts = r.ts;
             return dto;
         }
+        const vo = (meta.viewOnce && typeof meta.viewOnce === 'object')
+            ? { ...meta.viewOnce, canView: false }
+            : viewOnceFromTextFallback(r.text);
+        const system = !!(meta.system || (!r.fromMe && !vo && isSystemNoticeText(r.text)));
         return {
-            ...r, chatJid: undefined, media: null, status: meta.status ?? null,
+            ...r, chatJid: undefined, media: null, viewOnce: vo, system,
+            status: meta.status ?? null,
             // Stored reactions are { emoji, senders }; the page expects { emoji, count, byMe }.
             reactions: (meta.reactions || []).map((x) => ({
                 emoji: x.emoji, count: (x.senders || []).length, byMe: (x.senders || []).includes('me'),
@@ -1974,31 +2023,57 @@ function attachChatUI(app, deps) {
     }
 
     function enrichQuotedNames(dtos, jids, canon, mine) {
+        const isGroup = canon.endsWith('@g.us');
+        const dmSavedName = !isGroup ? savedContactName(canon) : null;
         for (const d of dtos) {
-            if (d.quoted && !d.quoted.pushName) {
+            // Saved address-book contact names always win over raw WhatsApp pushNames
+            // on both incoming sender labels and quoted reply cards.
+            if (!d.fromMe && !d.system) {
+                const senderSaved = isGroup ? savedContactName(d.sender) : dmSavedName;
+                if (senderSaved) d.pushName = senderSaved;
+            }
+            if (d.quoted) {
+                // Shallow-copy so we never mutate cached meta objects in place.
+                d.quoted = { ...d.quoted };
+                let qm = null;
                 if (d.quoted.id) {
                     for (const j of jids) {
-                        const qm = store?.messages?.get(j)?.get(d.quoted.id);
-                        if (qm) {
-                            d.quoted.pushName = qm.pushName || '';
-                            d.quoted.fromMe = !!qm.key?.fromMe;
-                            break;
+                        const found = store?.messages?.get(j)?.get(d.quoted.id);
+                        if (found) { qm = found; break; }
+                    }
+                    if (!qm && d.quoted.fromMe == null) {
+                        for (const j of jids) {
+                            const idx = chatStore.getIndexed?.(j, d.quoted.id);
+                            if (idx) {
+                                d.quoted.fromMe = !!idx.fromMe;
+                                if (!d.quoted.sender && idx.sender) d.quoted.sender = idx.sender;
+                                break;
+                            }
                         }
                     }
                 }
-                if (!d.quoted.pushName) {
-                    if (d.quoted.fromMe === true || (d.quoted.sender && mine.has(digits(d.quoted.sender)))) {
-                        d.quoted.pushName = 'You';
-                        d.quoted.fromMe = true;
-                    } else if (d.quoted.sender) {
-                        const qCanon = canonicalChat(d.quoted.sender);
-                        d.quoted.pushName = chatDisplayName(qCanon, null) || d.quoted.sender.split('@')[0];
-                    } else if (!canon.endsWith('@g.us')) {
-                        d.quoted.pushName = chatDisplayName(canon, null) || canon.split('@')[0];
+                if (qm) {
+                    d.quoted.fromMe = !!qm.key?.fromMe;
+                    if (!d.quoted.sender) d.quoted.sender = qm.key?.participant || qm.key?.remoteJid || '';
+                    if (!d.quoted.pushName && qm.pushName) d.quoted.pushName = qm.pushName;
+                }
+                const quotedIsMe = d.quoted.fromMe === true ||
+                    (d.quoted.fromMe !== false && !!d.quoted.sender && mine.has(digits(d.quoted.sender)));
+                if (quotedIsMe) {
+                    d.quoted.pushName = 'You';
+                    d.quoted.fromMe = true;
+                } else {
+                    const targetJid = isGroup ? canonicalChat(d.quoted.sender) : canon;
+                    const saved = isGroup ? savedContactName(targetJid) : dmSavedName;
+                    if (saved) {
+                        d.quoted.pushName = saved;
+                    } else if (!cleanDisplayName(d.quoted.pushName)) {
+                        d.quoted.pushName = chatDisplayName(targetJid, null) ||
+                            String(d.quoted.sender || canon).split('@')[0];
                     }
                 }
             }
-            if (d.deleted) { d.text = 'This message was deleted'; d.media = null; d.poll = null; }
+            if (d.deleted) { d.text = 'This message was deleted'; d.media = null; d.viewOnce = null; d.poll = null; }
         }
     }
 
@@ -2056,11 +2131,11 @@ function attachChatUI(app, deps) {
         }
         const all = Array.from(byId.values()).sort((a, b) => (msgTs(a) || 0) - (msgTs(b) || 0));
         const list = all.slice(-limit);
-        // After a restart memory is empty: fill the newest page from the SQLite index.
+        // Always merge SQLite rows missing from memory (after a restart, or for
+        // body-less rows like live <unavailable type="view_once"> and group stubs).
         const memIds = new Set(all.map((m) => m?.key?.id));
-        const dbFill = list.length < limit
-            ? chatStore.pageBefore(jids, Number.MAX_SAFE_INTEGER, limit).filter((r) => !memIds.has(r.id))
-            : [];
+        const dbFill = chatStore.pageBefore(jids, Number.MAX_SAFE_INTEGER, limit)
+            .filter((r) => !memIds.has(r.id));
         // Ticks/reactions/poll meta can be keyed under either address — query both.
         const metas = new Map();
         const metaIds = list.map((m) => m?.key?.id).concat(dbFill.map((r) => r.id));
@@ -2829,7 +2904,15 @@ function attachChatUI(app, deps) {
                 // Fallback descriptor if the sent echo lacks contextInfo.
                 try {
                     if (!slimMessage(sent).quoted) {
-                        chatStore.setMsgMeta(jid, sent?.key?.id, { quoted: quotedDescriptor(quoted) });
+                        const qd = quotedDescriptor(quoted);
+                        if (qd.fromMe) {
+                            qd.pushName = 'You';
+                        } else {
+                            const targetJid = canonSend.endsWith('@g.us') ? canonicalChat(qd.sender) : canonSend;
+                            const saved = savedContactName(targetJid);
+                            if (saved) qd.pushName = saved;
+                        }
+                        chatStore.setMsgMeta(canonSend, sent?.key?.id, { quoted: qd });
                     }
                 } catch (_) {}
             }
@@ -3014,9 +3097,30 @@ function attachChatUI(app, deps) {
                 } else if (msg.key.fromMe && ownChatLabel(canon)) {
                     recordStatusMeta(canon, msgId, STATUS.READ);
                 }
+                if (isViewOnceMsg(msg)) {
+                    const existingVo = chatStore.getMsgMeta(canon, msgId)?.viewOnce;
+                    const vo = viewOnceInfo(msg, existingVo ? { viewOnce: existingVo } : null);
+                    if (vo) chatStore.setMsgMeta(canon, msgId, { viewOnce: vo });
+                } else if (isSystemStub(msg)) {
+                    chatStore.setMsgMeta(canon, msgId, { system: true });
+                }
                 const q = quotedFromContext(inner);
                 if (q) {
                     chatStore.setMsgMeta(canon, msgId, { quoted: q });
+                    // If a reply quotes a View-Once message whose media kind wasn't known on the
+                    // linked web companion (<unavailable type="view_once">), learn the kind now.
+                    if (q.viewOnce && q.id && q.mediaKind) {
+                        for (const rj of getJidMap().related(canon)) {
+                            const targetMeta = chatStore.getMsgMeta(rj, q.id);
+                            if (targetMeta?.viewOnce && targetMeta.viewOnce.kind === 'media') {
+                                const updated = { ...targetMeta.viewOnce, kind: q.mediaKind };
+                                chatStore.setMsgMeta(rj, q.id, { viewOnce: updated });
+                                if (!updated.opened) {
+                                    chatStore.updateIndexText?.(rj, q.id, viewOnceLabel(updated));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (canon && !rawJid.endsWith('@newsletter') && rawJid !== 'status@broadcast' && !rawJid.endsWith('@broadcast')) {
