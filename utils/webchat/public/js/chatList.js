@@ -40,10 +40,12 @@ function buildChatRow(c) {
   const previewWrap = el('span', 'chat-preview-wrap');
   const tickEl = el('span', 'chat-tick');
   tickEl.hidden = true;
+  const senderEl = el('span', 'chat-sender');
+  senderEl.hidden = true;
   const mediaEl = el('span', 'chat-media-ico');
   mediaEl.hidden = true;
   const previewEl = el('span', 'chat-preview');
-  previewWrap.append(tickEl, mediaEl, previewEl);
+  previewWrap.append(tickEl, senderEl, mediaEl, previewEl);
 
   const badges = el('span', 'chat-badges');
   const muteEl = el('span', 'mute-ico');
@@ -61,7 +63,7 @@ function buildChatRow(c) {
   item.append(av, col);
 
   const entry = {
-    wrap, item, av, nameEl, timeEl, tickEl, mediaEl, previewEl,
+    wrap, item, av, nameEl, timeEl, tickEl, senderEl, mediaEl, previewEl,
     muteEl, pinEl, mentionEl, unreadEl, leftAct, rightAct, data: c,
   };
 
@@ -173,6 +175,12 @@ function patchChatRow(entry, c) {
   patchTick(entry.tickEl, c);
 
   const prev = formatPreviewForRow(c);
+  const showSender = Boolean(c.isGroup && !c.lastFromMe && !c.isReactionPreview && !c.blocked && c.lastSender && prev.text);
+  entry.senderEl.hidden = !showSender;
+  if (showSender) {
+    const senderTxt = `${c.lastSender}:`;
+    if (entry.senderEl.textContent !== senderTxt) entry.senderEl.textContent = senderTxt;
+  }
   if (prev.icon) {
     entry.mediaEl.hidden = false;
     if (entry.mediaEl.dataset.icon !== prev.icon) {

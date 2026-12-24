@@ -298,6 +298,17 @@
   color: var(--danger);
 }
 
+.chat-sender {
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  max-width: 48%;
+  min-width: 0;
+}
+
 .chat-media-ico {
   display: inline-flex;
   align-items: center;

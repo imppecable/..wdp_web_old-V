@@ -1199,6 +1199,118 @@ test('Blocked contacts parity (person vs business, blocklist bootstrap, unblock 
     assert.equal(qNormal.statusReply, undefined);
 });
 
+test('Group chat list sender prefix (~ Silent Wolf vs saved contact) and unread count preservation across live chats.update deltas & restarts', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-group-unread-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const GROUP_JID = '120363999000111222@g.us';
+    const WOLF_PN = '2348099911122@s.whatsapp.net';
+    const SAVED_PN = '2348088877766@s.whatsapp.net';
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' },
+        authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' } } },
+    };
+
+    const ctx1 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    try {
+        ctx1.handle.handleContacts([
+            { id: SAVED_PN, name: 'Brother Tosin' },
+        ], 'sync');
+
+        // 1. Initial bootstrap: June Hosting is archived with 103 unread messages
+        ctx1.handle.handleHistorySync({
+            syncType: 0,
+            progress: 100,
+            chats: [{
+                id: GROUP_JID,
+                name: 'June Hosting',
+                archived: true,
+                unreadCount: 103,
+                conversationTimestamp: baseSec,
+            }],
+            contacts: [],
+            messages: [{
+                key: { id: 'HIST_1', remoteJid: GROUP_JID, fromMe: false, participant: WOLF_PN },
+                message: { conversation: 'Older message' },
+                messageTimestamp: baseSec,
+                pushName: 'Silent Wolf',
+            }],
+        });
+
+        // 2. Live incoming photo arrives + Baileys processMessage emits chats.update with delta unreadCount: 1
+        const liveMsg1 = {
+            key: { id: 'LIVE_WOLF_1', remoteJid: GROUP_JID, fromMe: false, participant: WOLF_PN },
+            message: { imageMessage: { caption: 'Deploy Your Bots with nodeX', mimetype: 'image/jpeg' } },
+            messageTimestamp: baseSec + 60,
+            pushName: 'Silent Wolf',
+        };
+        ctx1.store.messages.set(GROUP_JID, new Map([[liveMsg1.key.id, liveMsg1]]));
+        ctx1.handle.logMessage(liveMsg1);
+        ctx1.handle.handleChats([{ id: GROUP_JID, unreadCount: 1, conversationTimestamp: baseSec + 60 }], 'chats.update');
+
+        const chats1 = await ctx1.get('/api/chats');
+        const g1 = chats1.chats.find((c) => c.jid === GROUP_JID);
+        assert.equal(g1?.unread, 104, 'chats.update unreadCount:1 delta must NOT wipe 103 baseline (103 + 1 = 104)');
+        assert.equal(g1?.archived, true);
+        assert.equal(g1?.lastSender, '~ Silent Wolf', 'unsaved group sender renders with "~ " prefix');
+        assert.equal(g1?.lastMediaKind, 'image');
+        assert.match(g1?.preview || '', /Deploy Your Bots with nodeX/);
+    } finally {
+        await ctx1.cleanup(true);
+    }
+
+    // 3. Restart (empty memory store!): verify 104 & "~ Silent Wolf" persist, then receive saved-contact msg -> 105 & "Brother Tosin"
+    const ctx2 = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx2.cleanup(true));
+
+    const chatsRestart = await ctx2.get('/api/chats');
+    const gRestart = chatsRestart.chats.find((c) => c.jid === GROUP_JID);
+    assert.equal(gRestart?.unread, 104, '104 unread persists across restart');
+    assert.equal(gRestart?.lastSender, '~ Silent Wolf', 'group sender persists across restart');
+
+    const liveMsg2 = {
+        key: { id: 'LIVE_SAVED_2', remoteJid: GROUP_JID, fromMe: false, participant: SAVED_PN },
+        message: { conversation: 'Ready for deploy' },
+        messageTimestamp: baseSec + 120,
+        pushName: 'Tosin Push',
+    };
+    ctx2.store.messages.set(GROUP_JID, new Map([[liveMsg2.key.id, liveMsg2]]));
+    ctx2.handle.logMessage(liveMsg2);
+    ctx2.handle.handleChats([{ id: GROUP_JID, unreadCount: 1, conversationTimestamp: baseSec + 120 }], 'chats.update');
+
+    const chats2 = await ctx2.get('/api/chats');
+    const g2 = chats2.chats.find((c) => c.jid === GROUP_JID);
+    assert.equal(g2?.unread, 105, 'pre-restart SQLite unread + post-restart live unread + 103 baseline = 105');
+    assert.equal(g2?.lastSender, 'Brother Tosin', 'saved contact uses saved name without "~" prefix');
+
+    // 4. Group system stub must NOT attach a sender prefix
+    const stubMsg = {
+        key: { id: 'STUB_LEFT_3', remoteJid: GROUP_JID, fromMe: false },
+        message: null,
+        messageStubType: 32,
+        messageStubParameters: [WOLF_PN],
+        messageTimestamp: baseSec + 180,
+    };
+    ctx2.store.messages.get(GROUP_JID).set(stubMsg.key.id, stubMsg);
+    ctx2.handle.logMessage(stubMsg);
+    const chats3 = await ctx2.get('/api/chats');
+    assert.equal(chats3.chats.find((c) => c.jid === GROUP_JID)?.lastSender, null, 'system stub never gets a sender prefix');
+
+    // 5. Outgoing message must NOT attach a sender prefix
+    const outMsg = {
+        key: { id: 'OUT_4', remoteJid: GROUP_JID, fromMe: true },
+        message: { conversation: 'On it' },
+        messageTimestamp: baseSec + 240,
+    };
+    ctx2.store.messages.get(GROUP_JID).set(outMsg.key.id, outMsg);
+    ctx2.handle.logMessage(outMsg);
+    const chats4 = await ctx2.get('/api/chats');
+    assert.equal(chats4.chats.find((c) => c.jid === GROUP_JID)?.lastSender, null, 'outgoing message never gets a sender prefix');
+});
+
+
 
 
 

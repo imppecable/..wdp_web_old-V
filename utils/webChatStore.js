@@ -94,7 +94,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             last_msg_id     TEXT,
             last_media      TEXT,
             unread_mentions INTEGER NOT NULL DEFAULT 0,
-            last_reaction   TEXT
+            last_reaction   TEXT,
+            last_sender     TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_webchat_chats_ts ON webchat_chats(last_ts DESC);
     `);
@@ -119,6 +120,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_chats ADD COLUMN last_media TEXT',
         'ALTER TABLE webchat_chats ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_chats ADD COLUMN last_reaction TEXT',
+        'ALTER TABLE webchat_chats ADD COLUMN last_sender TEXT',
         'ALTER TABLE webchat_flags ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_flags ADD COLUMN business INTEGER NOT NULL DEFAULT 0',
     ]) {
@@ -184,8 +186,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     const markDeletedStmt = db.prepare('UPDATE webchat_messages SET deleted = 1 WHERE chat_jid = ? AND msg_id = ?');
     const upsertChatInsertStmt = db.prepare(
         `INSERT OR IGNORE INTO webchat_chats
-            (chat_jid, name, is_group, last_ts, preview, unread_count, mute_end, updated_ts, last_from_me, last_msg_id, last_media, unread_mentions)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            (chat_jid, name, is_group, last_ts, preview, unread_count, mute_end, updated_ts, last_from_me, last_msg_id, last_media, unread_mentions, last_sender)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const upsertChatUpdateStmt = db.prepare(
         `UPDATE webchat_chats SET
@@ -194,6 +196,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             last_from_me = CASE WHEN ? >= 0 AND ? >= last_ts THEN ? ELSE last_from_me END,
             last_msg_id = CASE WHEN ? IS NOT NULL AND ? <> '' AND ? >= last_ts THEN ? ELSE last_msg_id END,
             last_media = CASE WHEN ? >= 0 AND ? >= last_ts THEN ? ELSE last_media END,
+            last_sender = CASE WHEN ? >= 0 AND ? >= last_ts THEN ? ELSE last_sender END,
             preview = CASE
                 WHEN ? IS NOT NULL AND ? <> '' AND ? >= last_ts THEN ?
                 WHEN (preview IS NULL OR preview = '') AND ? IS NOT NULL AND ? <> '' THEN ?
@@ -214,7 +217,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     const deleteChatStmt = db.prepare('DELETE FROM webchat_chats WHERE chat_jid = ?');
     const listChatsStmt = db.prepare(
         `SELECT chat_jid, name, is_group, last_ts, preview, unread_count, mute_end,
-                last_from_me, last_msg_id, last_media, unread_mentions, last_reaction
+                last_from_me, last_msg_id, last_media, unread_mentions, last_reaction, last_sender
            FROM webchat_chats
           WHERE chat_jid NOT LIKE '%@newsletter' AND chat_jid <> 'status@broadcast' AND chat_jid NOT LIKE '%@broadcast'
           ORDER BY last_ts DESC, updated_ts DESC
@@ -576,6 +579,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             const lastMsgId = typeof chat.lastMsgId === 'string' && chat.lastMsgId ? chat.lastMsgId : null;
             const hasMediaFlag = 'lastMedia' in chat && chat.lastMedia !== undefined;
             const lastMediaVal = hasMediaFlag ? (chat.lastMedia || null) : null;
+            const hasSenderFlag = 'lastSender' in chat && chat.lastSender !== undefined;
+            const lastSenderVal = hasSenderFlag ? (typeof chat.lastSender === 'string' && chat.lastSender.trim() ? chat.lastSender.trim().slice(0, 80) : null) : null;
             const now = Date.now();
             upsertChatInsertStmt.run(
                 jid,
@@ -589,7 +594,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 lastFromMe >= 0 ? lastFromMe : 0,
                 lastMsgId,
                 lastMediaVal,
-                unreadMentions >= 0 ? unreadMentions : 0
+                unreadMentions >= 0 ? unreadMentions : 0,
+                lastSenderVal
             );
             upsertChatUpdateStmt.run(
                 name || null, name || null, name || null,
@@ -597,6 +603,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 lastFromMe, lastTs, lastFromMe >= 0 ? lastFromMe : 0,
                 lastMsgId, lastMsgId, lastTs, lastMsgId,
                 hasMediaFlag ? 1 : -1, lastTs, lastMediaVal,
+                hasSenderFlag ? 1 : -1, lastTs, lastSenderVal,
                 preview || null, preview || null, lastTs, preview || null,
                 preview || null, preview || null, preview || null,
                 lastTs, lastTs,
@@ -677,6 +684,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 lastFromMe: r.last_from_me === 1,
                 lastMsgId: r.last_msg_id || '',
                 lastMedia: r.last_media || null,
+                lastSender: r.last_sender || null,
                 lastReaction: parseJson(r.last_reaction, null),
             }));
         } catch (_) { return []; }

@@ -1000,6 +1000,35 @@ function attachChatUI(app, deps) {
         }
     }
 
+    function formatGroupPreviewSender(senderJid, pushName) {
+        try {
+            const raw = String(senderJid || '').trim();
+            const canon = raw ? canonicalChat(raw) : '';
+            if (canon && myDigits().has(digits(canon))) return '';
+            // 1. Saved contact name (phonebook) wins — no "~" prefix (matches WhatsApp).
+            if (canon) {
+                const entry = chatStore.phonebookEntry?.(canon) || (raw !== canon ? chatStore.phonebookEntry?.(raw) : null);
+                const saved = entry?.saved ? cleanDisplayName(entry.name) : '';
+                if (saved) return saved;
+            }
+            // 2. Push name (from message, store, or contacts notify) gets "~ " prefix (matches WhatsApp).
+            const push = cleanDisplayName(pushName || '')
+                || (canon ? cleanDisplayName(notifyNames.get(canon) || '') : '')
+                || (canon ? cleanDisplayName(chatStore.senderName?.(canon) || '') : '')
+                || (raw && raw !== canon ? cleanDisplayName(chatStore.senderName?.(raw) || '') : '');
+            if (push) {
+                const stripped = push.replace(/^~\s*/, '').trim();
+                if (stripped) return `~ ${stripped}`;
+            }
+            // 3. Phone number fallback (never raw LID digits).
+            if (canon && canon.endsWith('@s.whatsapp.net')) {
+                const d = digits(canon);
+                if (d) return `+${d}`;
+            }
+            return '';
+        } catch (_) { return ''; }
+    }
+
     // Full history from WhatsApp (INITIAL_BOOTSTRAP / RECENT / PUSH_NAME / FULL / ON_DEMAND):
     // persists LID↔PN mappings, contacts, chat directory metadata (timestamps, unread counts,
     // archived/pinned/muted flags), and messages — just like official WhatsApp Web.
@@ -1082,11 +1111,12 @@ function attachChatUI(app, deps) {
                 const lastTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || 0);
                 const muteEnd = c.muteEndTime != null ? toTsMs(c.muteEndTime) : -1;
 
-                // Extract preview, status ticks, and media kind from inline most-recent message if present.
+                // Extract preview, status ticks, media kind, and group sender from inline most-recent message if present.
                 let preview = '';
                 let lastFromMe;
                 let lastMsgId = '';
                 let lastMedia;
+                let lastSender;
                 const inlineMsg = c.messages?.[0]?.message || c.messages?.[0];
                 if (inlineMsg && (inlineMsg.message || inlineMsg.messageStubType != null || isViewOnceMsg(inlineMsg))) {
                     preview = String(messageText(inlineMsg, { resolveName: resolveStubActorName }) || '').slice(0, 120);
@@ -1094,9 +1124,13 @@ function attachChatUI(app, deps) {
                     if ((inlineMsg.message && !inlineMsg.messageStubType) || isViewOnceMsg(inlineMsg)) {
                         lastFromMe = !!inlineMsg.key?.fromMe;
                         lastMedia = mediaKindOf(inlineMsg);
+                        lastSender = (isGroup && !lastFromMe)
+                            ? (formatGroupPreviewSender(inlineMsg.key?.participant || inlineMsg.key?.participantAlt || inlineMsg.participant, inlineMsg.pushName) || null)
+                            : null;
                     } else if (preview) {
                         lastFromMe = false;
                         lastMedia = null;
+                        lastSender = null;
                     }
                     if (lastMsgId) {
                         const inlineSt = extractMessageStatus(inlineMsg);
@@ -1116,6 +1150,7 @@ function attachChatUI(app, deps) {
                     ...(typeof lastFromMe === 'boolean' ? { lastFromMe } : {}),
                     ...(lastMsgId ? { lastMsgId } : {}),
                     ...(lastMedia !== undefined ? { lastMedia } : {}),
+                    ...(lastSender !== undefined ? { lastSender } : {}),
                 });
                 syncedChats++;
             }
@@ -1149,12 +1184,16 @@ function attachChatUI(app, deps) {
                 const prev = newest.get(canon);
                 if (!prev || ts >= prev.ts) {
                     const isStub = !m.message && m.messageStubType != null;
+                    const fromMe = isStub ? false : !!m.key.fromMe;
                     newest.set(canon, {
                         ts,
                         text: txt,
-                        fromMe: isStub ? false : !!m.key.fromMe,
+                        fromMe,
                         msgId: m.key.id ? String(m.key.id) : '',
                         media: isStub ? null : mediaKindOf(m),
+                        sender: (canon.endsWith('@g.us') && !fromMe && !isStub)
+                            ? (formatGroupPreviewSender(m.key?.participant || m.key?.participantAlt || m.participant, m.pushName) || null)
+                            : null,
                     });
                 }
             }
@@ -1169,6 +1208,7 @@ function attachChatUI(app, deps) {
                         lastFromMe: info.fromMe,
                         lastMsgId: info.msgId || undefined,
                         lastMedia: info.media,
+                        lastSender: info.sender,
                         unreadCount: -1,
                         muteEnd: -1,
                     });
@@ -1812,6 +1852,11 @@ function attachChatUI(app, deps) {
                         : String(slimMessage(last).text || ''));
                 const preview = previewRaw.slice(0, 120);
                 const lastStatus = lastFromMe ? getMsgStatusAny(canon, lastMsgId, last) : null;
+                const lastSender = (isGroup && !lastFromMe && !lastIsStub && !isSystemNoticeText(preview))
+                    ? (formatGroupPreviewSender(last.key?.participant || last.key?.participantAlt || last.participant, last.pushName) || null)
+                    : null;
+                const dbUnread = chatStore.countSince(getJidMap().related(canon), lastRead);
+                const memOrDbUnread = Math.max(unread, dbUnread);
                 const existing = merged.get(canon);
                 if (!existing) {
                     merged.set(canon, {
@@ -1825,9 +1870,10 @@ function attachChatUI(app, deps) {
                         lastFromMe,
                         lastStatus,
                         lastMediaKind,
+                        lastSender,
                         unreadMentions: 0,
                         count,
-                        unread,
+                        unread: memOrDbUnread,
                         muted: false,
                     });
                     continue;
@@ -1840,9 +1886,10 @@ function attachChatUI(app, deps) {
                     existing.lastFromMe = lastFromMe;
                     existing.lastStatus = lastStatus;
                     existing.lastMediaKind = lastMediaKind;
+                    existing.lastSender = lastSender;
                 }
                 existing.count += count;
-                existing.unread += unread;
+                existing.unread = Math.max(existing.unread + unread, dbUnread);
                 // Prefer a real name over a bare number.
                 if (existing.name === existing.number && name !== existing.number) existing.name = name;
             }
@@ -1857,17 +1904,24 @@ function attachChatUI(app, deps) {
             const name = chatDisplayName(canon, { pushName: chatStore.lastIncomingName(jids) }) || canon.split('@')[0];
             const lastFromMe = !!row.fromMe;
             const lastStatus = lastFromMe ? getMsgStatusAny(canon, row.id, null) : null;
+            const rowPreview = String(row.text || '').slice(0, 120);
+            const rowMeta = row.id ? chatStore.getMsgMeta(canon, row.id) : null;
+            const rowIsSystem = Boolean(rowMeta?.system || isSystemNoticeText(rowPreview));
+            const lastSender = (isGroup && !lastFromMe && !rowIsSystem)
+                ? (formatGroupPreviewSender(row.sender, row.pushName) || null)
+                : null;
             merged.set(canon, {
                 jid: canon,
                 isGroup,
                 name,
                 number: canon.split('@')[0],
-                preview: String(row.text || '').slice(0, 120),
+                preview: rowPreview,
                 lastTs: row.ts || null,
                 lastMsgId: row.id || '',
                 lastFromMe,
                 lastStatus,
                 lastMediaKind: null,
+                lastSender,
                 unreadMentions: 0,
                 count: 1,
                 unread: row.fromMe ? 0 : chatStore.countSince(jids, lastRead),
@@ -1909,6 +1963,7 @@ function attachChatUI(app, deps) {
                         lastFromMe: !!row.lastFromMe,
                         lastStatus: rowStatus,
                         lastMediaKind: row.lastMedia || null,
+                        lastSender: (isGroup && !row.lastFromMe && !isSystemNoticeText(row.preview)) ? (row.lastSender || null) : null,
                         unreadMentions: row.unreadMentions || 0,
                         count: 0,
                         unread: 0,
@@ -1925,6 +1980,9 @@ function attachChatUI(app, deps) {
                 if (!existing.lastMediaKind && row.lastMedia && (!row.lastMsgId || row.lastMsgId === existing.lastMsgId)) {
                     existing.lastMediaKind = row.lastMedia;
                 }
+                if (isGroup && !existing.lastFromMe && !existing.lastSender && row.lastSender && (!row.lastMsgId || row.lastMsgId === existing.lastMsgId)) {
+                    existing.lastSender = row.lastSender;
+                }
                 if ((existing.lastTs || 0) < (row.lastTs || 0)) {
                     existing.lastTs = row.lastTs;
                     if (row.preview) {
@@ -1933,6 +1991,7 @@ function attachChatUI(app, deps) {
                         existing.lastMsgId = row.lastMsgId || existing.lastMsgId;
                         existing.lastStatus = rowStatus;
                         existing.lastMediaKind = row.lastMedia || null;
+                        existing.lastSender = (isGroup && !row.lastFromMe && !isSystemNoticeText(row.preview)) ? (row.lastSender || null) : null;
                     }
                 }
                 if (row.unreadMentions > existing.unreadMentions) {
@@ -1973,6 +2032,9 @@ function attachChatUI(app, deps) {
                 isReactionPreview = false;
             }
             const safeName = cleanDisplayName(c.name) || c.number || c.jid.split('@')[0];
+            const lastSender = (c.isGroup && !lastFromMe && !isReactionPreview && !isBlocked)
+                ? (c.lastSender || null)
+                : null;
             return {
                 jid: c.jid,
                 isGroup: c.isGroup,
@@ -1983,6 +2045,7 @@ function attachChatUI(app, deps) {
                 lastFromMe,
                 lastStatus,
                 lastMediaKind,
+                lastSender,
                 isReactionPreview,
                 blocked: isBlocked,
                 isBusiness,
@@ -3182,8 +3245,17 @@ function attachChatUI(app, deps) {
                     } else if (c.unreadCount < 0) {
                         // Baileys app-state markChatAsReadAction(read: false) emits unreadCount: -1.
                         chatStore.setFlag(canon, 'manual_unread', true);
-                    } else {
+                    } else if (source !== 'chats.update') {
+                        // Only chats.upsert / chats.set carry absolute unread counts.
+                        // Baileys processMessage emits chats.update with unreadCount: 1 as a
+                        // per-message +1 delta — overwriting webchat_chats.unread_count with 1
+                        // would wipe the existing baseline (e.g. 103 -> 1). Live messages are
+                        // already counted via countSince(lastRead).
                         upsertUnread = Math.floor(c.unreadCount);
+                        const syncTs = toTsMs(c.conversationTimestamp || c.lastMessageRecvTimestamp || c.t || 0);
+                        if (syncTs > 0) {
+                            chatStore.setRead(canon, Math.max(chatStore.getRead(canon), syncTs), { keepSyncedUnread: true });
+                        }
                     }
                 }
                 if (c.markedAsUnread === true) chatStore.setFlag(canon, 'manual_unread', true);
@@ -3341,15 +3413,21 @@ function attachChatUI(app, deps) {
             if (canon && !rawJid.endsWith('@newsletter') && rawJid !== 'status@broadcast' && !rawJid.endsWith('@broadcast')) {
                 const preview = String(messageText(msg, textOpts) || '').slice(0, 120);
                 const isStub = !msg.message && msg.messageStubType != null;
+                const isGroup = canon.endsWith('@g.us');
+                const fromMe = isStub ? false : !!msg.key?.fromMe;
                 if (preview) {
+                    const lastSender = (isGroup && !fromMe && !isStub && !isSystemNoticeText(preview))
+                        ? (formatGroupPreviewSender(msg.key?.participant || msg.key?.participantAlt || msg.participant, msg.pushName) || null)
+                        : null;
                     chatStore.upsertChat?.({
                         jid: canon,
-                        isGroup: canon.endsWith('@g.us'),
+                        isGroup,
                         lastTs: msgTs(msg) || Date.now(),
                         preview,
-                        lastFromMe: isStub ? false : !!msg.key?.fromMe,
+                        lastFromMe: fromMe,
                         lastMsgId: msg.key?.id ? String(msg.key.id) : undefined,
                         lastMedia: isStub ? null : mediaKindOf(msg),
+                        lastSender,
                         unreadCount: -1,
                         muteEnd: -1,
                     });
