@@ -40,6 +40,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         CREATE INDEX IF NOT EXISTS idx_webchat_text ON webchat_messages(text);
         CREATE INDEX IF NOT EXISTS idx_webchat_ts ON webchat_messages(ts);
         CREATE INDEX IF NOT EXISTS idx_webchat_chat_ts ON webchat_messages(chat_jid, ts);
+        CREATE INDEX IF NOT EXISTS idx_webchat_messages_msgid ON webchat_messages(msg_id);
         CREATE TABLE IF NOT EXISTS webchat_meta (
             chat_jid   TEXT NOT NULL,
             msg_id     TEXT NOT NULL,
@@ -51,6 +52,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             updated_ts INTEGER NOT NULL,
             PRIMARY KEY (chat_jid, msg_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_webchat_meta_msgid ON webchat_meta(msg_id);
         CREATE TABLE IF NOT EXISTS webchat_raw (
             chat_jid TEXT NOT NULL,
             msg_id   TEXT NOT NULL,
@@ -950,6 +952,110 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         } catch (_) {}
     }
 
+    const findChatByMsgIdStmt = db.prepare(
+        `SELECT chat_jid FROM webchat_messages
+          WHERE msg_id = ? AND chat_jid <> 'status@broadcast'
+          ORDER BY ts DESC LIMIT 1`
+    );
+    const getStatusesByMsgIdStmt = db.prepare(
+        `SELECT status FROM webchat_meta
+          WHERE msg_id = ? AND status IS NOT NULL AND chat_jid <> 'status@broadcast'`
+    );
+    const bestStatusesStmtCache = new Map();
+    const getBestStatusesStmt = (n) => {
+        if (!bestStatusesStmtCache.has(n)) {
+            bestStatusesStmtCache.set(n, db.prepare(
+                `SELECT msg_id, status FROM webchat_meta
+                  WHERE msg_id IN (${new Array(n).fill('?').join(',')})
+                    AND status IS NOT NULL
+                    AND chat_jid <> 'status@broadcast'`
+            ));
+        }
+        return bestStatusesStmtCache.get(n);
+    };
+
+    function pickHigherStatus(prev, next) {
+        if (typeof next !== 'number' || !Number.isFinite(next)) return prev;
+        if (typeof prev !== 'number' || !Number.isFinite(prev)) return next;
+        if (next > 0 && prev === 0) return next;
+        if (prev > 0 && next === 0) return prev;
+        return Math.max(prev, next);
+    }
+
+    function findChatByMsgId(msgId) {
+        try {
+            if (!msgId) return null;
+            return findChatByMsgIdStmt.get(String(msgId))?.chat_jid || null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function getBestStatusByMsgId(msgId) {
+        try {
+            if (!msgId) return null;
+            let best = null;
+            for (const row of getStatusesByMsgIdStmt.all(String(msgId))) {
+                best = pickHigherStatus(best, row.status);
+            }
+            return best;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function getBestStatusesByMsgIds(msgIds) {
+        const out = new Map();
+        try {
+            const ids = Array.from(new Set((msgIds || []).map(String).filter(Boolean)));
+            for (let i = 0; i < ids.length; i += 200) {
+                const chunk = ids.slice(i, i + 200);
+                for (const row of getBestStatusesStmt(chunk.length).all(...chunk)) {
+                    out.set(row.msg_id, pickHigherStatus(out.get(row.msg_id), row.status));
+                }
+            }
+        } catch (_) {}
+        return out;
+    }
+
+    // Self-heal legacy webchat_meta rows written under a device-suffixed JID
+    // (e.g. "23480...:0@s.whatsapp.net" or "147...:12@lid" from Baileys 1:1 receipt stanzas).
+    function repairDeviceSuffixedMeta() {
+        try {
+            const rows = db.prepare(
+                `SELECT chat_jid, msg_id, status, reactions, edited, deleted, quoted, extra
+                   FROM webchat_meta
+                  WHERE chat_jid LIKE '%:%@%'`
+            ).all();
+            if (!rows.length) return;
+            const delStmt = db.prepare('DELETE FROM webchat_meta WHERE chat_jid = ? AND msg_id = ?');
+            for (const row of rows) {
+                const rawJid = String(row.chat_jid || '');
+                const at = rawJid.indexOf('@');
+                const colon = rawJid.indexOf(':');
+                if (at <= 0 || colon <= 0 || colon > at) continue;
+                const cleanJid = `${rawJid.slice(0, colon)}@${rawJid.slice(at + 1)}`;
+                if (!cleanJid || cleanJid === rawJid) continue;
+                const src = rowToMeta(row);
+                const patch = {};
+                if (typeof src.status === 'number') patch.status = src.status;
+                if (Array.isArray(src.reactions) && src.reactions.length) patch.reactions = src.reactions;
+                if (src.edited) patch.edited = true;
+                if (src.deleted) patch.deleted = true;
+                if (src.quoted) patch.quoted = src.quoted;
+                if (src.editText != null) patch.editText = src.editText;
+                if (src.viewOnce) patch.viewOnce = src.viewOnce;
+                if (Object.keys(patch).length) setMsgMeta(cleanJid, row.msg_id, patch);
+                delStmt.run(rawJid, row.msg_id);
+            }
+        } catch (_) {}
+    }
+    if (db.driver === 'sql.js' && storeReady && typeof storeReady.then === 'function') {
+        storeReady = storeReady.then(() => { repairDeviceSuffixedMeta(); }).catch(() => {});
+    } else {
+        repairDeviceSuffixedMeta();
+    }
+
     /* ── read state (unread badges) ────────────────────────────────────── */
 
     // Pinned and manually-marked-unread flags, kept beside the archive flag.
@@ -1265,6 +1371,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         getMsgMeta,
         getMsgMetas,
         setMsgMeta,
+        findChatByMsgId,
+        getBestStatusByMsgId,
+        getBestStatusesByMsgIds,
         updateIndexText,
         markIndexDeleted,
         setRead,

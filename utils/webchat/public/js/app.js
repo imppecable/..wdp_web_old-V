@@ -8,7 +8,7 @@ import { initChatList, loadChats, renderChats, highlightActiveChat, triggerSync,
 import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode, closeReactionsPopup } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
-import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen } from './chatInfo.js';
+import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen, syncChatInfoBlocked } from './chatInfo.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -304,6 +304,7 @@ initMessages({
   onForward: openForwardModal,
   onInfo: openInfoModal,
   onComposerUpdate: updateComposerState,
+  onBlockSync: syncChatInfoBlocked,
   onOpenChat: openChat,
   onOpenStatus: openStatusViewer,
   onToggleBlock: toggleBlockCurrent,
@@ -355,7 +356,10 @@ const sse = createEventStream({
       scheduleMessagesRefresh();
     }
   },
-  chats: () => scheduleChatsRefresh(),
+  chats: (payload) => {
+    scheduleChatsRefresh();
+    if (payload?.blocklist && state.currentJid) scheduleMessagesRefresh();
+  },
   presence: (payload) => {
     if (state.currentJid && (!payload?.jid || payload.jid === state.currentJid)) {
       scheduleMessagesRefresh();

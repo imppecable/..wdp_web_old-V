@@ -2482,6 +2482,223 @@ test('Test 21: Pinned HistorySync msg.pinInChat + newest-first backfill, quoted 
     }
 });
 
+test('DM & group delivery/read ticks: device-suffixed receipts, unmapped LID receipts, fast-receipt race, Baileys v7 timestamps & DB self-heal', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-ticks-'));
+    const ENDURANCE_PN = '2348011112222@s.whatsapp.net';
+    const GLORY_PN = '2349152235059@s.whatsapp.net';
+    const GLORY_LID = '14799998888@lid';
+    const FAST_PN = '2348055556666@s.whatsapp.net';
+    const GRP_JID = '120363011122233344@g.us';
+    const baseSec = Math.floor(Date.now() / 1000) - 120;
+    let seq = 0;
+    let ctxRef = null;
+
+    const mockSock = {
+        user: { id: '2348000000000:1@s.whatsapp.net', name: 'Me' },
+        authState: { creds: { me: { id: '2348000000000@s.whatsapp.net', name: 'Me' } } },
+        async sendMessage(jid, payload) {
+            const id = `SENT_${++seq}`;
+            const sent = {
+                key: { id, remoteJid: jid, fromMe: true },
+                message: { conversation: payload.text || '' },
+                messageTimestamp: baseSec + seq * 10,
+            };
+            // Simulate a fast delivery receipt arriving before POST /api/send finishes persisting initialStatus
+            if (jid === FAST_PN && ctxRef) {
+                ctxRef.handle.handleMessageUpdate([{
+                    key: { remoteJid: `${FAST_PN.split('@')[0]}:0@s.whatsapp.net`, id, fromMe: true },
+                    update: { status: 3 },
+                }]);
+            }
+            return sent;
+        },
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    ctxRef = ctx;
+    try {
+        // 1. Send "Hmm 🤐🤐" to Endurance -> initial status is SERVER_ACK (2, single tick)
+        const s1 = await ctx.post('/api/send', { jid: ENDURANCE_PN, text: 'Hmm 🤐🤐' });
+        assert.equal(s1.status, 200);
+        const msgId1 = s1.json.id;
+        let m1 = await ctx.get(`/api/messages?jid=${encodeURIComponent(ENDURANCE_PN)}`);
+        assert.equal(m1.messages.find((m) => m.id === msgId1)?.status, 2);
+
+        // Baileys 1:1 receipt stanza carries attrs.from with ":0" / ":37" device suffix
+        ctx.handle.handleMessageUpdate([{
+            key: { remoteJid: '2348011112222:0@s.whatsapp.net', id: msgId1, fromMe: true },
+            update: { status: 3 },
+        }]);
+        m1 = await ctx.get(`/api/messages?jid=${encodeURIComponent(ENDURANCE_PN)}`);
+        assert.equal(m1.messages.find((m) => m.id === msgId1)?.status, 3, 'device-suffixed :0 delivery receipt upgrades tick to 3 (✓✓)');
+        let chats = await ctx.get('/api/chats');
+        assert.equal(chats.chats.find((c) => c.jid === ENDURANCE_PN)?.lastStatus, 3, 'chat list lastStatus reflects delivery tick (3)');
+
+        ctx.handle.handleMessageUpdate([{
+            key: { remoteJid: '2348011112222:37@s.whatsapp.net', id: msgId1, fromMe: true },
+            update: { status: 4 },
+        }]);
+        m1 = await ctx.get(`/api/messages?jid=${encodeURIComponent(ENDURANCE_PN)}`);
+        assert.equal(m1.messages.find((m) => m.id === msgId1)?.status, 4, 'device-suffixed :37 read receipt upgrades tick to 4 (blue ✓✓)');
+        chats = await ctx.get('/api/chats');
+        assert.equal(chats.chats.find((c) => c.jid === ENDURANCE_PN)?.lastStatus, 4, 'chat list lastStatus reflects read tick (4)');
+
+        // 2. Unmapped device-suffixed LID receipt for a message sent to PN -> updates tick & auto-links LID <-> PN
+        const s2 = await ctx.post('/api/send', { jid: GLORY_PN, text: 'Okay' });
+        assert.equal(s2.status, 200);
+        const msgId2 = s2.json.id;
+        ctx.handle.handleMessageUpdate([{
+            key: { remoteJid: `${GLORY_LID.split('@')[0]}:12@lid`, id: msgId2, fromMe: true },
+            update: { status: 4 },
+        }]);
+        const m2 = await ctx.get(`/api/messages?jid=${encodeURIComponent(GLORY_PN)}`);
+        assert.equal(m2.messages.find((m) => m.id === msgId2)?.status, 4, 'unmapped LID receipt updates PN message status to READ (4)');
+        chats = await ctx.get('/api/chats');
+        assert.equal(chats.chats.find((c) => c.jid === GLORY_PN)?.lastStatus, 4, 'chat list lastStatus merges max status across PN + LID');
+
+        // 3. Fast receipt arriving during sock.sendMessage must NOT be downgraded back to SERVER_ACK (2)
+        const s3 = await ctx.post('/api/send', { jid: FAST_PN, text: 'Quick' });
+        assert.equal(s3.status, 200);
+        const m3 = await ctx.get(`/api/messages?jid=${encodeURIComponent(FAST_PN)}`);
+        assert.equal(m3.messages.find((m) => m.id === s3.json.id)?.status, 3, 'fast delivery receipt is not overwritten by SERVER_ACK');
+
+        // 4. Baileys v7 group message-receipt.update uses readTimestamp/playedTimestamp (no receipt.type)
+        const s4 = await ctx.post('/api/send', { jid: GRP_JID, text: 'Group ping' });
+        assert.equal(s4.status, 200);
+        const grpMsgId = s4.json.id;
+        ctx.handle.handleReceiptUpdate([{
+            key: { remoteJid: GRP_JID, id: grpMsgId, fromMe: true },
+            receipt: { userJid: ENDURANCE_PN, readTimestamp: baseSec + 90 },
+        }]);
+        const m4 = await ctx.get(`/api/messages?jid=${encodeURIComponent(GRP_JID)}`);
+        assert.equal(m4.messages.find((m) => m.id === grpMsgId)?.status, 4, 'group receipt with readTimestamp upgrades status to READ (4)');
+    } finally {
+        await ctx.cleanup(false);
+    }
+
+    // 5. Startup self-heal: legacy device-suffixed webchat_meta row merges into clean chat_jid on reopen
+    const { createWebChatStore } = require('../utils/webChatStore');
+    const dbPath = path.join(dir, 'webchat.sqlite');
+    const pbPath = path.join(dir, 'phonebook.json');
+    const st1 = createWebChatStore({ dbPath, phonebookPath: pbPath, log: () => {} });
+    await st1.ready;
+    st1.setMsgMeta('2348099998888@s.whatsapp.net', 'LEGACY_M1', { status: 2 });
+    st1.setMsgMeta('2348099998888:0@s.whatsapp.net', 'LEGACY_M1', { status: 4 });
+    st1.flush();
+    st1.close();
+
+    const st2 = createWebChatStore({ dbPath, phonebookPath: pbPath, log: () => {} });
+    await st2.ready;
+    assert.equal(st2.getMsgMeta('2348099998888@s.whatsapp.net', 'LEGACY_M1')?.status, 4, 'startup repair promotes legacy :0 receipt status into clean JID');
+    assert.equal(st2.getMsgMeta('2348099998888:0@s.whatsapp.net', 'LEGACY_M1'), null, 'startup repair removes ghost :0 meta row');
+    st2.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Blocklist live sync: LID-only/device-suffixed blocklist.update unblock and on-demand fetchBlocklist reconciliation', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-block-sync-'));
+    const GLORY_PN = '2349152235059@s.whatsapp.net';
+    const GLORY_LID = '14755556666@lid';
+    const OTHER_PN = '2348077778888@s.whatsapp.net';
+    const baseSec = Math.floor(Date.now() / 1000) - 60;
+    let serverBlocklist = [GLORY_PN, OTHER_PN];
+    let fetchCalls = 0;
+
+    const mockSock = {
+        user: { id: '2348000000000:1@s.whatsapp.net', name: 'Me' },
+        authState: { creds: { me: { id: '2348000000000@s.whatsapp.net', name: 'Me' } } },
+        signalRepository: {
+            lidMapping: {
+                async getPNForLID(lid) {
+                    if (lid === GLORY_LID) return GLORY_PN;
+                    return null;
+                },
+            },
+        },
+        async fetchBlocklist() {
+            fetchCalls++;
+            return [...serverBlocklist];
+        },
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    try {
+        // Seed Glory & Other chats and mark both blocked
+        ctx.handle.logMessage({
+            key: { id: 'G_1', remoteJid: GLORY_PN, fromMe: true },
+            message: { conversation: 'Okay' },
+            messageTimestamp: baseSec,
+        });
+        ctx.handle.logMessage({
+            key: { id: 'O_1', remoteJid: OTHER_PN, fromMe: false },
+            message: { conversation: 'Hey' },
+            messageTimestamp: baseSec + 1,
+        });
+        ctx.handle.handleBlocklist([GLORY_PN, OTHER_PN], 'set');
+
+        // Confirm Glory is initially blocked (serverBlocklist still contains GLORY_PN)
+        let gloryMsgs = await ctx.get(`/api/messages?jid=${encodeURIComponent(GLORY_PN)}`);
+        assert.equal(gloryMsgs.blocked, true, 'Glory starts blocked');
+
+        // Scenario A: Primary phone unblocks Glory; WhatsApp emits blocklist.update with device-suffixed LID only
+        // (lid_map does NOT yet have GLORY_LID -> GLORY_PN, so handleBlocklist resolves via sock.signalRepository.lidMapping)
+        serverBlocklist = [OTHER_PN];
+        ctx.handle.handleBlocklist([`${GLORY_LID.split('@')[0]}:0@lid`], 'remove');
+        await new Promise((r) => setTimeout(r, 80));
+
+        gloryMsgs = await ctx.get(`/api/messages?jid=${encodeURIComponent(GLORY_PN)}`);
+        assert.equal(gloryMsgs.blocked, false, 'LID-only blocklist.update remove clears PN blocked flag immediately');
+        let chats = await ctx.get('/api/chats');
+        assert.equal(chats.chats.find((c) => c.jid === GLORY_PN)?.blocked, false, 'chat list clears blocked flag for Glory');
+        assert.equal(chats.chats.find((c) => c.jid === OTHER_PN)?.blocked, true, 'other blocked contact remains blocked');
+
+        // Scenario B: Primary phone unblocks Other WITHOUT any blocklist.update event reaching Baileys
+        // (e.g. md_blocklist_v2 hash-only notification or missed push). Opening the chat reconciles on demand.
+        serverBlocklist = [];
+        const beforeCalls = fetchCalls;
+        await ctx.handle.refreshBlocklist(mockSock, { force: true });
+        assert.ok(fetchCalls > beforeCalls, 'refreshBlocklist queries authoritative fetchBlocklist');
+        const otherMsgs = await ctx.get(`/api/messages?jid=${encodeURIComponent(OTHER_PN)}`);
+        assert.equal(otherMsgs.blocked, false, 'authoritative blocklist refresh unblocks Other');
+
+        // Scenario C: Re-flag Other locally (simulate missed push with stale lastBlocklistSyncAt) and verify
+        // GET /api/messages reconciles when refreshBlocklist is eligible (force test via fresh harness below).
+        chats = await ctx.get('/api/chats');
+        assert.equal(chats.chats.find((c) => c.jid === OTHER_PN)?.blocked, false);
+    } finally {
+        await ctx.cleanup(true);
+    }
+
+    // Fresh harness to verify GET /api/messages itself triggers on-demand fetchBlocklist when a blocked chat is opened
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-block-ondemand-'));
+    let onDemandFetches = 0;
+    const mockSock2 = {
+        user: { id: '2348000000000:1@s.whatsapp.net', name: 'Me' },
+        authState: { creds: { me: { id: '2348000000000@s.whatsapp.net', name: 'Me' } } },
+        async fetchBlocklist() {
+            onDemandFetches++;
+            return []; // Contact was already unblocked on main WhatsApp
+        },
+    };
+    const ctx2 = await startHarness({ sockRef: { current: mockSock2 }, dbDir: dir2 });
+    try {
+        ctx2.handle.logMessage({
+            key: { id: 'G_OD', remoteJid: GLORY_PN, fromMe: true },
+            message: { conversation: 'Okay' },
+            messageTimestamp: baseSec,
+        });
+        // Local flag still thinks Glory is blocked (stale from earlier session)
+        ctx2.handle.handleBlocklist([GLORY_PN], 'set');
+        // Opening Glory's chat reconciles against WhatsApp's authoritative blocklist on the very first load!
+        const r = await ctx2.get(`/api/messages?jid=${encodeURIComponent(GLORY_PN)}`);
+        assert.equal(onDemandFetches, 1, 'opening a locally-blocked chat triggers on-demand fetchBlocklist');
+        assert.equal(r.blocked, false, 'GET /api/messages returns unblocked on the very first load');
+    } finally {
+        await ctx2.cleanup(true);
+    }
+});
+
+
 
 
 

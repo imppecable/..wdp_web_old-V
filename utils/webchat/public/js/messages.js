@@ -239,6 +239,7 @@ export async function loadMessages(force = false) {
     renderPinnedBanner();
     renderJoinRequestsBanner();
     callbacks.onComposerUpdate();
+    callbacks.onBlockSync?.(jid, blocked);
     if (!unchanged) renderMessages(true);
   } catch (_) {} finally {
     if (state.loadingJid === jid) state.loadingJid = null;

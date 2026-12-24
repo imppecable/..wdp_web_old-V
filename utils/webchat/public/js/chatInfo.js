@@ -1069,3 +1069,11 @@ export function initChatInfo(cbs = {}) {
     }
   });
 }
+
+export function syncChatInfoBlocked(jid, blocked) {
+  if (!state.infoOpen || !state.infoData || state.infoData.jid !== jid) return;
+  const next = !!blocked;
+  if (state.infoData.blocked === next) return;
+  state.infoData.blocked = next;
+  if (!subView) renderInfoBody();
+}

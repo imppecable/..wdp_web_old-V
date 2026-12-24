@@ -2111,6 +2111,24 @@ async function connectSocketOnce(generation, opts = {}) {
             if (sock !== global.currentSock) return
             try { webChatHandle?.handleBlocklist?.(blocklist, type === 'remove' ? 'remove' : 'add') } catch (_) {}
         })
+        // Fallback for md_blocklist_v2 hash-only <blocklist dhash="..."/> or multi-child
+        // account_sync notifications that Baileys' handleNotification does not emit as blocklist.update.
+        sock.ws?.on?.('CB:notification,type:account_sync', (node) => {
+            if (sock !== global.currentSock) return
+            try {
+                const children = Array.isArray(node?.content) ? node.content : []
+                const bl = children.find((c) => c?.tag === 'blocklist')
+                if (!bl) return
+                const items = Array.isArray(bl.content) ? bl.content.filter((c) => c?.tag === 'item') : []
+                if (items.length === 0 || children[0] !== bl) {
+                    Promise.resolve(webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {})
+                }
+            } catch (_) {}
+        })
+        sock.ws?.on?.('CB:notification,type:blocklist', () => {
+            if (sock !== global.currentSock) return
+            try { Promise.resolve(webChatHandle?.refreshBlocklist?.(sock, { force: true })).catch(() => {}) } catch (_) {}
+        })
         sock.ev.on('call', (calls) => {
             if (sock !== global.currentSock) return
             for (const c of calls || []) {
