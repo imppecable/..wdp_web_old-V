@@ -116,7 +116,6 @@
           <div class="head-sub" id="chat-presence"></div>
         </div>
         <div class="head-actions">
-          <button id="head-block" class="icon-btn" type="button" title="Block contact" aria-label="Block contact" hidden data-icon="block"></button>
           <button id="head-poll" class="icon-btn" type="button" title="Create poll" aria-label="Create poll" disabled data-icon="poll"></button>
           <button id="head-search" class="icon-btn" type="button" title="Search messages" aria-label="Search messages" disabled data-icon="search"></button>
         </div>
@@ -186,7 +185,12 @@
         This channel is read-only
       </div>
       <div id="blocked-bar" class="blocked-bar" hidden>
-        <button id="blocked-unblock-btn" class="blocked-action-btn" type="button">
+        <button id="blocked-delete-btn" class="blocked-action-btn delete" type="button">
+          <span class="blocked-ico" data-icon="trash"></span>
+          <span>Delete chat</span>
+        </button>
+        <span class="blocked-divider" aria-hidden="true"></span>
+        <button id="blocked-unblock-btn" class="blocked-action-btn unblock" type="button">
           <span class="blocked-ico" data-icon="block"></span>
           <span>Unblock</span>
         </button>

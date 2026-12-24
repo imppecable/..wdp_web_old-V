@@ -2735,6 +2735,56 @@ function attachChatUI(app, deps) {
         }
     });
 
+    // Delete a chat on WhatsApp (chatModify deleteChatAction) and purge its local index/memory rows.
+    app.post('/api/chat/delete', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid } = req.body || {};
+            if (typeof jid !== 'string' || !JID_RE.test(jid)) {
+                return res.status(400).json({ ok: false, error: 'invalid jid' });
+            }
+            const canon = canonicalChat(jid);
+            if (!canon || canon.endsWith('@newsletter') || ownChatLabel(canon)) {
+                return res.status(400).json({ ok: false, error: 'this chat cannot be deleted here' });
+            }
+            const sock = getSock();
+            if (!sock) return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            if (typeof sock.chatModify !== 'function') {
+                return res.status(501).json({ ok: false, error: 'deleting chats is not supported by this bot version' });
+            }
+            const related = Array.from(new Set([canon, jid, ...getJidMap().related(canon)]));
+            let lastMessages = null;
+            for (const k of related) {
+                const msgs = store?.messages?.get(k);
+                if (!msgs || !msgs.size) continue;
+                const last = Array.from(msgs.values()).filter((m) => m?.key).pop();
+                lastMessages = lastMessageForSync(k, last?.key?.id, last?.key?.fromMe, last?.key?.participant, msgTs(last));
+                if (lastMessages) break;
+            }
+            if (!lastMessages) {
+                for (const k of related) {
+                    const lk = chatStore.latestKey(k);
+                    if (!lk) continue;
+                    const participant = lk.sender && lk.sender !== k ? lk.sender : null;
+                    lastMessages = lastMessageForSync(k, lk.id, lk.fromMe, participant, lk.ts);
+                    if (lastMessages) break;
+                }
+            }
+            if (!lastMessages) {
+                return res.status(409).json({ ok: false, error: 'not enough stored message data to delete this chat on WhatsApp safely, so nothing was changed' });
+            }
+            global.lastWebChatAction = `deleteChat @ ${new Date().toISOString()}`;
+            await withTimeout(sock.chatModify({ delete: true, lastMessages }, canon), 15000);
+            for (const k of related) {
+                store?.messages?.delete(k);
+            }
+            chatStore.purgeChat?.(related);
+            emitEvent('chats', { jid: canon, action: 'delete' });
+            res.json({ ok: true, jid: canon });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e?.message || String(e) });
+        }
+    });
+
     // Star / unstar. Synced to the phone's starred messages (Baileys chatModify).
     app.post('/api/star', requireAuth, jsonParser, async (req, res) => {
         try {

@@ -1293,50 +1293,68 @@
   font-weight: 600;
 }
 
-/* Blocked-contact bottom action bar (replaces composer — matches WhatsApp) */
+/* Blocked-contact bottom action bar ("Delete chat" | "Unblock" — matches WhatsApp) */
 .blocked-bar {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 10px 16px calc(10px + var(--safe-bottom));
+  align-items: stretch;
+  padding: 6px 8px calc(6px + var(--safe-bottom));
   background: var(--bg-composer);
   border-top: 1px solid var(--border);
 }
 
+.blocked-bar[hidden] {
+  display: none;
+}
+
+.blocked-divider {
+  width: 1px;
+  margin: 8px 0;
+  background: var(--border);
+  flex: 0 0 1px;
+}
+
 .blocked-action-btn {
+  flex: 1 1 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-width: 150px;
-  padding: 9px 22px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg-composer-pill);
-  color: var(--text-primary);
-  font-size: 0.9rem;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  font-size: 0.94rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.blocked-action-btn.delete {
+  color: var(--danger);
+}
+
+.blocked-action-btn.unblock {
+  color: var(--accent-text);
 }
 
 .blocked-action-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.blocked-action-btn:active:not(:disabled) {
   background: var(--bg-active);
 }
 
 .blocked-action-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .blocked-ico {
   display: inline-flex;
   align-items: center;
-  color: var(--text-secondary);
-}
-
-#head-block.is-blocked {
-  color: var(--danger, #e53935);
+  color: currentColor;
 }
 
 /* ── Popovers, Menus, Reaction Bar ──────────────────────────────────────── */

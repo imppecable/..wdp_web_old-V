@@ -37,23 +37,13 @@ export function updateComposerState() {
   const searchBtn = $('head-search');
   if (searchBtn) searchBtn.disabled = !(state.connected && !!state.currentJid);
 
-  const isOwnChat = !!(state.myNumber && state.currentJid && state.currentJid.startsWith(state.myNumber + '@'));
-  const blockBtn = $('head-block');
-  if (blockBtn) {
-    const showBlockBtn = !!state.currentJid && !state.currentIsGroup && !readOnly && !isOwnChat;
-    blockBtn.hidden = !showBlockBtn;
-    blockBtn.disabled = !state.connected;
-    blockBtn.classList.toggle('is-blocked', blocked);
-    const label = blocked ? 'Unblock contact' : 'Block contact';
-    blockBtn.title = label;
-    blockBtn.setAttribute('aria-label', label);
-  }
-
   $('send-form').hidden = restricted || readOnly || blocked || !!state.rec;
   $('admin-only-bar').hidden = !restricted;
   $('readonly-bar').hidden = !readOnly;
   const blockedBar = $('blocked-bar');
   if (blockedBar) blockedBar.hidden = !blocked;
+  const deleteBtn = $('blocked-delete-btn');
+  if (deleteBtn) deleteBtn.disabled = !state.connected;
   const unblockBtn = $('blocked-unblock-btn');
   if (unblockBtn) unblockBtn.disabled = !state.connected;
   syncSendOrMicButton();

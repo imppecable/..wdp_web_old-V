@@ -125,9 +125,9 @@ async function toggleBlockCurrent(wantBlocked) {
   const nextBlocked = typeof wantBlocked === 'boolean' ? wantBlocked : !state.currentBlocked;
   blockInFlight = true;
   const unblockBtn = $('blocked-unblock-btn');
-  const headBtn = $('head-block');
+  const deleteBtn = $('blocked-delete-btn');
   if (unblockBtn) unblockBtn.disabled = true;
-  if (headBtn) headBtn.disabled = true;
+  if (deleteBtn) deleteBtn.disabled = true;
   try {
     const r = await postJson('/api/chat/block', { jid: targetJid, blocked: nextBlocked });
     if (state.currentJid === targetJid) {
@@ -141,6 +141,29 @@ async function toggleBlockCurrent(wantBlocked) {
     toast(r.blocked ? `Blocked ${targetName}` : `Unblocked ${targetName}`);
   } catch (err) {
     toast(err?.message || 'Could not update block status', true);
+  } finally {
+    blockInFlight = false;
+    updateComposerState();
+  }
+}
+
+async function deleteCurrentChat() {
+  if (!state.currentJid || state.readOnly || blockInFlight) return;
+  const targetJid = state.currentJid;
+  const targetName = state.currentName || targetJid.split('@')[0];
+  if (!window.confirm(`Delete chat with ${targetName}?`)) return;
+  blockInFlight = true;
+  const unblockBtn = $('blocked-unblock-btn');
+  const deleteBtn = $('blocked-delete-btn');
+  if (unblockBtn) unblockBtn.disabled = true;
+  if (deleteBtn) deleteBtn.disabled = true;
+  try {
+    await postJson('/api/chat/delete', { jid: targetJid });
+    if (state.currentJid === targetJid) closeChat(false);
+    loadChats(true);
+    toast(`Deleted chat with ${targetName}`);
+  } catch (err) {
+    toast(err?.message || 'Could not delete chat', true);
   } finally {
     blockInFlight = false;
     updateComposerState();
@@ -194,7 +217,7 @@ document.querySelectorAll('[data-tab]').forEach((btn) => {
 });
 
 $('back-btn')?.addEventListener('click', () => closeChat(false));
-$('head-block')?.addEventListener('click', () => toggleBlockCurrent(!state.currentBlocked));
+$('blocked-delete-btn')?.addEventListener('click', () => deleteCurrentChat());
 $('blocked-unblock-btn')?.addEventListener('click', () => toggleBlockCurrent(false));
 
 window.addEventListener('popstate', () => {

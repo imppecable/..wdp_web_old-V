@@ -1044,6 +1044,7 @@ test('Blocked contacts parity (person vs business, blocklist bootstrap, unblock 
     const PERSON_LID = '14711122233344@lid';
     const BIZ_PN = '2348044455566@s.whatsapp.net';
     const blockCalls = [];
+    const modifyCalls = [];
 
     const mockSock = {
         user: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' },
@@ -1055,6 +1056,7 @@ test('Blocked contacts parity (person vs business, blocklist bootstrap, unblock 
         },
         async fetchBlocklist() { return [PERSON_LID, BIZ_PN]; },
         async updateBlockStatus(jid, action) { blockCalls.push({ jid, action }); },
+        async chatModify(mod, jid) { modifyCalls.push({ mod, jid }); },
         async sendMessage() { return { key: { id: 'SHOULD_NOT_SEND', fromMe: true } }; },
     };
 
@@ -1166,6 +1168,24 @@ test('Blocked contacts parity (person vs business, blocklist bootstrap, unblock 
     assert.equal(bizAfterRestart?.blocked, true, 'blocked flag persists across restart');
     assert.equal(bizAfterRestart?.isBusiness, true, 'business flag persists across restart');
     assert.equal(bizAfterRestart?.preview, 'You blocked this business');
+
+    // Deleting a blocked chat syncs deleteChatAction via chatModify, removes it from chat list, and keeps blocked flag intact
+    const delRes = await ctx2.post('/api/chat/delete', { jid: BIZ_PN });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.ok, true);
+    assert.equal(modifyCalls.length, 1);
+    assert.equal(modifyCalls[0].jid, BIZ_PN);
+    assert.equal(modifyCalls[0].mod.delete, true);
+    assert.equal(modifyCalls[0].mod.lastMessages?.[0]?.key?.id, 'BIZ_MSG_1');
+    const chatsAfterDel = await ctx2.get('/api/chats');
+    assert.equal(chatsAfterDel.chats.find((c) => c.jid === BIZ_PN), undefined, 'deleted chat removed from chat list');
+    assert.equal(ctx2.chatStore.getFlag(BIZ_PN, 'blocked'), true, 'deleting chat does not unblock the contact');
+
+    // Verify UI markup: no top header block button, bottom bar has both Delete chat & Unblock
+    const html = fs.readFileSync(path.join(__dirname, '..', 'utils', 'webchat', 'public', 'index.html'), 'utf8');
+    assert.equal(html.includes('id="head-block"'), false, 'top header must not contain block/unblock toggle');
+    assert.equal(html.includes('id="blocked-delete-btn"'), true, 'blocked bar contains Delete chat button');
+    assert.equal(html.includes('id="blocked-unblock-btn"'), true, 'blocked bar contains Unblock button');
 
     // Verify stub formatting & quotedFromContext directly
     assert.equal(formatStubText({ messageStubType: 144, messageStubParameters: ['2348099999999@s.whatsapp.net'] }, () => ({ name: 'Alex', isPush: true })), '~Alex requested to join.');

@@ -686,6 +686,19 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         try { deleteChatStmt.run(String(chatJid)); } catch (_) {}
     }
 
+    function purgeChat(chatJids) {
+        const list = Array.from(new Set((Array.isArray(chatJids) ? chatJids : [chatJids]).filter(Boolean).map(String)));
+        for (const j of list) {
+            try { db.prepare('DELETE FROM webchat_messages WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_meta WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_raw WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_chats WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_archived WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_read WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('UPDATE webchat_flags SET pinned = 0, manual_unread = 0 WHERE chat_jid = ?').run(j); } catch (_) {}
+        }
+    }
+
     function chatCount() {
         try { return chatCountStmt.get()?.c || 0; } catch (_) { return 0; }
     }
@@ -969,6 +982,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         updateChatPreviewForMsg,
         listChats,
         deleteChat,
+        purgeChat,
         chatCount,
         clearSyncedUnread,
         lastIncomingName,
