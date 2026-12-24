@@ -427,6 +427,7 @@ export function renderChats() {
   let active = state.chats.filter((c) => !c.archived);
 
   if (state.chatFilter === 'unread') active = active.filter((c) => (c.unread || 0) > 0);
+  else if (state.chatFilter === 'favorites') active = active.filter((c) => !!c.favorite);
   else if (state.chatFilter === 'groups') active = active.filter((c) => c.isGroup);
 
   if (state.showArchived && !archived.length) state.showArchived = false;
@@ -458,9 +459,11 @@ export function renderChats() {
       ? 'No archived chats'
       : state.chatFilter === 'unread'
         ? 'No unread chats'
-        : state.chatFilter === 'groups'
-          ? 'No group chats yet'
-          : 'No conversations yet. Messages appear here as WhatsApp syncs.';
+        : state.chatFilter === 'favorites'
+          ? 'No favorite chats yet'
+          : state.chatFilter === 'groups'
+            ? 'No group chats yet'
+            : 'No conversations yet. Messages appear here as WhatsApp syncs.';
     desiredNodes.push(el('div', 'list-empty', msg));
   } else {
     for (const c of shown) {

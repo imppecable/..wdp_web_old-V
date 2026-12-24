@@ -2187,6 +2187,274 @@ test('Group invite link previews + join API, all 4 status-mention encodings, pin
     assert.equal(byId2.get('INV_NATIVE')?.groupInvite?.name, 'Clinical Skills Lab', 'native groupInvite persists across restart');
 });
 
+test('Test 21: Pinned HistorySync msg.pinInChat + newest-first backfill, quoted voice duration, Contact/Group Info, Media/Starred, Favorites, Mute, Clear & Group Actions', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-info-pins-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const ME_PN = '2348158109977@s.whatsapp.net';
+    const BSHOP_PN = '2348011122233@s.whatsapp.net';
+    const BSHOP_LID = '1470011223344@lid';
+    const ALICE_PN = '2349129976242@s.whatsapp.net';
+    const GROUP_1 = '120363999000111222@g.us';
+    const GROUP_2 = '120363999000333444@g.us';
+
+    const sentPayloads = [];
+    const modifyCalls = [];
+    const partUpdates = [];
+    const starCalls = [];
+    const leftGroups = [];
+    const memberLabels = [];
+
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' },
+        authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' } } },
+        async sendMessage(jid, content) {
+            sentPayloads.push({ jid, content });
+            return { key: { id: 'SENT_' + sentPayloads.length, remoteJid: jid, fromMe: true } };
+        },
+        async star(jid, msgs, star) {
+            starCalls.push({ jid, msgs, star });
+        },
+        async chatModify(mod, jid) {
+            modifyCalls.push({ mod, jid });
+        },
+        async fetchStatus(jid) {
+            if (jid === ALICE_PN) return [{ status: { status: 'Always nursing with love' } }];
+            return [];
+        },
+        async groupMetadata(jid) {
+            if (jid === GROUP_1) {
+                return {
+                    id: GROUP_1,
+                    subject: 'IUTH 200l Nurses 2025/2026',
+                    desc: 'Official 200L class updates',
+                    ownerPn: BSHOP_PN,
+                    creation: 1730000000,
+                    size: 3,
+                    announce: false,
+                    memberAddMode: true,
+                    ephemeralDuration: 604800,
+                    participants: [
+                        { id: ALICE_PN, phoneNumber: ALICE_PN, admin: null },
+                        { id: BSHOP_LID, phoneNumber: BSHOP_PN, admin: 'superadmin' },
+                        { id: ME_PN, phoneNumber: ME_PN, admin: 'admin' },
+                    ],
+                };
+            }
+            if (jid === GROUP_2) {
+                return {
+                    id: GROUP_2,
+                    subject: 'IUTH BROTHERHOOD',
+                    size: 2,
+                    participants: [
+                        { id: ALICE_PN, phoneNumber: ALICE_PN, admin: null },
+                        { id: ME_PN, phoneNumber: ME_PN, admin: null },
+                    ],
+                };
+            }
+            return null;
+        },
+        async groupFetchAllParticipating() {
+            return {
+                [GROUP_1]: await this.groupMetadata(GROUP_1),
+                [GROUP_2]: await this.groupMetadata(GROUP_2),
+            };
+        },
+        async groupParticipantsUpdate(jid, list, action) {
+            partUpdates.push({ jid, list, action });
+            return list.map((p) => ({ jid: p, status: '200' }));
+        },
+        async groupLeave(jid) {
+            leftGroups.push(jid);
+        },
+        async updateMemberLabel(jid, label) {
+            memberLabels.push({ jid, label });
+        },
+    };
+
+    const baseSec = Math.floor(Date.now() / 1000) - 3600;
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+
+    try {
+        ctx.handle.handleContacts([
+            { id: BSHOP_PN, name: 'Bshop', lid: BSHOP_LID },
+            { id: ALICE_PN, name: 'Mummy' },
+        ], 'sync');
+        ctx.handle.handleGroups([
+            await mockSock.groupMetadata(GROUP_1),
+            await mockSock.groupMetadata(GROUP_2),
+        ], 'sync');
+
+        // 1. HistorySync msg.pinInChat attached directly on target message (target ID = msg.key.id, NOT pinInChat.key.id!)
+        ctx.handle.handleHistorySync({
+            syncType: 0,
+            progress: 100,
+            chats: [{ id: GROUP_1, name: 'IUTH 200l Nurses 2025/2026' }],
+            messages: [
+                // Quoted voice note with seconds = 37 (Screenshot 143232 bottom)
+                {
+                    key: { id: 'QUOTE_VN_1', remoteJid: GROUP_1, fromMe: false, participant: ALICE_PN },
+                    messageTimestamp: baseSec + 300,
+                    message: {
+                        extendedTextMessage: {
+                            text: 'Listen to this',
+                            contextInfo: {
+                                stanzaId: 'VN_ORIG_1',
+                                participant: BSHOP_PN,
+                                quotedMessage: {
+                                    audioMessage: { ptt: true, seconds: 37, mimetype: 'audio/ogg; codecs=opus' },
+                                },
+                            },
+                        },
+                    },
+                },
+                // Link + doc + image messages for Media, links and docs gallery
+                {
+                    key: { id: 'LINK_MSG_1', remoteJid: GROUP_1, fromMe: false, participant: ALICE_PN },
+                    messageTimestamp: baseSec + 250,
+                    message: { conversation: 'Notes at https://nursing.example.org/week4' },
+                },
+                {
+                    key: { id: 'IMG_MSG_1', remoteJid: GROUP_1, fromMe: false, participant: ALICE_PN },
+                    messageTimestamp: baseSec + 200,
+                    message: { imageMessage: { caption: 'Timetable', mimetype: 'image/jpeg', url: 'https://mmg.whatsapp.net/x' } },
+                },
+                {
+                    key: { id: 'DOC_MSG_1', remoteJid: GROUP_1, fromMe: false, participant: ALICE_PN },
+                    messageTimestamp: baseSec + 180,
+                    message: { documentMessage: { fileName: 'Anatomy.pdf', mimetype: 'application/pdf', pageCount: 12, fileLength: 40960 } },
+                },
+                // Target message carrying HistorySync `msg.pinInChat` directly!
+                {
+                    key: { id: 'PIN_TARGET_HS', remoteJid: GROUP_1, fromMe: false, participant: BSHOP_PN },
+                    messageTimestamp: baseSec + 100,
+                    message: { conversation: '1916671131 Access bank' },
+                    pinInChat: {
+                        type: 1,
+                        key: { id: 'ADDON_STANZA_999', remoteJid: GROUP_1, fromMe: false },
+                        senderTimestampMs: (baseSec + 110) * 1000,
+                        messageAddOnContextInfo: { messageAddOnDurationInSecs: 604800 },
+                    },
+                },
+            ],
+        });
+
+        const msgs1 = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_1)}`);
+        assert.equal(msgs1.pinnedMessage?.msgId, 'PIN_TARGET_HS', 'HistorySync msg.pinInChat resolves target from msg.key.id');
+        assert.equal(msgs1.pinnedMessage?.text, '1916671131 Access bank');
+        assert.equal(msgs1.pinnedMessage?.sender, 'Bshop', 'group pinned banner preserves sender name');
+
+        const qMsg = msgs1.messages.find((m) => m.id === 'QUOTE_VN_1');
+        assert.equal(qMsg?.quoted?.mediaKind, 'audio');
+        assert.equal(qMsg?.quoted?.mediaSeconds, 37, 'quoted voice note carries 37s duration');
+
+        // 2. Newest-first HistorySync: pinInChatMessage arrives BEFORE target message -> target backfills text & sender!
+        ctx.handle.logMessage({
+            key: { id: 'PIN_CTRL_G2', remoteJid: GROUP_2, fromMe: false, participant: ALICE_PN },
+            messageTimestamp: baseSec + 500,
+            message: {
+                messageContextInfo: { messageAddOnDurationInSecs: 2592000 },
+                pinInChatMessage: {
+                    type: 1,
+                    key: { id: 'G2_LATE_TARGET', remoteJid: GROUP_2, fromMe: false },
+                    senderTimestampMs: (baseSec + 500) * 1000,
+                },
+            },
+        }, { silent: true });
+        // Now the older target message arrives AFTER the pin frame!
+        ctx.handle.logMessage({
+            key: { id: 'G2_LATE_TARGET', remoteJid: GROUP_2, fromMe: false, participant: ALICE_PN },
+            messageTimestamp: baseSec + 100,
+            message: { conversation: 'Exam hall changed to LT 2' },
+        }, { silent: true });
+        const g2Msgs = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_2)}`);
+        assert.equal(g2Msgs.pinnedMessage?.msgId, 'G2_LATE_TARGET');
+        assert.equal(g2Msgs.pinnedMessage?.text, 'Exam hall changed to LT 2', 'late target message backfills pinned text');
+        assert.equal(g2Msgs.pinnedMessage?.sender, 'Mummy', 'late target message backfills pinned sender');
+
+        // 3. POST /api/pin uses exact JuneX-baileys `{ pin: key, type: 1|2, time }` shape
+        const pinRes = await ctx.post('/api/pin', { jid: GROUP_1, msgId: 'LINK_MSG_1', pin: true, time: 2592000 });
+        assert.equal(pinRes.status, 200);
+        assert.equal(sentPayloads.at(-1).content.pin.id, 'LINK_MSG_1');
+        assert.equal(sentPayloads.at(-1).content.type, 1);
+        assert.equal(sentPayloads.at(-1).content.time, 2592000);
+        const unpinRes = await ctx.post('/api/pin', { jid: GROUP_1, msgId: 'LINK_MSG_1', pin: false });
+        assert.equal(unpinRes.status, 200);
+        assert.equal(sentPayloads.at(-1).content.type, 2);
+
+        // 4. Starred messages persist & appear in GET /api/chat/starred
+        const starRes = await ctx.post('/api/star', { jid: GROUP_1, msgId: 'PIN_TARGET_HS', star: true });
+        assert.equal(starRes.status, 200);
+        assert.equal(starCalls.at(-1).star, true);
+        const starredList = await ctx.get(`/api/chat/starred?jid=${encodeURIComponent(GROUP_1)}`);
+        assert.equal(starredList.items.length, 1);
+        assert.equal(starredList.items[0].id, 'PIN_TARGET_HS');
+
+        // 5. Favorites flag persists & appears on GET /api/chats
+        const favRes = await ctx.post('/api/chat/action', { jid: GROUP_1, action: 'favorite' });
+        assert.equal(favRes.status, 200);
+        assert.equal(favRes.json.favorite, true);
+        const chatsAfterFav = await ctx.get('/api/chats');
+        assert.equal(chatsAfterFav.chats.find((c) => c.jid === GROUP_1)?.favorite, true);
+
+        // 6. Member tag ("Add member tag") persists and shows in GET /api/chat/info
+        const tagRes = await ctx.post('/api/group/member-label', { jid: GROUP_1, label: 'Class Rep' });
+        assert.equal(tagRes.status, 200);
+        assert.equal(memberLabels.at(-1).label, 'Class Rep');
+
+        // 7. GET /api/chat/info (Group Info) + GET /api/chat/media
+        const gInfo = await ctx.get(`/api/chat/info?jid=${encodeURIComponent(GROUP_1)}`);
+        assert.equal(gInfo.ok, true);
+        assert.equal(gInfo.isGroup, true);
+        assert.equal(gInfo.desc, 'Official 200L class updates');
+        assert.equal(gInfo.createdBy, 'Bshop');
+        assert.equal(gInfo.disappearingDuration, 604800);
+        assert.equal(gInfo.starredCount, 1);
+        assert.equal(gInfo.favorite, true);
+        assert.equal(gInfo.members[0].me, true, 'You sorts first in Group Info');
+        assert.equal(gInfo.members[0].memberLabel, 'Class Rep');
+        assert.equal(gInfo.members[1].admin, true, 'Group admins sort before regular members');
+        assert.equal(gInfo.mediaCount >= 3, true, 'mediaCount includes image + doc + link');
+
+        const mediaRes = await ctx.get(`/api/chat/media?jid=${encodeURIComponent(GROUP_1)}`);
+        assert.equal(mediaRes.media.length, 1);
+        assert.equal(mediaRes.docs.length, 1);
+        assert.equal(mediaRes.docs[0].fileName, 'Anatomy.pdf');
+        assert.equal(mediaRes.links.length, 1);
+        assert.equal(mediaRes.links[0].host, 'nursing.example.org');
+
+        // 8. GET /api/chat/info (Contact Info: About + Groups in common!)
+        const cInfo = await ctx.get(`/api/chat/info?jid=${encodeURIComponent(ALICE_PN)}`);
+        assert.equal(cInfo.ok, true);
+        assert.equal(cInfo.isGroup, false);
+        assert.equal(cInfo.about, 'Always nursing with love');
+        assert.equal(cInfo.commonGroups.length, 2, 'Contact Info lists both groups in common');
+
+        // 9. Mute / Unmute, Group Participants, Clear Chat & Exit Group
+        const muteRes = await ctx.post('/api/chat/mute', { jid: GROUP_1, durationSec: 28800 });
+        assert.equal(muteRes.status, 200);
+        assert.equal(muteRes.json.muted, true);
+        assert.ok(modifyCalls.at(-1).mod.mute > Date.now());
+
+        const addRes = await ctx.post('/api/group/participants', { jid: GROUP_1, participants: ['2348099988877'], action: 'add' });
+        assert.equal(addRes.status, 200);
+        assert.deepEqual(partUpdates.at(-1), { jid: GROUP_1, list: ['2348099988877@s.whatsapp.net'], action: 'add' });
+
+        const clearRes = await ctx.post('/api/chat/clear', { jid: GROUP_1 });
+        assert.equal(clearRes.status, 200);
+        const afterClear = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_1)}`);
+        assert.equal(afterClear.messages.length, 0);
+        assert.equal(afterClear.pinnedMessage, null);
+
+        const leaveRes = await ctx.post('/api/group/leave', { jid: GROUP_1 });
+        assert.equal(leaveRes.status, 200);
+        assert.equal(leftGroups.at(-1), GROUP_1);
+    } finally {
+        await ctx.cleanup(true);
+    }
+});
+
+
 
 
 

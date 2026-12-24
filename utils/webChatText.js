@@ -810,12 +810,16 @@ function quotedFromContext(inner) {
     const viewOnce = isViewOnceContent(qm);
     const media = extractMedia(unwrapMessage(qm));
     const statusReply = ctx.remoteJid === 'status@broadcast';
+    const mediaSeconds = media && Number(media.content?.seconds) > 0 ? Math.round(Number(media.content.seconds)) : undefined;
+    const mediaFileName = media?.kind === 'document' && media.fileName ? String(media.fileName).slice(0, 120) : undefined;
     return {
         id: String(ctx.stanzaId || ''),
         sender: ctx.participant || '',
         pushName: '',
         text: media ? (media.caption || '') : (viewOnce ? '' : messageText({ message: qm })),
         mediaKind: media ? media.kind : null,
+        mediaSeconds,
+        mediaFileName,
         viewOnce: viewOnce || undefined,
         statusReply: statusReply || undefined,
         fromMe: null,
@@ -843,12 +847,16 @@ function quotedDescriptor(msg) {
     const inner = unwrapMessage(msg?.message || {});
     const viewOnce = isViewOnceMsg(msg);
     const media = extractMedia(inner);
+    const mediaSeconds = media && Number(media.content?.seconds) > 0 ? Math.round(Number(media.content.seconds)) : undefined;
+    const mediaFileName = media?.kind === 'document' && media.fileName ? String(media.fileName).slice(0, 120) : undefined;
     return {
         id: msg?.key?.id || '',
         sender: msgSenderOf(msg),
         pushName: msg?.pushName || '',
         text: media ? (media.caption || '') : (viewOnce ? '' : messageText(msg)),
         mediaKind: media ? media.kind : null,
+        mediaSeconds,
+        mediaFileName,
         viewOnce: viewOnce || undefined,
         fromMe: !!msg?.key?.fromMe,
     };
@@ -1095,5 +1103,6 @@ module.exports = {
     isSilentRow,
     protoTypeOf,
     secretEditOf,
+    toLongNumber,
     slimMessage,
 };

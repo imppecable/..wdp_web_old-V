@@ -27,7 +27,7 @@ export function saveLocalSet(key, set) {
 
 export const state = {
   tab: 'chats',
-  chatFilter: 'all', // 'all' | 'unread' | 'groups'
+  chatFilter: 'all', // 'all' | 'unread' | 'favorites' | 'groups'
   showArchived: false,
   searchQuery: '',
   swiping: false,
@@ -61,6 +61,11 @@ export const state = {
   pinnedMessage: null,
   pendingRequestsCount: 0,
   dismissedJoinBanners: new Set(),
+
+  selectMode: false,
+  selectedMsgIds: new Set(),
+  infoOpen: false,
+  infoData: null,
 
   memory: [],
   history: [],

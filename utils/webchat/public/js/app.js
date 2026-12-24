@@ -5,9 +5,10 @@ import { $, createAvatar, toast } from './dom.js';
 import { hydrateIcons, iconHtml } from './icons.js';
 import { state, getTheme, setTheme, isTouchDevice } from './state.js';
 import { initChatList, loadChats, renderChats, highlightActiveChat, triggerSync, loadUpdates, renderUpdates, loadCalls, renderCalls } from './chatList.js';
-import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox } from './messages.js';
+import { initMessages, loadMessages, renderMessages, renderPresence, resetThreadDom, autoLoadInitialHistory, jumpToMessage, closeMenus, closeLightbox, openLightbox, openInChatSearch, setSelectMode } from './messages.js';
 import { initComposer, updateComposerState, setReply, setEditing, stopTyping, cancelRecording, closePopovers } from './composer.js';
 import { initModals, openForwardModal, openInfoModal, openStatusViewer, closeNewChat, closeStatusViewer } from './modals.js';
+import { initChatInfo, closeChatInfo, closeChatHeadMenu, isChatInfoOpen } from './chatInfo.js';
 
 hydrateIcons(document);
 syncThemeIcons();
@@ -59,6 +60,9 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     cancelRecording();
     closePopovers();
     closeMenus();
+    closeChatHeadMenu();
+    closeChatInfo();
+    if (state.selectMode) setSelectMode(false);
     resetThreadDom();
 
     state.currentJid = jid;
@@ -187,6 +191,9 @@ function closeChat(fromPopState = false) {
   cancelRecording();
   closePopovers();
   closeMenus();
+  closeChatHeadMenu();
+  closeChatInfo();
+  if (state.selectMode) setSelectMode(false);
   resetThreadDom();
 
   state.currentJid = null;
@@ -240,6 +247,8 @@ window.addEventListener('popstate', () => {
   if (!$('lightbox').hidden) { closeLightbox(); return; }
   if (!$('status-viewer').hidden) { closeStatusViewer(); return; }
   if (!$('new-chat-dialog').hidden) { closeNewChat(); return; }
+  if (isChatInfoOpen()) { closeChatInfo(); return; }
+  if (state.selectMode) { setSelectMode(false); return; }
   if (state.currentJid && isTouchDevice()) closeChat(true);
 });
 
@@ -305,6 +314,19 @@ initComposer({
 initModals({
   onOpenChat: openChat,
   onStatusPosted: () => { loadUpdates(); loadChats(); },
+});
+
+initChatInfo({
+  onOpenChat: openChat,
+  onCloseChat: () => closeChat(false),
+  onOpenSearch: openInChatSearch,
+  onToggleSelectMode: setSelectMode,
+  onToggleBlock: toggleBlockCurrent,
+  onDeleteChat: deleteCurrentChat,
+  onJumpToMessage: jumpToMessage,
+  onOpenLightbox: openLightbox,
+  onChatsChanged: () => loadChats(true),
+  onMessagesChanged: () => loadMessages(true),
 });
 
 /* ── Real-Time SSE Event Stream + Light Safety-Net Fallback ─────────────── */

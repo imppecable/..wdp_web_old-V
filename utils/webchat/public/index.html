@@ -81,6 +81,7 @@
       <div class="filter-chips" id="filter-chips" role="tablist" aria-label="Chat filters">
         <button class="chip active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
         <button class="chip" type="button" data-filter="unread" role="tab" aria-selected="false">Unread</button>
+        <button class="chip" type="button" data-filter="favorites" role="tab" aria-selected="false">Favorites</button>
         <button class="chip" type="button" data-filter="groups" role="tab" aria-selected="false">Groups</button>
       </div>
 
@@ -110,20 +111,26 @@
     <section id="chat-view" hidden>
       <header id="chat-head">
         <button id="back-btn" class="icon-btn back-btn" type="button" title="Back to chats" aria-label="Back to chats" data-icon="back"></button>
-        <div class="head-avatar-wrap" id="head-avatar"></div>
-        <div class="head-info" id="head-info">
-          <div class="head-title" id="chat-title"></div>
-          <div class="head-sub" id="chat-presence"></div>
+        <div id="head-profile" class="head-profile" role="button" tabindex="0" title="View chat info" aria-label="View chat info">
+          <div class="head-avatar-wrap" id="head-avatar"></div>
+          <div class="head-info" id="head-info">
+            <div class="head-title" id="chat-title"></div>
+            <div class="head-sub" id="chat-presence"></div>
+          </div>
         </div>
         <div class="head-actions">
-          <button id="head-poll" class="icon-btn" type="button" title="Create poll" aria-label="Create poll" disabled data-icon="poll"></button>
           <button id="head-search" class="icon-btn" type="button" title="Search messages" aria-label="Search messages" disabled data-icon="search"></button>
+          <button id="head-menu" class="icon-btn" type="button" title="Menu" aria-label="Chat menu" aria-haspopup="menu" aria-expanded="false" disabled data-icon="moreVert"></button>
         </div>
       </header>
 
       <div id="pinned-msg-bar" class="pinned-msg-bar" hidden role="button" tabindex="0" aria-label="Jump to pinned message">
         <span class="pinned-msg-ico" data-icon="pin"></span>
-        <span id="pinned-msg-text" class="pinned-msg-text"></span>
+        <div class="pinned-msg-body">
+          <span id="pinned-msg-sender" class="pinned-msg-sender" hidden></span>
+          <span id="pinned-msg-text" class="pinned-msg-text"></span>
+        </div>
+        <button id="pinned-msg-unpin" class="icon-btn sm pinned-unpin-btn" type="button" title="Unpin message" aria-label="Unpin message" data-icon="close"></button>
       </div>
 
       <div id="join-requests-bar" class="join-requests-bar" hidden>
@@ -201,6 +208,17 @@
       <div id="suspended-bar" class="admin-only-bar" hidden>
         This group is suspended
       </div>
+      <!-- Multi-select messages bar -->
+      <div id="select-bar" class="select-bar" hidden>
+        <button id="select-cancel" class="icon-btn sm" type="button" title="Cancel selection" aria-label="Cancel selection" data-icon="close"></button>
+        <span id="select-count" class="select-count">0 selected</span>
+        <div class="select-actions">
+          <button id="select-star" class="icon-btn" type="button" title="Star selected" aria-label="Star selected" disabled data-icon="star"></button>
+          <button id="select-fwd" class="icon-btn" type="button" title="Forward selected" aria-label="Forward selected" disabled data-icon="forward"></button>
+          <button id="select-del" class="icon-btn danger-ico" type="button" title="Delete selected" aria-label="Delete selected" disabled data-icon="trash"></button>
+        </div>
+      </div>
+
       <div id="blocked-bar" class="blocked-bar" hidden>
         <button id="blocked-delete-btn" class="blocked-action-btn delete" type="button">
           <span class="blocked-ico" data-icon="trash"></span>
@@ -214,6 +232,55 @@
       </div>
     </section>
   </main>
+
+  <!-- Right-hand Contact Info / Group Info Drawer -->
+  <aside id="chat-info-drawer" class="chat-info-drawer" hidden aria-label="Chat information">
+    <header class="ci-head">
+      <button id="ci-close" class="icon-btn" type="button" title="Close" aria-label="Close" data-icon="close"></button>
+      <h2 id="ci-title">Contact info</h2>
+    </header>
+    <div id="ci-body" class="ci-body pane-scroll"></div>
+  </aside>
+</div>
+
+<!-- Chat Header 3-Dot Menu -->
+<div id="chat-head-menu" class="msg-menu chat-head-menu" role="menu" hidden></div>
+
+<!-- Mute Notifications Modal -->
+<div id="mute-modal" class="modal-backdrop" hidden>
+  <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="mute-modal-title">
+    <header class="modal-head">
+      <h3 id="mute-modal-title">Mute notifications</h3>
+      <button class="icon-btn sm" data-close-modal="mute-modal" type="button" aria-label="Close" data-icon="close"></button>
+    </header>
+    <div class="modal-body mute-options">
+      <p class="field-hint">No one else in this chat will see that you muted it, and you will still be notified if you are mentioned.</p>
+      <label class="mute-opt"><input type="radio" name="mute-dur" value="28800" checked> <span>8 hours</span></label>
+      <label class="mute-opt"><input type="radio" name="mute-dur" value="604800"> <span>1 week</span></label>
+      <label class="mute-opt"><input type="radio" name="mute-dur" value="-1"> <span>Always</span></label>
+    </div>
+    <footer class="modal-foot">
+      <button class="btn-ghost" data-close-modal="mute-modal" type="button">Cancel</button>
+      <button id="mute-confirm" class="btn-primary" type="button">Mute</button>
+    </footer>
+  </div>
+</div>
+
+<!-- Add Member Modal -->
+<div id="add-member-modal" class="modal-backdrop" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="add-member-title">
+    <header class="modal-head">
+      <h3 id="add-member-title">Add member</h3>
+      <button class="icon-btn sm" data-close-modal="add-member-modal" type="button" aria-label="Close" data-icon="close"></button>
+    </header>
+    <div class="modal-body">
+      <div class="search-pill modal-search">
+        <span class="search-ico" data-icon="search"></span>
+        <input id="add-member-search" type="search" placeholder="Search contact or enter phone number (e.g. 2348012345678)" autocomplete="off">
+      </div>
+      <div id="add-member-list" class="pick-list"></div>
+    </div>
+  </div>
 </div>
 
 <!-- Floating reaction picker & context menu -->

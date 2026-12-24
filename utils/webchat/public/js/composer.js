@@ -31,20 +31,25 @@ export function updateComposerState() {
   const blocked = !state.currentIsGroup && !readOnly && !!state.currentBlocked;
   const canSend = state.connected && !!state.currentJid && !suspended && !restricted && !readOnly && !blocked;
 
-  for (const id of ['send-text', 'send-btn', 'attach-btn', 'emoji-btn', 'mic-btn', 'head-poll']) {
+  for (const id of ['send-text', 'send-btn', 'attach-btn', 'emoji-btn', 'mic-btn']) {
     const node = $(id);
     if (node) node.disabled = !canSend;
   }
   const searchBtn = $('head-search');
   if (searchBtn) searchBtn.disabled = !(state.connected && !!state.currentJid);
+  const menuBtn = $('head-menu');
+  if (menuBtn) menuBtn.disabled = !state.currentJid;
 
-  $('send-form').hidden = suspended || restricted || readOnly || blocked || !!state.rec;
-  $('admin-only-bar').hidden = !restricted;
-  $('readonly-bar').hidden = !readOnly;
+  const selMode = !!state.selectMode;
+  $('send-form').hidden = selMode || suspended || restricted || readOnly || blocked || !!state.rec;
+  $('admin-only-bar').hidden = selMode || !restricted;
+  $('readonly-bar').hidden = selMode || !readOnly;
   const suspendedBar = $('suspended-bar');
-  if (suspendedBar) suspendedBar.hidden = !suspended;
+  if (suspendedBar) suspendedBar.hidden = selMode || !suspended;
   const blockedBar = $('blocked-bar');
-  if (blockedBar) blockedBar.hidden = !blocked;
+  if (blockedBar) blockedBar.hidden = selMode || !blocked;
+  const selectBar = $('select-bar');
+  if (selectBar) selectBar.hidden = !selMode;
   const deleteBtn = $('blocked-delete-btn');
   if (deleteBtn) deleteBtn.disabled = !state.connected;
   const unblockBtn = $('blocked-unblock-btn');
@@ -477,13 +482,6 @@ function renderPollInputs(count) {
 
 function bindPollModal() {
   const close = () => { $('poll-modal').hidden = true; };
-  $('head-poll')?.addEventListener('click', () => {
-    $('poll-q').value = '';
-    $('poll-multi').checked = false;
-    renderPollInputs(2);
-    $('poll-modal').hidden = false;
-    $('poll-q').focus();
-  });
   $('poll-cancel')?.addEventListener('click', close);
   $('poll-cancel-x')?.addEventListener('click', close);
   $('poll-modal')?.addEventListener('click', (ev) => { if (ev.target === $('poll-modal')) close(); });

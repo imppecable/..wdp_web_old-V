@@ -382,9 +382,9 @@ test('web chat UI', async (t) => {
             body: JSON.stringify({ jid: DM, msgId: 'MEDIA1', pin: true }),
         });
         assert.equal(pinned.status, 200);
-        assert.equal(sent.at(-1).content.pin.type, 1);
-        assert.equal(sent.at(-1).content.pin.time, 86400);
-        assert.equal(sent.at(-1).content.pin.key.id, 'MEDIA1');
+        assert.equal(sent.at(-1).content.type, 1);
+        assert.equal(sent.at(-1).content.time, 604800);
+        assert.equal(sent.at(-1).content.pin.id, 'MEDIA1');
         sent.length = 0;
 
         const starred = await fetch(`${base}/api/star`, {

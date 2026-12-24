@@ -30,18 +30,124 @@ export function initMessages(cbs) {
   bindAdminsModal();
   bindJoinRequestsModal();
   bindPinnedBanner();
+  bindSelectBar();
   bindGlobalDismiss();
 }
 
 function bindPinnedBanner() {
   const bar = $('pinned-msg-bar');
+  const unpinBtn = $('pinned-msg-unpin');
   if (!bar) return;
   const go = () => {
     if (state.pinnedMessage?.msgId) jumpToMessage(state.pinnedMessage.msgId);
   };
-  bar.addEventListener('click', go);
+  bar.addEventListener('click', (ev) => {
+    if (unpinBtn && unpinBtn.contains(ev.target)) return;
+    go();
+  });
   bar.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); }
+  });
+  unpinBtn?.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const pm = state.pinnedMessage;
+    if (!pm?.msgId || !state.currentJid) return;
+    try {
+      await postJson('/api/pin', { jid: state.currentJid, msgId: pm.msgId, pin: false });
+      state.pinnedMessage = null;
+      renderPinnedBanner();
+      toast('Message unpinned');
+    } catch (err) {
+      toast(err?.message || 'Could not unpin message');
+    }
+  });
+}
+
+function updateSelectBarUI() {
+  const n = state.selectedMsgIds.size;
+  const countEl = $('select-count');
+  if (countEl) countEl.textContent = `${n} selected`;
+  for (const id of ['select-star', 'select-fwd', 'select-del']) {
+    const b = $(id);
+    if (b) b.disabled = n === 0;
+  }
+}
+
+export function setSelectMode(on) {
+  state.selectMode = !!on;
+  state.selectedMsgIds.clear();
+  const box = $('messages');
+  if (box) {
+    box.classList.toggle('select-mode', state.selectMode);
+    box.querySelectorAll('.msg-row.selected').forEach((r) => r.classList.remove('selected'));
+  }
+  updateSelectBarUI();
+  callbacks.onComposerUpdate();
+}
+
+function toggleMessageSelected(id, rowEl) {
+  if (!id) return;
+  const key = String(id);
+  if (state.selectedMsgIds.has(key)) {
+    state.selectedMsgIds.delete(key);
+    rowEl?.classList.remove('selected');
+  } else {
+    state.selectedMsgIds.add(key);
+    rowEl?.classList.add('selected');
+  }
+  updateSelectBarUI();
+}
+
+function findCurrentMsgById(id) {
+  const k = String(id);
+  return state.memory.find((m) => String(m.id) === k) || state.history.find((m) => String(m.id) === k) || null;
+}
+
+function bindSelectBar() {
+  $('select-cancel')?.addEventListener('click', () => setSelectMode(false));
+
+  $('select-star')?.addEventListener('click', async () => {
+    const ids = [...state.selectedMsgIds];
+    if (!ids.length || !state.currentJid) return;
+    let ok = 0;
+    for (const id of ids) {
+      try {
+        await postJson('/api/star', { jid: state.currentJid, msgId: id, star: true });
+        ok++;
+      } catch (_) {}
+    }
+    setSelectMode(false);
+    toast(ok ? `Starred ${ok} message${ok === 1 ? '' : 's'}` : 'Could not star selected messages');
+  });
+
+  $('select-fwd')?.addEventListener('click', () => {
+    const ids = [...state.selectedMsgIds];
+    if (!ids.length) return;
+    const first = findCurrentMsgById(ids[0]);
+    setSelectMode(false);
+    if (first) callbacks.onForward(first);
+  });
+
+  $('select-del')?.addEventListener('click', async () => {
+    const ids = [...state.selectedMsgIds];
+    if (!ids.length || !state.currentJid) return;
+    if (!confirm(`Delete ${ids.length} selected message${ids.length === 1 ? '' : 's'}?`)) return;
+    let ok = 0;
+    for (const id of ids) {
+      const m = findCurrentMsgById(id);
+      const canEvery = !!(m?.fromMe && (Date.now() - (m.ts || 0)) < MY_DELETE_MS);
+      try {
+        await postJson('/api/delete', { jid: state.currentJid, msgId: id, everyone: canEvery });
+        ok++;
+      } catch (_) {}
+    }
+    setSelectMode(false);
+    if (ok) {
+      toast(`Deleted ${ok} message${ok === 1 ? '' : 's'}`);
+      loadMessages(true);
+    } else {
+      toast('Could not delete selected messages');
+    }
   });
 }
 
@@ -173,14 +279,20 @@ export function renderPresence() {
 
 export function renderPinnedBanner() {
   const bar = $('pinned-msg-bar');
+  const senderEl = $('pinned-msg-sender');
   const txt = $('pinned-msg-text');
   if (!bar || !txt) return;
   const pm = state.pinnedMessage;
-  const show = !!(pm && pm.msgId && pm.text);
+  const show = !!(pm && pm.msgId);
   bar.hidden = !show;
-  if (show && txt.textContent !== pm.text) {
-    txt.textContent = pm.text;
+  if (!show) return;
+  const senderLabel = (state.currentIsGroup && pm.sender) ? `${pm.sender}: ` : '';
+  if (senderEl) {
+    senderEl.hidden = !senderLabel;
+    if (senderEl.textContent !== senderLabel) senderEl.textContent = senderLabel;
   }
+  const bodyText = pm.text || 'Pinned message';
+  if (txt.textContent !== bodyText) txt.textContent = bodyText;
 }
 
 export function renderJoinRequestsBanner() {
@@ -288,6 +400,7 @@ function rowSignature(m, cont) {
     !!m.senderIsPush, m.senderPhone || '',
     m.memberLabel || '', m.avatarJid || '', m.mentionMap || null,
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
+    m.quoted?.mediaSeconds || 0, m.quoted?.mediaFileName || '',
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
     m.media?.kind || '', m.media?.size || 0, m.media?.pageCount || 0,
     !!m.forwarded, m.channel?.jid || '',
@@ -498,9 +611,24 @@ function buildMessageRow(m, cont) {
   const showSenderHeader = !m.fromMe && state.currentIsGroup && !cont && (hasRealSender || !!m.pushName);
   const row = el(
     'div',
-    `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}${showGroupAvatar ? ' has-group-av' : ''}`
+    `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}${showGroupAvatar ? ' has-group-av' : ''}${m.id && state.selectedMsgIds.has(String(m.id)) ? ' selected' : ''}`
   );
   if (m.id) row.dataset.msgId = m.id;
+
+  // Multi-select checkbox (visible only when #messages.select-mode is active)
+  if (m.id && !m.pending) {
+    const chk = el('button', 'msg-select-chk');
+    chk.type = 'button';
+    chk.setAttribute('aria-label', 'Select message');
+    chk.innerHTML = iconHtml('check');
+    row.appendChild(chk);
+    row.addEventListener('click', (ev) => {
+      if (!state.selectMode) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleMessageSelected(m.id, row);
+    }, true);
+  }
 
   const isStandaloneSticker = !!(
     m.media && m.media.kind === 'sticker' && !m.viewOnce && !m.text && !m.quoted && !m.forwarded && !m.deleted
@@ -560,10 +688,29 @@ function buildMessageRow(m, cont) {
       const voIco = el('span', 'quote-vo-ico');
       voIco.innerHTML = iconHtml('viewOnce');
       qText.appendChild(voIco);
+    } else if (m.quoted.mediaKind === 'audio' && !m.quoted.text) {
+      const micIco = el('span', 'quote-media-ico');
+      micIco.innerHTML = iconHtml('mediaVoice');
+      qText.appendChild(micIco);
+    } else if (m.quoted.mediaKind === 'document' && !m.quoted.text) {
+      const docIco = el('span', 'quote-media-ico');
+      docIco.innerHTML = iconHtml('mediaDoc');
+      qText.appendChild(docIco);
+    } else if (m.quoted.mediaKind === 'image' && !m.quoted.text) {
+      const phIco = el('span', 'quote-media-ico');
+      phIco.innerHTML = iconHtml('mediaPhoto');
+      qText.appendChild(phIco);
+    } else if (m.quoted.mediaKind === 'video' && !m.quoted.text) {
+      const vdIco = el('span', 'quote-media-ico');
+      vdIco.innerHTML = iconHtml('mediaVideo');
+      qText.appendChild(vdIco);
     }
-    qText.appendChild(document.createTextNode(
-      m.quoted.text || MEDIA_LABELS[m.quoted.mediaKind] || (m.quoted.viewOnce ? 'View once' : '')
-    ));
+    const qBodyText = m.quoted.text
+      || (m.quoted.mediaKind === 'audio' && m.quoted.mediaSeconds > 0 ? fmtDuration(m.quoted.mediaSeconds) : '')
+      || (m.quoted.mediaKind === 'document' && m.quoted.mediaFileName ? m.quoted.mediaFileName : '')
+      || MEDIA_LABELS[m.quoted.mediaKind]
+      || (m.quoted.viewOnce ? 'View once' : '');
+    qText.appendChild(document.createTextNode(qBodyText));
     q.appendChild(qText);
     bubble.appendChild(q);
   }
@@ -1442,8 +1589,18 @@ function bindInChatSearch() {
   });
 }
 
+export function openInChatSearch() {
+  const bar = $('in-search');
+  const input = $('in-search-input');
+  const resBox = $('in-search-results');
+  if (!bar) return;
+  bar.hidden = false;
+  if (input) { input.value = ''; input.focus(); }
+  if (resBox) resBox.textContent = '';
+}
+
 /* ── Media Lightbox ─────────────────────────────────────────────────────── */
-function openLightbox(kind, src, caption) {
+export function openLightbox(kind, src, caption) {
   const lb = $('lightbox');
   const stage = $('lb-stage');
   const dl = $('lb-download');

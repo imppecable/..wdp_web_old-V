@@ -206,14 +206,19 @@
 }
 
 #chat-head,
+#pinned-msg-bar,
+#join-requests-bar,
 #notice,
 #in-search,
 .messages-wrap,
 #reply-bar,
 #rec-bar,
+#select-bar,
 #send-form,
 #admin-only-bar,
-#readonly-bar {
+#readonly-bar,
+#suspended-bar,
+#blocked-bar {
   position: relative;
   z-index: 1;
 }
@@ -288,6 +293,29 @@
   display: none;
 }
 
+.head-profile {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  cursor: pointer;
+  padding: 4px 6px 4px 2px;
+  margin-left: -2px;
+  border-radius: 10px;
+  transition: background-color 0.14s ease;
+  user-select: none;
+}
+
+.head-profile:hover {
+  background: var(--bg-hover);
+}
+
+.head-profile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .head-avatar-wrap {
   width: 40px;
   height: 40px;
@@ -332,6 +360,30 @@
   align-items: center;
   gap: 2px;
   flex: none;
+}
+
+/* ── Right-Hand Contact Info / Group Info Drawer ────────────────────────── */
+.chat-info-drawer {
+  width: clamp(320px, 29vw, 410px);
+  min-width: 310px;
+  background: var(--bg-sidebar);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: none;
+  z-index: 15;
+}
+
+@media (max-width: 960px) {
+  .chat-info-drawer {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    min-width: 0;
+    border-left: 0;
+    z-index: 40;
+  }
 }
 
 .messages-wrap {

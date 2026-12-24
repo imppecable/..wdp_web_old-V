@@ -109,6 +109,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         CREATE TABLE IF NOT EXISTS webchat_pinned_msgs (
             chat_jid   TEXT PRIMARY KEY,
             msg_id     TEXT NOT NULL,
+            sender     TEXT NOT NULL DEFAULT '',
             text       TEXT NOT NULL DEFAULT '',
             ts         INTEGER NOT NULL,
             expires_ts INTEGER NOT NULL DEFAULT 0
@@ -179,6 +180,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         'ALTER TABLE webchat_flags ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_flags ADD COLUMN business INTEGER NOT NULL DEFAULT 0',
         'ALTER TABLE webchat_flags ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE webchat_flags ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0',
+        "ALTER TABLE webchat_pinned_msgs ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
     ]) {
         try { db.exec(sql); } catch (_) {}
     }
@@ -763,8 +766,35 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             try { db.prepare('DELETE FROM webchat_chats WHERE chat_jid = ?').run(j); } catch (_) {}
             try { db.prepare('DELETE FROM webchat_archived WHERE chat_jid = ?').run(j); } catch (_) {}
             try { db.prepare('DELETE FROM webchat_read WHERE chat_jid = ?').run(j); } catch (_) {}
-            try { db.prepare('UPDATE webchat_flags SET pinned = 0, manual_unread = 0 WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_pinned_msgs WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('UPDATE webchat_flags SET pinned = 0, manual_unread = 0, favorite = 0 WHERE chat_jid = ?').run(j); } catch (_) {}
         }
+    }
+
+    function clearChatMessages(chatJids) {
+        const list = Array.from(new Set((Array.isArray(chatJids) ? chatJids : [chatJids]).filter(Boolean).map(String)));
+        for (const j of list) {
+            try { db.prepare('DELETE FROM webchat_messages WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_meta WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_raw WHERE chat_jid = ?').run(j); } catch (_) {}
+            try { db.prepare('DELETE FROM webchat_pinned_msgs WHERE chat_jid = ?').run(j); } catch (_) {}
+            try {
+                db.prepare(
+                    `UPDATE webchat_chats
+                        SET preview = '', last_media = NULL, last_msg_id = NULL, last_reaction = NULL,
+                            last_sender = NULL, unread = 0, unread_mentions = 0
+                      WHERE chat_jid = ?`
+                ).run(j);
+            } catch (_) {}
+        }
+    }
+
+    function setChatMute(chatJid, muteEndTime) {
+        if (!chatJid) return;
+        const val = muteEndTime && Number(muteEndTime) > 0 ? Number(muteEndTime) : 0;
+        try {
+            db.prepare('UPDATE webchat_chats SET mute_end_time = ? WHERE chat_jid = ?').run(val, String(chatJid));
+        } catch (_) {}
     }
 
     function chatCount() {
@@ -846,6 +876,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             memberLabel: extra.memberLabel ?? null,
             statusMention: extra.statusMention ?? null,
             groupInvite: extra.groupInvite ?? null,
+            starred: !!extra.starred,
         };
     }
 
@@ -880,7 +911,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 editText: null, poll: null, pollSecret: null, messageSecret: null,
                 viewOnce: null, system: false,
                 forwarded: false, channel: null, mentions: [], memberLabel: null,
-                statusMention: null, groupInvite: null,
+                statusMention: null, groupInvite: null, starred: false,
             };
             let status = existing.status;
             if (typeof patch.status === 'number') {
@@ -903,6 +934,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 memberLabel: pick('memberLabel'),
                 statusMention: pick('statusMention'),
                 groupInvite: pick('groupInvite'),
+                starred: !!pick('starred'),
             };
             upsertMetaStmt.run(
                 chatJid,
@@ -921,7 +953,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     /* ── read state (unread badges) ────────────────────────────────────── */
 
     // Pinned and manually-marked-unread flags, kept beside the archive flag.
-    const ALLOWED_FLAGS = new Set(['pinned', 'manual_unread', 'blocked', 'business', 'suspended']);
+    const ALLOWED_FLAGS = new Set(['pinned', 'manual_unread', 'blocked', 'business', 'suspended', 'favorite']);
     function setFlag(chatJid, column, on) {
         try {
             if (!ALLOWED_FLAGS.has(column)) return;
@@ -1057,25 +1089,27 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     }
 
     const setPinnedMsgStmt = db.prepare(
-        `INSERT INTO webchat_pinned_msgs (chat_jid, msg_id, text, ts, expires_ts)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO webchat_pinned_msgs (chat_jid, msg_id, sender, text, ts, expires_ts)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(chat_jid) DO UPDATE SET
             msg_id = excluded.msg_id,
+            sender = CASE WHEN excluded.sender <> '' THEN excluded.sender ELSE webchat_pinned_msgs.sender END,
             text = CASE WHEN excluded.text <> '' THEN excluded.text ELSE webchat_pinned_msgs.text END,
-            ts = excluded.ts,
-            expires_ts = excluded.expires_ts`
+            ts = CASE WHEN excluded.msg_id = webchat_pinned_msgs.msg_id AND webchat_pinned_msgs.ts > excluded.ts THEN webchat_pinned_msgs.ts ELSE excluded.ts END,
+            expires_ts = CASE WHEN excluded.expires_ts > 0 THEN excluded.expires_ts ELSE webchat_pinned_msgs.expires_ts END`
     );
     const clearPinnedMsgStmt = db.prepare('DELETE FROM webchat_pinned_msgs WHERE chat_jid = ? AND (? = \'\' OR msg_id = ?)');
-    const getPinnedMsgStmt = db.prepare('SELECT msg_id, text, ts, expires_ts FROM webchat_pinned_msgs WHERE chat_jid = ?');
+    const getPinnedMsgStmt = db.prepare('SELECT msg_id, sender, text, ts, expires_ts FROM webchat_pinned_msgs WHERE chat_jid = ?');
 
-    function setPinnedMsg(chatJid, { msgId, text = '', ts = Date.now(), expiresTs = 0 } = {}) {
+    function setPinnedMsg(chatJid, { msgId, sender = '', text = '', ts = Date.now(), expiresTs = 0 } = {}) {
         if (!chatJid || !msgId) return;
         try {
             const existing = getPinnedMsgStmt.get(String(chatJid));
-            if (existing && existing.ts > Number(ts)) return; // never overwrite newer pin with older history
+            if (existing && existing.msg_id !== String(msgId) && existing.ts > Number(ts)) return;
             setPinnedMsgStmt.run(
                 String(chatJid),
                 String(msgId),
+                String(sender || '').slice(0, 120),
                 String(text || '').slice(0, 240),
                 Number(ts) || Date.now(),
                 Number(expiresTs) || 0
@@ -1097,9 +1131,88 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
                 clearPinnedMsgStmt.run(String(chatJid), String(row.msg_id), String(row.msg_id));
                 return null;
             }
-            return { msgId: row.msg_id, text: row.text || '', ts: row.ts, expiresTs: row.expires_ts || 0 };
+            return {
+                msgId: row.msg_id,
+                sender: row.sender || '',
+                text: row.text || '',
+                ts: row.ts,
+                expiresTs: row.expires_ts || 0,
+            };
         } catch (_) {
             return null;
+        }
+    }
+
+    // List starred messages for a chat (from webchat_meta.extra.starred).
+    function listStarred(chatJids, limit = 100) {
+        try {
+            const list = (Array.isArray(chatJids) ? chatJids : [chatJids]).filter(Boolean).map(String);
+            if (!list.length) return [];
+            const ph = list.map(() => '?').join(',');
+            const rows = db.prepare(
+                `SELECT m.chat_jid, m.msg_id, m.from_me, m.sender, m.push_name, m.text, m.ts, mt.extra
+                   FROM webchat_meta mt
+                   JOIN webchat_messages m ON m.chat_jid = mt.chat_jid AND m.msg_id = mt.msg_id
+                  WHERE mt.chat_jid IN (${ph}) AND m.deleted = 0 AND mt.extra LIKE '%"starred":true%'
+                  ORDER BY m.ts DESC
+                  LIMIT ?`
+            ).all(...list, Math.min(Math.max(Number(limit) || 100, 1), 300));
+            return rows.map((r) => ({
+                chatJid: r.chat_jid,
+                id: r.msg_id,
+                fromMe: r.from_me === 1,
+                sender: r.sender || '',
+                pushName: r.push_name || '',
+                text: r.text || '',
+                ts: r.ts,
+            }));
+        } catch (_) {
+            return [];
+        }
+    }
+
+    // List raw + indexed media, documents, and links for a chat's "Media, links and docs" panel.
+    function listChatMedia(chatJids, limit = 120) {
+        try {
+            const list = (Array.isArray(chatJids) ? chatJids : [chatJids]).filter(Boolean).map(String);
+            if (!list.length) return { rawRows: [], linkRows: [] };
+            const ph = list.map(() => '?').join(',');
+            const cap = Math.min(Math.max(Number(limit) || 120, 1), 400);
+            const rawRows = db.prepare(
+                `SELECT r.chat_jid, r.msg_id, r.ts, r.body
+                   FROM webchat_raw r
+                   LEFT JOIN webchat_messages m ON m.chat_jid = r.chat_jid AND m.msg_id = r.msg_id
+                  WHERE r.chat_jid IN (${ph}) AND (m.deleted IS NULL OR m.deleted = 0)
+                  ORDER BY r.ts DESC
+                  LIMIT ?`
+            ).all(...list, cap);
+            const linkRows = db.prepare(
+                `SELECT chat_jid, msg_id, from_me, sender, push_name, text, ts
+                   FROM webchat_messages
+                  WHERE chat_jid IN (${ph}) AND deleted = 0
+                    AND (text LIKE '%http://%' OR text LIKE '%https://%' OR text LIKE '%www.%')
+                  ORDER BY ts DESC
+                  LIMIT ?`
+            ).all(...list, cap);
+            return { rawRows, linkRows };
+        } catch (_) {
+            return { rawRows: [], linkRows: [] };
+        }
+    }
+
+    // Scan saved raw messages for any pinInChat / pinInChatMessage frames (used on startup to
+    // recover pins from already-synced databases).
+    function scanRawForPins(limit = 500) {
+        try {
+            return db.prepare(
+                `SELECT chat_jid, msg_id, ts, body
+                   FROM webchat_raw
+                  WHERE body LIKE '%pinInChat%'
+                  ORDER BY ts ASC
+                  LIMIT ?`
+            ).all(limit);
+        } catch (_) {
+            return [];
         }
     }
 
@@ -1144,6 +1257,8 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         listChats,
         deleteChat,
         purgeChat,
+        clearChatMessages,
+        setChatMute,
         chatCount,
         clearSyncedUnread,
         lastIncomingName,
@@ -1165,6 +1280,9 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
         setPinnedMsg,
         clearPinnedMsg,
         getPinnedMsg,
+        listStarred,
+        listChatMedia,
+        scanRawForPins,
         latestKey,
         oldestKey,
         recordCall,
