@@ -227,13 +227,28 @@ const STUB_TYPE_NAMES = {
 // Group & contact lifecycle stubs rendered as centered system pills in the thread (matches WhatsApp).
 const GROUP_SYSTEM_STUB_CODES = new Set([20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 32, 43, 71, 122, 144, 172, 203]);
 
-const SYSTEM_NOTICE_TEXT_RE = /^(?:You left\.|.+ left\.|.+ joined|.+ requested to join\.|.+ was removed|.+ is now an admin|.+ is no longer an admin|Group admin updated|Created this group|Changed the group name.*|Changed this group's icon|Reset the group invite link|Changed the group description|This group is suspended|This group was deleted|You (?:blocked|unblocked) this (?:contact|person|business).*)$/s;
+const SYSTEM_NOTICE_TEXT_RE = /^(?:You left\.|.+ left\.|.+ joined|.+ requested to join\.|.+ canceled their request to join\.|.+ request to join was declined\.|.+ was removed|.+ is now an admin|.+ is no longer an admin|Group admin updated|Created this group|Changed the group name.*|Changed this group's icon|Reset the group invite link|Changed the group description|This group is suspended|This group was deleted|You (?:blocked|unblocked) this (?:contact|person|business).*)$/s;
 
 function isSystemNoticeText(text) {
     if (typeof text !== 'string') return false;
     const s = text.trim();
     if (!s || s.length > 240) return false;
     return SYSTEM_NOTICE_TEXT_RE.test(s);
+}
+
+// Normalize legacy persisted stub rows from older SQLite indices (e.g.
+// "27612382466 requested to join." -> "+27612382466 requested to join.",
+// "~NI KUCHAT TUU left." -> "~ NI KUCHAT TUU left.") without requiring a re-sync.
+const LEGACY_BARE_PHONE_STUB_RE = /^(\d{7,15})(\s+(?:requested to join\.|canceled their request to join\.|left\.|joined|was removed|is now an admin|is no longer an admin))/;
+function normalizeStubNoticeText(text) {
+    if (typeof text !== 'string' || !text) return text;
+    let s = text;
+    if (LEGACY_BARE_PHONE_STUB_RE.test(s)) {
+        s = '+' + s;
+    } else if (/^~([^\s~])/.test(s)) {
+        s = '~ ' + s.slice(1);
+    }
+    return s;
 }
 
 // Detect View-Once wrapper or viewOnce flag anywhere inside a raw message payload.
@@ -308,32 +323,52 @@ function stubCodeOf(raw) {
     return NaN;
 }
 
-function parseStubActor(param, resolveName) {
-    if (!param) return { label: '', isPush: false };
-    let raw = String(param).trim();
+function parseStubActor(param, resolveName, fallbackPushName = '') {
+    if (!param && !fallbackPushName) return { label: '', isPush: false };
+    let raw = param ? String(param).trim() : '';
     let jid = '';
     let embeddedName = '';
+    let username = '';
     if (raw.startsWith('{') && raw.endsWith('}')) {
         try {
             const parsed = JSON.parse(raw);
             jid = String(parsed.pn || parsed.phoneNumber || parsed.id || parsed.lid || '').trim();
             embeddedName = cleanDisplayName(parsed.displayName || parsed.name || parsed.notify || '');
+            const u = cleanDisplayName(parsed.username || '');
+            if (u) username = u.startsWith('@') ? u : `@${u}`;
         } catch (_) {}
     } else if (raw.includes('@')) {
-        jid = raw;
-    } else {
+        if (/^@[A-Za-z0-9._-]{2,}$/.test(raw)) username = raw;
+        else jid = raw;
+    } else if (/^\+?\d{6,15}$/.test(raw)) {
+        jid = `${raw.replace(/^\+/, '')}@s.whatsapp.net`;
+    } else if (raw) {
         embeddedName = cleanDisplayName(raw);
     }
     if (jid && typeof resolveName === 'function') {
         const info = resolveName(jid);
         if (info && typeof info === 'object' && info.name) {
-            return { label: cleanDisplayName(info.name), isPush: !!info.isPush };
+            const cleaned = cleanDisplayName(info.name);
+            if (cleaned) {
+                if (/^\d{6,15}$/.test(cleaned)) return { label: `+${cleaned}`, isPush: false };
+                return { label: cleaned, isPush: !!info.isPush };
+            }
         }
         if (typeof info === 'string' && cleanDisplayName(info)) {
-            return { label: cleanDisplayName(info), isPush: false };
+            const cleaned = cleanDisplayName(info);
+            if (/^\d{6,15}$/.test(cleaned)) return { label: `+${cleaned}`, isPush: false };
+            return { label: cleaned, isPush: false };
         }
     }
-    if (embeddedName) return { label: embeddedName, isPush: true };
+    if (username) return { label: username, isPush: false };
+    if (embeddedName) {
+        if (/^\d{6,15}$/.test(embeddedName)) return { label: `+${embeddedName}`, isPush: false };
+        return { label: embeddedName, isPush: true };
+    }
+    const pushFallback = cleanDisplayName(fallbackPushName || '');
+    if (pushFallback && !/^\d{6,15}$/.test(pushFallback)) {
+        return { label: pushFallback, isPush: true };
+    }
     if (jid) {
         const bare = jid.split('@')[0].split(':')[0];
         if (jid.endsWith('@s.whatsapp.net') && /^\d{6,}$/.test(bare)) {
@@ -345,14 +380,20 @@ function parseStubActor(param, resolveName) {
 }
 
 // Human-readable text for WhatsApp WebMessageInfo.messageStubType notifications
-// (e.g. "~zerow left." on group leave). Silent encryption/verification stubs
+// (e.g. "~ zerow left." on group leave). Silent encryption/verification stubs
 // return '' so they never pollute chat previews or create empty chats.
 function formatStubText(msg, resolveName) {
     if (!msg || msg.messageStubType == null) return '';
     const code = stubCodeOf(msg.messageStubType);
     const params = Array.isArray(msg.messageStubParameters) ? msg.messageStubParameters : [];
-    const first = parseStubActor(params[0] || msg?.participant || msg?.key?.participant, resolveName);
-    const who = first.label ? (first.isPush && !first.label.startsWith('~') ? `~${first.label}` : first.label) : '';
+    const fallbackPush = msg?.pushName || '';
+    const first = parseStubActor(params[0] || msg?.participant || msg?.key?.participant, resolveName, fallbackPush);
+    const rawLabel = first.label;
+    const who = rawLabel
+        ? (first.isPush && !rawLabel.startsWith('~') && !rawLabel.startsWith('+') && !rawLabel.startsWith('@')
+            ? `~ ${rawLabel}`
+            : (rawLabel.startsWith('~') ? `~ ${rawLabel.replace(/^~\s*/, '')}` : rawLabel))
+        : '';
     switch (code) {
         case 32: // GROUP_PARTICIPANT_LEAVE
             return msg.key?.fromMe ? 'You left.' : (who ? `${who} left.` : 'A participant left.');
@@ -382,15 +423,23 @@ function formatStubText(msg, resolveName) {
         case 45: // CALL_MISSED_GROUP_VOICE
             return '📞 Missed group voice call';
         case 46: // CALL_MISSED_GROUP_VIDEO
-            return '📞 Missed group video call';
+            return '📞 Missed group voice call'.replace('voice', 'video');
         case 43: // GROUP_DELETE
             return 'This group was deleted';
         case 203: // GROUP_DEACTIVATED
             return 'This group is suspended';
         case 71: // GROUP_PARTICIPANT_ADD_REQUEST_JOIN
         case 144: // GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST
-        case 172: // GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD
+        case 172: { // GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD
+            const action = String(params[1] || '').trim().toLowerCase();
+            if (action === 'revoked') {
+                return who ? `${who} canceled their request to join.` : 'A join request was canceled.';
+            }
+            if (action === 'rejected') {
+                return who ? `${who}'s request to join was declined.` : 'A join request was declined.';
+            }
             return who ? `${who} requested to join.` : 'Someone requested to join.';
+        }
         case 122: // BLOCK_CONTACT
             return String(params[0] || '').toLowerCase() === 'unblock'
                 ? 'You unblocked this contact'
@@ -642,10 +691,28 @@ function extractMentions(inner) {
     return Array.isArray(list) ? list.map(String).filter(Boolean) : [];
 }
 
-// Forwarded label (contextInfo.forwardingScore / isForwarded).
+// Forwarded channel/newsletter metadata (contextInfo.forwardedNewsletterMessageInfo).
+function forwardedNewsletterOf(inner) {
+    const ctx = firstContext(inner);
+    const info = ctx?.forwardedNewsletterMessageInfo;
+    if (!info || !info.newsletterJid) return null;
+    const jid = String(info.newsletterJid).trim();
+    if (!jid) return null;
+    return {
+        jid,
+        name: cleanDisplayName(info.newsletterName || '') || '',
+        serverMessageId: info.serverMessageId != null ? Number(info.serverMessageId) : null,
+    };
+}
+
+// Forwarded label (contextInfo.forwardingScore / isForwarded / forwardedNewsletterMessageInfo).
 function isForwardedMsg(inner) {
     const ctx = firstContext(inner);
-    return !!(ctx && (Number(ctx.forwardingScore) > 0 || ctx.isForwarded === true));
+    return !!(ctx && (
+        Number(ctx.forwardingScore) > 0 ||
+        ctx.isForwarded === true ||
+        ctx.forwardedNewsletterMessageInfo?.newsletterJid
+    ));
 }
 
 // Poll card: creation info from the message + votes from the meta store.
@@ -724,19 +791,21 @@ function isSilentRow(m) {
 // can render them via /api/media (the text is the caption, not a label).
 // `meta` (optional) attaches status ticks, reactions, quoted blocks, polls
 // and edited/deleted flags. `meJids` (optional Set) marks the bot's own votes.
-function slimMessage(m, meta, meJids) {
+function slimMessage(m, meta, meJids, opts) {
     const inner = unwrapMessage(m?.message || {});
     const media = extractMedia(inner);
     const vo = viewOnceInfo(m, meta);
     const exposeMedia = media && (!vo || vo.canView);
     const reactions = Array.isArray(meta?.reactions) ? meta.reactions : [];
     const system = !!(meta?.system || isSystemStub(m));
+    const channel = forwardedNewsletterOf(inner) || meta?.channel || null;
+    const forwarded = isForwardedMsg(inner) || !!meta?.forwarded || !!channel;
     return {
         id: m?.key?.id || '',
         fromMe: !!m?.key?.fromMe,
         sender: m?.key?.participant || m?.key?.remoteJid || '',
         pushName: m?.pushName || '',
-        text: meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m))),
+        text: meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m, opts))),
         ts: msgTs(m) || null,
         media: exposeMedia ? {
             kind: media.kind,
@@ -757,7 +826,8 @@ function slimMessage(m, meta, meJids) {
         edited: !!(meta && meta.edited),
         deleted: !!(meta && meta.deleted),
         mentions: extractMentions(inner),
-        forwarded: isForwardedMsg(inner),
+        forwarded,
+        channel,
         poll: pollDto(inner, meta, meJids),
         notice: noticeOf(inner, m?.key),
         hidden: isSilentRow(m),
@@ -777,6 +847,7 @@ module.exports = {
     unwrapMessage,
     extractRichResponseText,
     formatStubText,
+    normalizeStubNoticeText,
     isSystemStub,
     isSystemNoticeText,
     isViewOnceContent,
@@ -792,6 +863,7 @@ module.exports = {
     quotedFromContext,
     quotedDescriptor,
     extractMentions,
+    forwardedNewsletterOf,
     isForwardedMsg,
     pollDto,
     editedTextFromProtocol,

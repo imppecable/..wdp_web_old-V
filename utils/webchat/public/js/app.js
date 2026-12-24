@@ -71,6 +71,9 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     state.readOnly = String(jid).endsWith('@newsletter');
     state.historyGen++;
     state.groupCanSend = null;
+    state.groupAnnounce = false;
+    state.groupAmAdmin = false;
+    state.pendingRequestsCount = 0;
     state.memory = [];
     state.history = [];
     state.hasMore = false;
@@ -81,6 +84,8 @@ function openChat(jid, name, isGroup, jumpMsgId = null) {
     setReply(null);
     setEditing(null);
     $('in-search').hidden = true;
+    const jrBar = $('join-requests-bar');
+    if (jrBar) jrBar.hidden = true;
   }
 
   $('empty-state').hidden = true;
@@ -184,10 +189,15 @@ function closeChat(fromPopState = false) {
   state.currentBlocked = false;
   state.currentIsBusiness = false;
   state.currentSuspended = false;
+  state.groupAnnounce = false;
+  state.groupAmAdmin = false;
+  state.pendingRequestsCount = 0;
   $('app').classList.remove('chat-open');
   $('chat-view').hidden = true;
   $('empty-state').hidden = false;
   $('in-search').hidden = true;
+  const jrBar = $('join-requests-bar');
+  if (jrBar) jrBar.hidden = true;
   highlightActiveChat();
 
   if (!fromPopState && isTouchDevice() && history.state?.chat) {

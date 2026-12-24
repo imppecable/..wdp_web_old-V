@@ -611,7 +611,7 @@ test('chat list parity: outgoing ticks, reaction previews, Meta AI richResponse,
     assert.equal(byJid.get(WIFEY)?.lastMediaKind, 'sticker');
 
     // 2. Group leave stub + @ mention badge
-    assert.equal(byJid.get(JXO)?.preview, '~zerow left.');
+    assert.equal(byJid.get(JXO)?.preview, '~ zerow left.');
     assert.equal(byJid.get(JXO)?.unreadMentions, 2);
     assert.equal(byJid.get(JXO)?.lastFromMe, false);
 
@@ -1031,7 +1031,7 @@ test('view-once messages (<unavailable type=view_once>, wrapped & opened), saved
     const gById = new Map(jxo2.messages.map((m) => [m.id, m]));
     assert.equal(gById.get('G_NORM')?.system, false, 'normal group messages stay regular bubbles');
     assert.equal(gById.get('G_LEFT_1')?.system, true, 'group leave stub renders as centered system pill');
-    assert.equal(gById.get('G_LEFT_1')?.text, '~mwashilindiobedi left.');
+    assert.equal(gById.get('G_LEFT_1')?.text, '~ mwashilindiobedi left.');
     assert.equal(gById.get('G_LEFT_LEGACY')?.system, true, 'legacy multi-line Unicode leave row auto-detected as centered system pill');
 });
 
@@ -1188,7 +1188,7 @@ test('Blocked contacts parity (person vs business, blocklist bootstrap, unblock 
     assert.equal(html.includes('id="blocked-unblock-btn"'), true, 'blocked bar contains Unblock button');
 
     // Verify stub formatting & quotedFromContext directly
-    assert.equal(formatStubText({ messageStubType: 144, messageStubParameters: ['2348099999999@s.whatsapp.net'] }, () => ({ name: 'Alex', isPush: true })), '~Alex requested to join.');
+    assert.equal(formatStubText({ messageStubType: 144, messageStubParameters: ['2348099999999@s.whatsapp.net'] }, () => ({ name: 'Alex', isPush: true })), '~ Alex requested to join.');
     assert.equal(formatStubText({ messageStubType: 122, messageStubParameters: ['block'] }), 'You blocked this contact');
     assert.equal(formatStubText({ messageStubType: 122, messageStubParameters: ['unblock'] }), 'You unblocked this contact');
     const qNormal = quotedFromContext({
@@ -1425,6 +1425,183 @@ test('Archived parity: group status mentions, suspended groups (history + w:g2 p
     };
     assert.equal(messageText(dmMention), '◎ @ Mentioned you in a status');
     assert.equal(mediaKindOf(dmMention), 'statusMention');
+});
+
+test('Group chat parity: announce subtitle, pending join requests banner/approve/reject, forwarded channel card & legacy stub normalization', async (t) => {
+    const { formatStubText, normalizeStubNoticeText, forwardedNewsletterOf, isForwardedMsg } = require('../utils/webChatText');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-group-parity-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const GROUP_JID = '120363099988877766@g.us';
+    const CHAN_JID = '120363405182019728@newsletter';
+    const REQ1_PN = '27612382466@s.whatsapp.net';
+    const REQ2_LID = '155500011122233@lid';
+    const REQ2_PN = '254712345678@s.whatsapp.net';
+    const ME_PN = '2348158109977@s.whatsapp.net';
+
+    let pendingList = [
+        { jid: REQ1_PN, request_method: 'invite_link', request_time: String(Math.floor(Date.now() / 1000) - 120) },
+        { jid: REQ2_LID, phone_number: REQ2_PN, request_method: 'non_admin_add', request_time: String(Math.floor(Date.now() / 1000) - 60) },
+    ];
+    const updateCalls = [];
+
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' },
+        authState: { creds: { me: { id: '2348158109977:12@s.whatsapp.net', lid: '79887280914666:12@lid', name: 'Me' } } },
+        async groupMetadata(jid) {
+            if (jid === GROUP_JID) {
+                return {
+                    id: GROUP_JID,
+                    subject: 'June Hosting',
+                    announce: true,
+                    participants: [
+                        { id: ME_PN, admin: 'admin' },
+                        { id: '2348011112222@s.whatsapp.net', admin: null },
+                    ],
+                };
+            }
+            return null;
+        },
+        async groupRequestParticipantsList(jid) {
+            return jid === GROUP_JID ? pendingList.slice() : [];
+        },
+        async groupRequestParticipantsUpdate(jid, participants, action) {
+            updateCalls.push({ jid, participants, action });
+            const target = participants[0];
+            // Simulate a build that rejects PN for REQ2 and accepts its LID altJid
+            if (target === REQ2_PN) return [{ jid: target, status: '404' }];
+            pendingList = pendingList.filter((r) => r.jid !== target && r.phone_number !== target);
+            return [{ jid: target, status: '200' }];
+        },
+        async newsletterMetadata(_type, jid) {
+            if (jid === CHAN_JID) return { name: 'nodeX Updates' };
+            return null;
+        },
+    };
+
+    const baseSec = Math.floor(Date.now() / 1000) - 600;
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx.cleanup(true));
+
+    // Seed a legacy persisted SQLite stub row without "+" and without space after "~"
+    // plus a forwarded channel image message
+    ctx.handle.handleHistorySync({
+        syncType: 0,
+        progress: 100,
+        chats: [{ id: GROUP_JID, name: 'June Hosting', conversationTimestamp: baseSec + 30 }],
+        contacts: [{ id: '2348011112222@s.whatsapp.net', name: 'WOLVAREX' }],
+        messages: [
+            {
+                key: { id: 'FWD_CHAN_1', remoteJid: GROUP_JID, participant: '2348011112222@s.whatsapp.net', fromMe: false },
+                pushName: 'WOLVAREX',
+                message: {
+                    imageMessage: {
+                        caption: 'Deploy Your Bots with nodeX.\nGet Started: https://nodex.wolvarex.com\n> nodeX - Bot Hosting.',
+                        mimetype: 'image/jpeg',
+                        contextInfo: {
+                            isForwarded: true,
+                            forwardingScore: 1,
+                            forwardedNewsletterMessageInfo: {
+                                newsletterJid: CHAN_JID,
+                                newsletterName: 'nodeX Updates',
+                                serverMessageId: 42,
+                            },
+                        },
+                    },
+                },
+                messageTimestamp: baseSec + 10,
+            },
+            {
+                key: { id: 'LEGACY_JOIN_1', remoteJid: GROUP_JID, fromMe: false },
+                message: { conversation: '27612382466 requested to join.' },
+                messageTimestamp: baseSec + 20,
+            },
+            {
+                key: { id: 'LEGACY_LEAVE_1', remoteJid: GROUP_JID, fromMe: false },
+                message: { conversation: '~NI KUCHAT TUU left.' },
+                messageTimestamp: baseSec + 30,
+            },
+        ],
+    });
+
+    // Clear in-memory message store to prove SQLite read path also normalizes legacy stubs & preserves channel card!
+    ctx.store.messages.delete(GROUP_JID);
+
+    const msgsRes = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_JID)}`);
+    assert.equal(msgsRes.groupAccess?.announce, true);
+    assert.equal(msgsRes.groupAccess?.amAdmin, true);
+    assert.equal(msgsRes.groupAccess?.canSend, true);
+    assert.equal(msgsRes.pendingRequestsCount, 2);
+
+    const byId = new Map(msgsRes.messages.map((m) => [m.id, m]));
+    const fwd = byId.get('FWD_CHAN_1');
+    assert.equal(fwd?.forwarded, true);
+    assert.equal(fwd?.channel?.jid, CHAN_JID);
+    assert.equal(fwd?.channel?.name, 'nodeX Updates');
+    assert.equal(fwd?.channel?.serverMessageId, 42);
+
+    assert.equal(byId.get('LEGACY_JOIN_1')?.system, true);
+    assert.equal(byId.get('LEGACY_JOIN_1')?.text, '+27612382466 requested to join.');
+    assert.equal(byId.get('LEGACY_LEAVE_1')?.system, true);
+    assert.equal(byId.get('LEGACY_LEAVE_1')?.text, '~ NI KUCHAT TUU left.');
+
+    // Chat list preview also normalizes legacy stub text
+    const chatsRes = await ctx.get('/api/chats');
+    const grpChat = chatsRes.chats.find((c) => c.jid === GROUP_JID);
+    assert.equal(grpChat?.preview, '~ NI KUCHAT TUU left.');
+
+    // GET /api/group/requests lists both pending requests
+    const reqListRes = await ctx.get(`/api/group/requests?jid=${encodeURIComponent(GROUP_JID)}`);
+    assert.equal(reqListRes.ok, true);
+    assert.equal(reqListRes.requests.length, 2);
+    const req2 = reqListRes.requests.find((r) => r.jid === REQ2_PN);
+    assert.equal(req2?.altJid, REQ2_LID);
+
+    // POST /api/group/requests retries with altJid when primary returns non-200
+    const approveRes = await ctx.post('/api/group/requests', {
+        jid: GROUP_JID,
+        action: 'approve',
+        participants: [{ jid: req2.jid, altJid: req2.altJid }],
+    });
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.json.ok, true);
+    assert.equal(approveRes.json.results[0].ok, true);
+    assert.equal(approveRes.json.remainingCount, 1);
+    assert.equal(updateCalls.length, 2, 'retries altJid when PN fails');
+    assert.equal(updateCalls[1].participants[0], REQ2_LID);
+
+    // Reject remaining request
+    const rejectRes = await ctx.post('/api/group/requests', {
+        jid: GROUP_JID,
+        action: 'reject',
+        participants: [REQ1_PN],
+    });
+    assert.equal(rejectRes.status, 200);
+    assert.equal(rejectRes.json.remainingCount, 0);
+
+    // Unit checks on stub formatting & newsletter helper
+    assert.equal(
+        formatStubText({ messageStubType: 144, messageStubParameters: ['27612382466'] }),
+        '+27612382466 requested to join.'
+    );
+    assert.equal(
+        formatStubText({ messageStubType: 144, messageStubParameters: ['{"username":"call_me_zavriel_254"}'] }),
+        '@call_me_zavriel_254 requested to join.'
+    );
+    assert.equal(
+        formatStubText({ messageStubType: 172, messageStubParameters: ['27612382466@s.whatsapp.net', 'revoked'] }),
+        '+27612382466 canceled their request to join.'
+    );
+    assert.equal(normalizeStubNoticeText('27612382466 requested to join.'), '+27612382466 requested to join.');
+    assert.equal(normalizeStubNoticeText('~NI KUCHAT TUU left.'), '~ NI KUCHAT TUU left.');
+    assert.equal(
+        isForwardedMsg({ extendedTextMessage: { text: 'x', contextInfo: { forwardedNewsletterMessageInfo: { newsletterJid: CHAN_JID } } } }),
+        true
+    );
+    assert.equal(
+        forwardedNewsletterOf({ extendedTextMessage: { text: 'x', contextInfo: { forwardedNewsletterMessageInfo: { newsletterJid: CHAN_JID, newsletterName: 'News' } } } })?.name,
+        'News'
+    );
 });
 
 

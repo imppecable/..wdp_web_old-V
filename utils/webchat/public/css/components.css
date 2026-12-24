@@ -470,7 +470,45 @@
 .call-sub.missed { color: var(--danger); }
 .call-time { font-size: 0.75rem; color: var(--text-secondary); white-space: nowrap; }
 
-/* ── Notices & In-Chat Search ───────────────────────────────────────────── */
+/* ── Notices, Join Requests Banner & In-Chat Search ─────────────────────── */
+.join-requests-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px 9px 16px;
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.87rem;
+  color: var(--text-primary);
+}
+
+.join-requests-bar[hidden] { display: none; }
+
+.jr-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.jr-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.jr-review-link {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+.jr-review-link:hover { text-decoration: underline; }
+
 .notice-banner {
   padding: 8px 16px;
   background: rgba(245, 166, 35, 0.14);
@@ -618,6 +656,22 @@
   transform: scale(0.98);
 }
 
+.sys-inline-link {
+  display: inline;
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.sys-inline-link:hover {
+  color: var(--accent-text);
+  text-decoration: underline;
+}
+
 .msg-row {
   display: flex;
   position: relative;
@@ -726,9 +780,147 @@
   margin-bottom: 3px;
 }
 
+.msg-fwd-ico {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
 .msg-body {
   white-space: pre-wrap;
 }
+
+.msg-link {
+  color: var(--accent-text);
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.msg-link:hover {
+  color: var(--accent-hover);
+}
+
+.wa-quote {
+  border-left: 3px solid var(--text-secondary);
+  padding: 1px 0 1px 9px;
+  margin: 4px 0 2px;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+}
+
+.wa-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: rgba(134, 150, 160, 0.16);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.wa-codeblock {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  background: rgba(0, 0, 0, 0.18);
+  padding: 7px 9px;
+  border-radius: 6px;
+  margin: 4px 0;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+[data-theme="light"] .wa-codeblock {
+  background: rgba(17, 27, 33, 0.06);
+}
+
+.bubble-action-wrap {
+  margin: 6px -9px -6px;
+  border-top: 1px solid var(--border);
+}
+
+.bubble-action-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 9px 12px;
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  border-radius: 0 0 8px 8px;
+  transition: background 0.14s ease;
+}
+
+.bubble-action-btn:hover {
+  background: var(--accent-soft);
+}
+
+/* Pending Join Requests Modal */
+.jr-modal-bulk {
+  display: flex;
+  gap: 8px;
+  padding: 0 16px 10px;
+}
+
+.jr-modal-bulk[hidden] { display: none; }
+
+.jr-bulk-btn {
+  flex: 1;
+  padding: 8px 10px;
+  font-size: 0.84rem;
+}
+
+.jr-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+}
+
+.jr-row:hover { background: var(--bg-hover); }
+
+.jr-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.jr-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.jr-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.1s ease;
+}
+
+.jr-btn:disabled { opacity: 0.45; cursor: default; }
+.jr-btn:active:not(:disabled) { transform: scale(0.94); }
+
+.jr-btn-approve {
+  color: var(--accent-text);
+  border-color: rgba(0, 168, 132, 0.4);
+}
+.jr-btn-approve:hover:not(:disabled) { background: var(--accent-soft); }
+
+.jr-btn-reject {
+  color: var(--danger);
+  border-color: rgba(241, 92, 109, 0.35);
+}
+.jr-btn-reject:hover:not(:disabled) { background: rgba(241, 92, 109, 0.14); }
 
 .mention {
   color: var(--tick-read);

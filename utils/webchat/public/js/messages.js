@@ -27,6 +27,7 @@ export function initMessages(cbs) {
   bindInChatSearch();
   bindLightbox();
   bindAdminsModal();
+  bindJoinRequestsModal();
   bindGlobalDismiss();
 }
 
@@ -86,19 +87,31 @@ export async function loadMessages(force = false) {
     const blocked = !!r.blocked;
     const isBusiness = !!r.isBusiness;
     const suspended = !!r.suspended;
-    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|${suspended ? 1 : 0}|` + JSON.stringify(msgs);
+    const groupAnnounce = !!r.groupAccess?.announce;
+    const groupAmAdmin = !!r.groupAccess?.amAdmin;
+    const pendingRequestsCount = Number(r.pendingRequestsCount) || 0;
+    const sig = `${jid}|${blocked ? 1 : 0}|${isBusiness ? 1 : 0}|${suspended ? 1 : 0}|${groupAmAdmin ? 1 : 0}|` + JSON.stringify(msgs);
     const unchanged = !force && sig === lastMemorySig && !state.pending.length;
     lastMemorySig = sig;
     state.memory = msgs;
     state.currentBlocked = blocked;
     state.currentIsBusiness = isBusiness;
     state.currentSuspended = suspended;
+    state.groupAnnounce = groupAnnounce;
+    state.groupAmAdmin = groupAmAdmin;
+    state.pendingRequestsCount = pendingRequestsCount;
+    if (r.channelInfo?.name && state.readOnly) {
+      state.currentName = r.channelInfo.name;
+      const titleEl = $('chat-title');
+      if (titleEl) titleEl.textContent = state.currentName;
+    }
     if (!state.history.length) state.hasMore = !!r.hasMore;
     if (r.groupAccess) state.groupCanSend = r.groupAccess.canSend !== false;
     state.presence = r.presence || null;
     state.lastSeen = r.lastSeen || null;
 
     renderPresence();
+    renderJoinRequestsBanner();
     callbacks.onComposerUpdate();
     if (!unchanged) renderMessages(true);
   } catch (_) {} finally {
@@ -129,12 +142,26 @@ export function renderPresence() {
   } else if (state.currentJid && state.currentJid.endsWith('@s.whatsapp.net')) {
     text = '+' + state.currentJid.split('@')[0];
   } else if (state.currentIsGroup) {
-    text = 'Group conversation';
+    if (state.currentSuspended) text = 'This group is suspended';
+    else if (state.groupAnnounce) text = 'only admins can send messages';
+    else text = 'Group conversation';
   } else if (state.readOnly) {
     text = 'WhatsApp Channel';
   }
   if (pc.textContent !== text) pc.textContent = text;
   if (pc.className !== cls) pc.className = cls;
+}
+
+export function renderJoinRequestsBanner() {
+  const bar = $('join-requests-bar');
+  const txt = $('jr-count-text');
+  if (!bar || !txt) return;
+  const n = state.pendingRequestsCount || 0;
+  const show = state.currentIsGroup && state.groupAmAdmin && !state.currentSuspended && n > 0 && !state.dismissedJoinBanners.has(state.currentJid);
+  bar.hidden = !show;
+  if (show) {
+    txt.textContent = n === 1 ? '1 request to join. ' : `${n} requests to join. `;
+  }
 }
 
 export function setHistoryStatus(text, isError = false) {
@@ -224,11 +251,14 @@ async function requestRemoteHistory(btn) {
 
 /* ── Keyed Message Reconciliation ───────────────────────────────────────── */
 function rowSignature(m, cont) {
+  const isJoinReqSys = !!(m.system && /requested to join\.$/i.test(String(m.text || '').trim()));
   return JSON.stringify([
     m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts, m.pushName || '',
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
     m.media?.kind || '', m.media?.size || 0,
+    !!m.forwarded, m.channel?.jid || '',
+    isJoinReqSys && state.groupAmAdmin && !state.currentSuspended ? 1 : 0,
   ]);
 }
 
@@ -405,12 +435,25 @@ function patchMessageRowMeta(row, m, cont) {
 
 /* ── Build a Single Message Bubble ──────────────────────────────────────── */
 function buildMessageRow(m, cont) {
-  // Group system events ("~user left.", "X joined", etc.) render as compact
+  // Group system events ("~ user left.", "X joined", "X requested to join.", etc.) render as compact
   // centered pills in the middle of the chat — matching WhatsApp.
   if (m.system && !m.deleted) {
     const sysRow = el('div', 'sys-row');
     if (m.id) sysRow.dataset.msgId = m.id;
-    sysRow.appendChild(el('span', 'sys-pill', m.text || ''));
+    const pill = el('span', 'sys-pill');
+    const txt = String(m.text || '');
+    pill.appendChild(document.createTextNode(txt));
+    if (state.currentIsGroup && state.groupAmAdmin && !state.currentSuspended && /requested to join\.$/i.test(txt.trim())) {
+      pill.appendChild(document.createTextNode(' '));
+      const revBtn = el('button', 'sys-inline-link', 'Review request');
+      revBtn.type = 'button';
+      revBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openJoinRequestsModal();
+      });
+      pill.appendChild(revBtn);
+    }
+    sysRow.appendChild(pill);
     return sysRow;
   }
 
@@ -429,14 +472,18 @@ function buildMessageRow(m, cont) {
   );
   attachSwipeReply(row, bubble, m);
 
+  if (m.forwarded && !m.deleted) {
+    const fwdEl = el('div', 'msg-fwd');
+    const fwdIco = el('span', 'msg-fwd-ico');
+    fwdIco.innerHTML = iconHtml('forwardSmall');
+    fwdEl.append(fwdIco, document.createTextNode('Forwarded'));
+    bubble.appendChild(fwdEl);
+  }
+
   if (!m.fromMe && state.currentIsGroup && m.sender && !cont) {
     const senderEl = el('div', 'msg-sender', m.pushName || m.sender.split('@')[0]);
     senderEl.style.color = senderColor(m.sender);
     bubble.appendChild(senderEl);
-  }
-
-  if (m.forwarded) {
-    bubble.appendChild(el('div', 'msg-fwd', '↪ Forwarded'));
   }
 
   if (m.quoted) {
@@ -477,6 +524,18 @@ function buildMessageRow(m, cont) {
 
   bubble.appendChild(renderMeta(m));
 
+  if (m.channel && m.channel.jid && !m.deleted) {
+    const chanWrap = el('div', 'bubble-action-wrap');
+    const chanBtn = el('button', 'bubble-action-btn', 'View channel');
+    chanBtn.type = 'button';
+    chanBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      callbacks.onOpenChat(m.channel.jid, m.channel.name || 'Channel', false);
+    });
+    chanWrap.appendChild(chanBtn);
+    bubble.appendChild(chanWrap);
+  }
+
   // Desktop subtle chevron menu trigger
   if (!m.pending) {
     const menuBtn = el('button', 'bubble-hover-btn');
@@ -496,13 +555,129 @@ function buildMessageRow(m, cont) {
   return row;
 }
 
+// XSS-safe WhatsApp rich-text renderer: clickable links, > blockquotes,
+// ```code blocks```, `inline code`, *bold*, _italic_, ~strike~, and @mentions.
+const INLINE_TOKEN_RE = /(https?:\/\/[^\s<>"'`]+|www\.[^\s<>"'`]+)|`([^`\n]+)`|(@\d{6,15})|(?<=^|[\s([{"'.,!?;:\-])(\*([^\s*](?:[^*\n]*[^\s*])?)\*|_([^\s_](?:[^_\n]*[^\s_])?)_|~([^\s~](?:[^~\n]*[^\s~])?)~)(?=$|[\s)\]}"'.,!?;:\-])/g;
+
+function trimUrlTrailing(rawUrl) {
+  let url = rawUrl;
+  let trail = '';
+  while (url.length > 0) {
+    const last = url[url.length - 1];
+    if ('.,;:!?'.includes(last)) {
+      trail = last + trail;
+      url = url.slice(0, -1);
+    } else if (last === ')' && (url.split('(').length - 1) < (url.split(')').length - 1)) {
+      trail = last + trail;
+      url = url.slice(0, -1);
+    } else if (last === ']' && (url.split('[').length - 1) < (url.split(']').length - 1)) {
+      trail = last + trail;
+      url = url.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+  return { url, trail };
+}
+
+function appendInlineFormatted(parent, text, depth = 0) {
+  if (!text) return;
+  if (depth > 3) {
+    parent.appendChild(document.createTextNode(text));
+    return;
+  }
+  const re = new RegExp(INLINE_TOKEN_RE.source, 'g');
+  let lastIdx = 0;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    if (match[1]) {
+      const { url, trail } = trimUrlTrailing(match[1]);
+      const href = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+      const a = document.createElement('a');
+      a.className = 'msg-link';
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = url;
+      a.addEventListener('click', (ev) => ev.stopPropagation());
+      parent.appendChild(a);
+      if (trail) parent.appendChild(document.createTextNode(trail));
+    } else if (match[2] != null) {
+      parent.appendChild(el('code', 'wa-code', match[2]));
+    } else if (match[3]) {
+      parent.appendChild(el('span', 'mention', match[3]));
+    } else if (match[5] != null) {
+      const strong = document.createElement('strong');
+      appendInlineFormatted(strong, match[5], depth + 1);
+      parent.appendChild(strong);
+    } else if (match[6] != null) {
+      const em = document.createElement('em');
+      appendInlineFormatted(em, match[6], depth + 1);
+      parent.appendChild(em);
+    } else if (match[7] != null) {
+      const del = document.createElement('del');
+      appendInlineFormatted(del, match[7], depth + 1);
+      parent.appendChild(del);
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function appendTextBlock(parent, blockText) {
+  const lines = blockText.split('\n');
+  let i = 0;
+  let needBreak = false;
+  while (i < lines.length) {
+    if (/^> /.test(lines[i])) {
+      const quoteLines = [];
+      while (i < lines.length && /^> /.test(lines[i])) {
+        quoteLines.push(lines[i].slice(2));
+        i++;
+      }
+      const qEl = el('div', 'wa-quote');
+      quoteLines.forEach((ql, idx) => {
+        if (idx > 0) qEl.appendChild(document.createElement('br'));
+        appendInlineFormatted(qEl, ql);
+      });
+      parent.appendChild(qEl);
+      needBreak = false;
+    } else {
+      const normalLines = [];
+      while (i < lines.length && !/^> /.test(lines[i])) {
+        normalLines.push(lines[i]);
+        i++;
+      }
+      const joined = normalLines.join('\n');
+      if (needBreak) parent.appendChild(document.createTextNode('\n'));
+      appendInlineFormatted(parent, joined);
+      needBreak = true;
+    }
+  }
+}
+
 function renderBodyText(text) {
   const wrap = el('div', 'msg-body');
   const s = String(text || '');
-  const parts = s.split(/(@\d{6,15})/g);
-  for (const part of parts) {
-    if (/^@\d{6,15}$/.test(part)) wrap.appendChild(el('span', 'mention', part));
-    else if (part) wrap.appendChild(document.createTextNode(part));
+  if (!s) return wrap;
+  const codeBlockRe = /```([\s\S]*?)```/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = codeBlockRe.exec(s)) !== null) {
+    if (m.index > lastIdx) {
+      appendTextBlock(wrap, s.slice(lastIdx, m.index));
+    }
+    const codeText = m[1].replace(/^\n/, '').replace(/\n$/, '');
+    wrap.appendChild(el('pre', 'wa-codeblock', codeText));
+    lastIdx = codeBlockRe.lastIndex;
+  }
+  if (lastIdx < s.length) {
+    appendTextBlock(wrap, s.slice(lastIdx));
   }
   return wrap;
 }
@@ -1105,7 +1280,7 @@ async function openAdminsModal() {
   $('admins-list').appendChild(el('div', 'list-empty', 'Loading admins…'));
   try {
     const r = await api(`/api/groupmembers?jid=${encodeURIComponent(state.currentJid)}`);
-    cachedAdmins = (r.members || []).filter((m) => m.isAdmin && !m.isMe);
+    cachedAdmins = (r.members || []).filter((m) => (m.admin || m.isAdmin) && !(m.me || m.isMe));
     renderAdminsList('');
   } catch (err) {
     $('admins-list').textContent = '';
@@ -1135,5 +1310,126 @@ function renderAdminsList(q) {
       callbacks.onOpenChat(a.jid, a.name || a.number, false);
     });
     box.appendChild(btn);
+  }
+}
+
+/* ── Pending Group Join Requests Modal ──────────────────────────────────── */
+let pendingJoinReqs = [];
+let jrActionBusy = false;
+
+function bindJoinRequestsModal() {
+  $('jr-review-btn')?.addEventListener('click', openJoinRequestsModal);
+  $('jr-dismiss-btn')?.addEventListener('click', () => {
+    if (state.currentJid) state.dismissedJoinBanners.add(state.currentJid);
+    renderJoinRequestsBanner();
+  });
+  $('jr-modal-close')?.addEventListener('click', () => { $('join-requests-modal').hidden = true; });
+  $('join-requests-modal')?.addEventListener('click', (ev) => {
+    if (ev.target === $('join-requests-modal')) $('join-requests-modal').hidden = true;
+  });
+  $('jr-approve-all')?.addEventListener('click', () => handleJoinRequestAction(pendingJoinReqs, 'approve'));
+  $('jr-reject-all')?.addEventListener('click', () => handleJoinRequestAction(pendingJoinReqs, 'reject'));
+}
+
+function fmtJoinRequestSub(req) {
+  const parts = [];
+  if (req.phone && req.name !== req.phone) parts.push(req.phone);
+  if (req.requestMethod === 'invite_link') parts.push('via invite link');
+  else if (req.requestMethod === 'non_admin_add') parts.push('invited by member');
+  else if (req.requestMethod === 'linked_group_join') parts.push('via community');
+  if (req.requestTime) parts.push(fmtLastSeen(req.requestTime));
+  return parts.join(' · ') || 'Requested to join';
+}
+
+async function openJoinRequestsModal() {
+  if (!state.currentJid || !state.currentIsGroup) return;
+  const modal = $('join-requests-modal');
+  const list = $('jr-modal-list');
+  const bulk = $('jr-modal-bulk');
+  if (!modal || !list) return;
+  modal.hidden = false;
+  if (bulk) bulk.hidden = true;
+  list.textContent = '';
+  list.appendChild(el('div', 'list-empty', 'Loading pending requests…'));
+  try {
+    const r = await api(`/api/group/requests?jid=${encodeURIComponent(state.currentJid)}`);
+    pendingJoinReqs = r.requests || [];
+    state.pendingRequestsCount = pendingJoinReqs.length;
+    renderJoinRequestsBanner();
+    renderJoinRequestsList();
+  } catch (err) {
+    list.textContent = '';
+    list.appendChild(el('div', 'list-empty', err.message || 'Could not load pending requests'));
+  }
+}
+
+function renderJoinRequestsList() {
+  const list = $('jr-modal-list');
+  const bulk = $('jr-modal-bulk');
+  if (!list) return;
+  list.textContent = '';
+  if (bulk) bulk.hidden = pendingJoinReqs.length < 2;
+  if (!pendingJoinReqs.length) {
+    list.appendChild(el('div', 'list-empty', 'No pending join requests'));
+    return;
+  }
+  for (const req of pendingJoinReqs) {
+    const row = el('div', 'jr-row');
+    row.appendChild(createAvatar(req.jid, req.name || req.phone, 'xs'));
+    const info = el('div', 'jr-info');
+    info.appendChild(el('div', 'nc-name', req.name || req.phone || req.jid.split('@')[0]));
+    info.appendChild(el('div', 'nc-sub', fmtJoinRequestSub(req)));
+    row.appendChild(info);
+
+    const actions = el('div', 'jr-actions');
+    const rejBtn = el('button', 'jr-btn jr-btn-reject');
+    rejBtn.type = 'button';
+    rejBtn.title = 'Reject';
+    rejBtn.setAttribute('aria-label', 'Reject');
+    rejBtn.innerHTML = iconHtml('close');
+    rejBtn.disabled = jrActionBusy;
+    rejBtn.addEventListener('click', () => handleJoinRequestAction([req], 'reject'));
+
+    const appBtn = el('button', 'jr-btn jr-btn-approve');
+    appBtn.type = 'button';
+    appBtn.title = 'Approve';
+    appBtn.setAttribute('aria-label', 'Approve');
+    appBtn.innerHTML = iconHtml('check');
+    appBtn.disabled = jrActionBusy;
+    appBtn.addEventListener('click', () => handleJoinRequestAction([req], 'approve'));
+
+    actions.append(rejBtn, appBtn);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+}
+
+async function handleJoinRequestAction(items, action) {
+  if (!state.currentJid || !items.length || jrActionBusy) return;
+  const jid = state.currentJid;
+  jrActionBusy = true;
+  renderJoinRequestsList();
+  try {
+    const participants = items.map((x) => ({ jid: x.jid, altJid: x.altJid || null }));
+    const r = await postJson('/api/group/requests', { jid, participants, action });
+    const okCount = (r.results || []).filter((x) => x.ok).length;
+    pendingJoinReqs = Array.isArray(r.requests) ? r.requests : [];
+    state.pendingRequestsCount = pendingJoinReqs.length;
+    renderJoinRequestsBanner();
+    renderJoinRequestsList();
+    toast(
+      okCount > 0
+        ? (action === 'approve' ? `Approved ${okCount} request${okCount === 1 ? '' : 's'}` : `Declined ${okCount} request${okCount === 1 ? '' : 's'}`)
+        : 'Could not update request'
+    );
+    if (!pendingJoinReqs.length) {
+      $('join-requests-modal').hidden = true;
+    }
+    loadMessages(true);
+  } catch (err) {
+    toast(err?.message || 'Request update failed');
+  } finally {
+    jrActionBusy = false;
+    renderJoinRequestsList();
   }
 }

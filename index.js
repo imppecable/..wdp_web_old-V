@@ -2932,6 +2932,7 @@ async function connectSocketOnce(generation, opts = {}) {
                     const groupId = entry?.id || entry?.groupJid || entry?.groupId
                         || entry?.jid || entry?.remoteJid || null
                     if (!groupId || !String(groupId).endsWith('@g.us')) continue
+                    try { webChatHandle?.invalidateJoinRequests?.(groupId) } catch (_) {}
                     cmd?.maybeCheckAutoApprove?.(sock, groupId, 'join-request')
                 }
             } catch (_) {}

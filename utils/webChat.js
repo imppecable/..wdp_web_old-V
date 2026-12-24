@@ -49,7 +49,8 @@ const {
     extractMessageStatus, cleanDisplayName, applyReaction, quotedFromContext,
     quotedDescriptor, editedTextFromProtocol, digits, protoTypeOf, secretEditOf,
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
-    isSystemNoticeText, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
+    isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
+    isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
 } = require('./webChatText');
 const { decryptEdit } = require('./msgSecret');
 const { proto: waProto } = require('@whiskeysockets/baileys');
@@ -1970,7 +1971,7 @@ function attachChatUI(app, deps) {
                     ? String(lastMeta.editText)
                     : (lastIsStub
                         ? String(messageText(last, { resolveName: resolveStubActorName }) || '')
-                        : String(slimMessage(last).text || ''));
+                        : String(slimMessage(last, null, null, { resolveName: resolveStubActorName }).text || ''));
                 const preview = previewRaw.slice(0, 120);
                 const lastStatus = lastFromMe ? getMsgStatusAny(canon, lastMsgId, last) : null;
                 const lastSender = (isGroup && !lastFromMe && !lastIsStub && !isSystemNoticeText(preview))
@@ -2165,6 +2166,8 @@ function attachChatUI(app, deps) {
                 lastStatus = null;
                 lastMediaKind = null;
                 isReactionPreview = false;
+            } else if (preview && isSystemNoticeText(preview)) {
+                preview = normalizeStubNoticeText(preview);
             }
             const safeName = cleanDisplayName(c.name) || c.number || c.jid.split('@')[0];
             const lastSender = (c.isGroup && !lastFromMe && !isReactionPreview && !isBlocked && !isSuspended)
@@ -2270,23 +2273,26 @@ function attachChatUI(app, deps) {
             }
         }
         if (raw) {
-            const dto = slimMessage(raw, meta, mine);
+            const dto = slimMessage(raw, meta, mine, { resolveName: resolveStubActorName });
             if (!dto.ts && r.ts) dto.ts = r.ts;
+            if (dto.system && dto.text) dto.text = normalizeStubNoticeText(dto.text);
             return dto;
         }
         const vo = (meta.viewOnce && typeof meta.viewOnce === 'object')
             ? { ...meta.viewOnce, canView: false }
             : viewOnceFromTextFallback(r.text);
         const system = !!(meta.system || (!r.fromMe && !vo && isSystemNoticeText(r.text)));
+        const text = system && r.text ? normalizeStubNoticeText(r.text) : r.text;
+        const channel = meta.channel || null;
         return {
-            ...r, chatJid: undefined, media: null, viewOnce: vo, system,
+            ...r, text, chatJid: undefined, media: null, viewOnce: vo, system,
             status: meta.status ?? null,
             // Stored reactions are { emoji, senders }; the page expects { emoji, count, byMe }.
             reactions: (meta.reactions || []).map((x) => ({
                 emoji: x.emoji, count: (x.senders || []).length, byMe: (x.senders || []).includes('me'),
             })),
             quoted: meta.quoted || null, edited: !!meta.edited, deleted: false,
-            mentions: [], forwarded: false, poll: null,
+            mentions: [], forwarded: !!(meta.forwarded || channel), channel, poll: null,
         };
     }
 
@@ -2462,7 +2468,11 @@ function attachChatUI(app, deps) {
         // Opening a chat marks it read → the sender sees blue ticks.
         markChatRead(jid, all);
         const mine = myDigits();
-        const memDtos = list.map((m) => slimMessage(m, metas.get(m?.key?.id), mine));
+        const memDtos = list.map((m) => {
+            const dto = slimMessage(m, metas.get(m?.key?.id), mine, { resolveName: resolveStubActorName });
+            if (dto.system && dto.text) dto.text = normalizeStubNoticeText(dto.text);
+            return dto;
+        });
         const indexDtos = dbFill.map((r) => dbRowToDto(r, metas.get(r.id) || {}, mine));
         const dtos = indexDtos.concat(memDtos)
             .filter((d) => !d.hidden) // protocol rows are not shown; the target carries the state
@@ -2480,10 +2490,22 @@ function attachChatUI(app, deps) {
         const blocked = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBlockedChat(canonJid);
         const isBusiness = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBusinessChat(canonJid);
         const suspended = canonJid.endsWith('@g.us') && isSuspendedGroup(canonJid);
+        let pendingRequestsCount = 0;
+        if (jid.endsWith('@g.us') && access?.amAdmin && !suspended) {
+            const pendingReqs = await getPendingJoinRequests(jid);
+            pendingRequestsCount = pendingReqs.length;
+        }
+        let channelInfo = null;
+        if (jid.endsWith('@newsletter')) {
+            const meta = await loadChannelMeta(jid);
+            if (meta?.name) channelInfo = { name: meta.name };
+        }
         res.json({
             ok: true,
             jid,
-            groupAccess: access ? { announce: access.announce, canSend: access.canSend, known: access.known } : null,
+            groupAccess: access ? { announce: access.announce, amAdmin: access.amAdmin, canSend: access.canSend, known: access.known } : null,
+            pendingRequestsCount,
+            channelInfo,
             blocked,
             isBusiness,
             suspended,
@@ -3223,6 +3245,202 @@ function attachChatUI(app, deps) {
         }
     });
 
+    /* ── Pending group join requests (admin review banner & modal) ────── */
+    const joinRequestCache = new Map(); // group jid -> { ts, list }
+    const JOIN_REQ_CACHE_TTL = 15 * 1000;
+    const JOIN_REQ_WRAPPER_KEYS = ['participants', 'requests', 'pending', 'pendingRequests', 'data', 'results', 'items', 'list'];
+
+    function invalidateJoinRequests(jid) {
+        if (!jid) return;
+        const s = String(jid);
+        joinRequestCache.delete(s);
+        const canon = canonicalChat(s);
+        if (canon) joinRequestCache.delete(canon);
+    }
+
+    function unwrapPendingJoinList(raw, depth = 0) {
+        if (Array.isArray(raw)) return raw;
+        if (!raw || typeof raw !== 'object' || depth > 3) return [];
+        for (const key of JOIN_REQ_WRAPPER_KEYS) {
+            if (Array.isArray(raw[key])) return raw[key];
+            if (raw[key] && typeof raw[key] === 'object') {
+                const nested = unwrapPendingJoinList(raw[key], depth + 1);
+                if (nested.length) return nested;
+            }
+        }
+        return Object.values(raw).filter((v) => v && typeof v === 'object');
+    }
+
+    function normalizeRequesterJid(val) {
+        if (val && typeof val === 'object') {
+            if (typeof val._serialized === 'string') val = val._serialized;
+            else if (val.user && val.server) val = `${val.user}@${val.server}`;
+            else return null;
+        }
+        if (typeof val !== 'string' && typeof val !== 'number') return null;
+        const s = String(val).trim();
+        if (!s) return null;
+        if (!s.includes('@')) {
+            const d = s.replace(/\D/g, '');
+            return d.length >= 7 && d.length <= 15 ? `${d}@s.whatsapp.net` : null;
+        }
+        const [uRaw, srvRaw] = s.split('@');
+        const u = uRaw.split(':')[0].trim();
+        const srv = String(srvRaw || '').trim().toLowerCase();
+        if (!u || !srv || srv === 'g.us' || srv === 'broadcast' || srv === 'newsletter') return null;
+        return `${u}@${srv}`;
+    }
+
+    function parsePendingJoinRequests(raw) {
+        const rows = unwrapPendingJoinList(raw);
+        const seen = new Set();
+        const out = [];
+        for (const item of rows) {
+            const cands = [];
+            const add = (v) => {
+                const j = normalizeRequesterJid(v);
+                if (j && !cands.includes(j)) cands.push(j);
+            };
+            let requestMethod = '';
+            let requestTime = null;
+            let username = '';
+            let notify = '';
+            if (typeof item === 'string' || typeof item === 'number') {
+                add(item);
+            } else if (item && typeof item === 'object') {
+                for (const k of ['phoneNumber', 'phone_number', 'pn', 'participantPn', 'participant_pn']) add(item[k]);
+                for (const k of ['jid', 'id', 'participant', 'user', 'author']) add(item[k]);
+                for (const k of ['lid', 'participantLid', 'participant_lid']) add(item[k]);
+                requestMethod = String(item.request_method || item.requestMethod || '').trim();
+                const rt = Number(item.request_time || item.requestTime || item.timestamp || 0);
+                if (Number.isFinite(rt) && rt > 0) requestTime = rt > 1e12 ? rt : rt * 1000;
+                const u = cleanDisplayName(item.username || '');
+                if (u) username = u.startsWith('@') ? u : `@${u}`;
+                notify = cleanDisplayName(item.notify || item.pushName || item.name || '');
+            }
+            if (!cands.length) continue;
+            const pnJid = cands.find((c) => c.endsWith('@s.whatsapp.net')) || null;
+            const lidJid = cands.find((c) => c.endsWith('@lid')) || null;
+            if (pnJid && lidJid) getJidMap().link(lidJid, pnJid);
+            const jid = pnJid || cands[0];
+            const altJid = (pnJid && lidJid) ? (jid === pnJid ? lidJid : pnJid) : (cands[1] || null);
+            const canon = canonicalChat(jid);
+            const dedupKey = canon || jid;
+            if (seen.has(dedupKey)) continue;
+            seen.add(dedupKey);
+            const phone = canon.endsWith('@s.whatsapp.net')
+                ? '+' + digits(canon)
+                : (pnJid ? '+' + digits(pnJid) : '');
+            const resolved = resolveStubActorName(canon) || (lidJid ? resolveStubActorName(lidJid) : null);
+            let name = '';
+            if (resolved?.name && !/^\d{6,15}$/.test(resolved.name)) {
+                name = resolved.isPush ? `~ ${resolved.name.replace(/^~\s*/, '')}` : resolved.name;
+            } else if (username) {
+                name = username;
+            } else if (notify) {
+                name = `~ ${notify.replace(/^~\s*/, '')}`;
+            } else if (phone) {
+                name = phone;
+            } else {
+                name = String(jid).split('@')[0];
+            }
+            out.push({ jid, altJid, name, phone, requestMethod, requestTime });
+        }
+        out.sort((a, b) => (b.requestTime || 0) - (a.requestTime || 0));
+        return out;
+    }
+
+    async function getPendingJoinRequests(jid, force = false) {
+        if (!String(jid).endsWith('@g.us')) return [];
+        if (!force) {
+            const hit = joinRequestCache.get(jid);
+            if (hit && Date.now() - hit.ts < JOIN_REQ_CACHE_TTL) return hit.list;
+        }
+        const sock = getSock();
+        if (!sock || typeof sock.groupRequestParticipantsList !== 'function') return [];
+        try {
+            const raw = await withTimeout(sock.groupRequestParticipantsList(jid), 2500);
+            const list = parsePendingJoinRequests(raw);
+            joinRequestCache.set(jid, { ts: Date.now(), list });
+            return list;
+        } catch (_) {
+            const hit = joinRequestCache.get(jid);
+            if (hit && Date.now() - hit.ts < 60 * 1000) return hit.list;
+            joinRequestCache.set(jid, { ts: Date.now(), list: [] });
+            return [];
+        }
+    }
+
+    app.get('/api/group/requests', requireAuth, async (req, res) => {
+        const jid = String(req.query.jid || '');
+        if (!JID_RE.test(jid) || !jid.endsWith('@g.us')) {
+            return res.status(400).json({ ok: false, error: 'invalid group jid' });
+        }
+        const sock = getSock();
+        if (!sock || typeof sock.groupRequestParticipantsList !== 'function') {
+            return res.status(503).json({ ok: false, error: 'bot is not connected' });
+        }
+        try {
+            const requests = await getPendingJoinRequests(jid, true);
+            res.json({ ok: true, jid, requests });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not fetch join requests' });
+        }
+    });
+
+    app.post('/api/group/requests', requireAuth, jsonParser, async (req, res) => {
+        try {
+            const { jid, participants, action } = req.body || {};
+            if (typeof jid !== 'string' || !JID_RE.test(jid) || !jid.endsWith('@g.us')) {
+                return res.status(400).json({ ok: false, error: 'invalid group jid' });
+            }
+            if (action !== 'approve' && action !== 'reject') {
+                return res.status(400).json({ ok: false, error: 'action must be approve or reject' });
+            }
+            if (!Array.isArray(participants) || !participants.length || participants.length > 50) {
+                return res.status(400).json({ ok: false, error: 'participants must be a non-empty array (max 50)' });
+            }
+            const sock = getSock();
+            if (!sock || typeof sock.groupRequestParticipantsUpdate !== 'function') {
+                return res.status(503).json({ ok: false, error: 'bot is not connected' });
+            }
+            const results = [];
+            for (const entry of participants) {
+                const primary = normalizeRequesterJid(typeof entry === 'object' ? entry?.jid : entry);
+                const alt = typeof entry === 'object' && entry?.altJid ? normalizeRequesterJid(entry.altJid) : null;
+                if (!primary) continue;
+                try {
+                    let resp = await withTimeout(sock.groupRequestParticipantsUpdate(jid, [primary], action), 8000);
+                    let item = Array.isArray(resp) ? resp[0] : null;
+                    let status = String(item?.status || '200');
+                    if (status !== '200' && alt && alt !== primary) {
+                        resp = await withTimeout(sock.groupRequestParticipantsUpdate(jid, [alt], action), 8000);
+                        item = Array.isArray(resp) ? resp[0] : null;
+                        status = String(item?.status || '200');
+                    }
+                    results.push({ jid: primary, status, ok: status === '200' });
+                } catch (e) {
+                    if (alt && alt !== primary) {
+                        try {
+                            const resp = await withTimeout(sock.groupRequestParticipantsUpdate(jid, [alt], action), 8000);
+                            const item = Array.isArray(resp) ? resp[0] : null;
+                            const status = String(item?.status || '200');
+                            results.push({ jid: primary, status, ok: status === '200' });
+                            continue;
+                        } catch (_) {}
+                    }
+                    results.push({ jid: primary, status: 'error', ok: false, error: e?.message || 'failed' });
+                }
+            }
+            invalidateJoinRequests(jid);
+            const remaining = await getPendingJoinRequests(jid, true);
+            emitEvent('message', { jid: canonicalChat(jid) });
+            res.json({ ok: true, action, results, remainingCount: remaining.length, requests: remaining });
+        } catch (e) {
+            res.status(500).json({ ok: false, error: e.message || 'could not update join requests' });
+        }
+    });
+
     app.post('/api/send', requireAuth, sendParser, async (req, res) => {
         try {
             const { jid, text, media, quotedMsgId } = req.body || {};
@@ -3538,6 +3756,15 @@ function attachChatUI(app, deps) {
                     if (vo) chatStore.setMsgMeta(canon, msgId, { viewOnce: vo });
                 } else if (isSystemStub(msg)) {
                     chatStore.setMsgMeta(canon, msgId, { system: true });
+                    if (canon.endsWith('@g.us')) invalidateJoinRequests(canon);
+                }
+                const fwdChan = forwardedNewsletterOf(inner);
+                const fwdFlag = isForwardedMsg(inner);
+                if (fwdChan || fwdFlag) {
+                    const patch = {};
+                    if (fwdFlag) patch.forwarded = true;
+                    if (fwdChan) patch.channel = fwdChan;
+                    chatStore.setMsgMeta(canon, msgId, patch);
                 }
                 const q = quotedFromContext(inner);
                 if (q) {
@@ -3875,6 +4102,7 @@ function attachChatUI(app, deps) {
         handleBlocklist,
         handleHistorySync,
         handleHistoryStatus,
+        invalidateJoinRequests,
         bootstrapChats,
         onSocketOpen,
         rememberMe,

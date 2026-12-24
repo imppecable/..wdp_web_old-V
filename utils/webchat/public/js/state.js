@@ -55,6 +55,10 @@ export const state = {
   currentSuspended: false,
   readOnly: false,
   groupCanSend: null,
+  groupAnnounce: false,
+  groupAmAdmin: false,
+  pendingRequestsCount: 0,
+  dismissedJoinBanners: new Set(),
 
   memory: [],
   history: [],

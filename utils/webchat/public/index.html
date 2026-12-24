@@ -121,6 +121,15 @@
         </div>
       </header>
 
+      <div id="join-requests-bar" class="join-requests-bar" hidden>
+        <span class="jr-ico" data-icon="userClock"></span>
+        <div class="jr-text">
+          <span id="jr-count-text"></span>
+          <button id="jr-review-btn" class="jr-review-link" type="button">Review</button>
+        </div>
+        <button id="jr-dismiss-btn" class="icon-btn sm" type="button" aria-label="Dismiss" data-icon="close"></button>
+      </div>
+
       <div id="notice" class="notice-banner" hidden></div>
 
       <div id="in-search" class="in-search-bar" hidden>
@@ -344,6 +353,21 @@
     </div>
     <input id="admins-search" class="modal-input" placeholder="Search admins…" autocomplete="off">
     <div id="admins-list" class="modal-list"></div>
+  </div>
+</div>
+
+<!-- Pending Join Requests Modal -->
+<div id="join-requests-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Pending requests</h3>
+      <button id="jr-modal-close" class="icon-btn sm" type="button" aria-label="Close" data-icon="close"></button>
+    </div>
+    <div id="jr-modal-bulk" class="jr-modal-bulk" hidden>
+      <button id="jr-reject-all" class="btn-secondary jr-bulk-btn" type="button">Reject all</button>
+      <button id="jr-approve-all" class="btn-primary jr-bulk-btn" type="button">Approve all</button>
+    </div>
+    <div id="jr-modal-list" class="modal-list"></div>
   </div>
 </div>
 
