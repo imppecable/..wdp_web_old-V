@@ -723,6 +723,21 @@ function quotedFromContext(inner) {
     };
 }
 
+// True sender JID of a message.
+// WhatsApp HistorySync WebMessageInfo puts the group sender on top-level
+// `m.participant` (leaving `m.key.participant` undefined); live messages set
+// `m.key.participant` (and Baileys v7 may also set `m.key.participantAlt`).
+// Never fall back to a group JID (`@g.us`) as the sender when no participant
+// is present — an unknown group sender stays empty instead of showing the
+// group's own numeric ID and avatar.
+function msgSenderOf(m) {
+    const part = m?.key?.participant || m?.participant || m?.key?.participantAlt || '';
+    if (part) return String(part);
+    const remote = String(m?.key?.remoteJid || '');
+    if (remote.endsWith('@g.us')) return '';
+    return remote;
+}
+
 // Quoted-reply descriptor from a full message (fallback for sent echoes
 // that do not carry contextInfo).
 function quotedDescriptor(msg) {
@@ -731,7 +746,7 @@ function quotedDescriptor(msg) {
     const media = extractMedia(inner);
     return {
         id: msg?.key?.id || '',
-        sender: msg?.key?.participant || msg?.key?.remoteJid || '',
+        sender: msgSenderOf(msg),
         pushName: msg?.pushName || '',
         text: media ? (media.caption || '') : (viewOnce ? '' : messageText(msg)),
         mediaKind: media ? media.kind : null,
@@ -898,7 +913,7 @@ function slimMessage(m, meta, meJids, opts) {
     return {
         id: m?.key?.id || '',
         fromMe: !!m?.key?.fromMe,
-        sender: m?.key?.participant || m?.key?.remoteJid || '',
+        sender: msgSenderOf(m),
         pushName: m?.pushName || '',
         memberLabel,
         text: meta?.editText != null ? meta.editText : (vo ? viewOnceLabel(vo) : (media ? media.caption : messageText(m, opts))),
@@ -955,6 +970,7 @@ module.exports = {
     extractMedia,
     msgTs,
     digits,
+    msgSenderOf,
     applyReaction,
     quotedFromContext,
     quotedDescriptor,

@@ -253,7 +253,7 @@ async function requestRemoteHistory(btn) {
 function rowSignature(m, cont) {
   const isJoinReqSys = !!(m.system && /requested to join\.$/i.test(String(m.text || '').trim()));
   return JSON.stringify([
-    m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts, m.pushName || '',
+    m.id || '', m.text || '', m.status, m.edited, m.deleted, m.ts, m.sender || '', m.pushName || '',
     m.memberLabel || '', m.avatarJid || '', m.mentionMap || null,
     m.reactions || null, m.poll || null, m.quoted?.id || '', m.quoted?.pushName || '',
     !!m.quoted?.viewOnce, cont, !!m.system, m.viewOnce || null,
@@ -329,7 +329,8 @@ export function renderMessages(scrollToBottomIfNear = true) {
 
       const cont = !!prev && !m.pending && !prev.pending &&
         !m.system && !prev.system &&
-        prev.sender === m.sender && prev.fromMe === m.fromMe &&
+        prev.fromMe === m.fromMe &&
+        (m.fromMe || (!!m.sender && prev.sender === m.sender)) &&
         !prev.media && !m.media && !prev.poll && !m.poll && !prev.viewOnce && !m.viewOnce &&
         (!m.ts || !prev.ts || m.ts - prev.ts < 10 * 60 * 1000);
 
@@ -458,7 +459,9 @@ function buildMessageRow(m, cont) {
     return sysRow;
   }
 
-  const showGroupAvatar = !m.fromMe && state.currentIsGroup && !!m.sender;
+  const hasRealSender = !!m.sender && !String(m.sender).endsWith('@g.us');
+  const showGroupAvatar = !m.fromMe && state.currentIsGroup && hasRealSender;
+  const showSenderHeader = !m.fromMe && state.currentIsGroup && !cont && (hasRealSender || !!m.pushName);
   const row = el(
     'div',
     `msg-row ${m.fromMe ? 'me' : 'them'}${cont ? ' cont' : ''}${showGroupAvatar ? ' has-group-av' : ''}`
@@ -477,26 +480,33 @@ function buildMessageRow(m, cont) {
   );
   attachSwipeReply(row, bubble, m);
 
+  if (showSenderHeader) {
+    const colorKey = (hasRealSender ? (m.avatarJid || m.sender) : m.pushName) || '';
+    const color = senderColor(colorKey);
+    const senderFallback = hasRealSender
+      ? (String(m.sender).endsWith('@s.whatsapp.net') ? '+' + m.sender.split('@')[0] : m.sender.split('@')[0])
+      : '';
+    const senderLabel = m.pushName || senderFallback;
+    if (senderLabel) {
+      const senderRow = el('div', 'msg-sender-row');
+      const senderEl = el('span', 'msg-sender', senderLabel);
+      senderEl.style.color = color;
+      senderRow.appendChild(senderEl);
+      if (m.memberLabel) {
+        const tagEl = el('span', 'msg-member-tag', m.memberLabel);
+        tagEl.style.setProperty('--tag-color', color);
+        senderRow.appendChild(tagEl);
+      }
+      bubble.appendChild(senderRow);
+    }
+  }
+
   if (m.forwarded && !m.deleted) {
     const fwdEl = el('div', 'msg-fwd');
     const fwdIco = el('span', 'msg-fwd-ico');
     fwdIco.innerHTML = iconHtml('forwardSmall');
     fwdEl.append(fwdIco, document.createTextNode('Forwarded'));
     bubble.appendChild(fwdEl);
-  }
-
-  if (showGroupAvatar && !cont) {
-    const color = senderColor(m.avatarJid || m.sender);
-    const senderRow = el('div', 'msg-sender-row');
-    const senderEl = el('span', 'msg-sender', m.pushName || m.sender.split('@')[0]);
-    senderEl.style.color = color;
-    senderRow.appendChild(senderEl);
-    if (m.memberLabel) {
-      const tagEl = el('span', 'msg-member-tag', m.memberLabel);
-      tagEl.style.setProperty('--tag-color', color);
-      senderRow.appendChild(tagEl);
-    }
-    bubble.appendChild(senderRow);
   }
 
   if (m.quoted) {
@@ -815,9 +825,9 @@ function mediaUrl(m) {
 }
 
 function renderMedia(m) {
-  const wrap = el('div', 'media-wrap');
-  const src = mediaUrl(m);
   const kind = m.media.kind;
+  const wrap = el('div', 'media-wrap' + (kind === 'sticker' ? ' sticker-wrap' : ''));
+  const src = mediaUrl(m);
 
   if (kind === 'image' || kind === 'sticker') {
     const img = el('img', 'media-img' + (kind === 'sticker' ? ' sticker' : ''));

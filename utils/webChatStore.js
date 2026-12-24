@@ -16,7 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const { openWebChatDb } = require('./webchat/sqliteDriver');
-const { messageText, msgTs, digits, unwrapMessage, cleanDisplayName } = require('./webChatText');
+const { messageText, msgTs, digits, msgSenderOf, unwrapMessage, cleanDisplayName } = require('./webChatText');
 
 const MAX_ROWS = 500000;
 const RETENTION_MS = 365 * 24 * 60 * 60 * 1000; // keep a year of history, like WhatsApp
@@ -111,6 +111,44 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
     // show up as ghost bubbles that do not exist on WhatsApp. Remove them.
     db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('❤️ Reaction');
     db.prepare('DELETE FROM webchat_messages WHERE text = ?').run('· Unsupported message ·');
+    // Self-heal legacy group rows whose sender was stored as the group's own @g.us JID
+    // (earlier builds ignored top-level HistorySync `msg.participant`). Recover real
+    // senders from saved raw frames when available, then clear any remaining @g.us senders.
+    function repairLegacyGroupSenders() {
+        try {
+            const badRaw = db.prepare(
+                `SELECT m.chat_jid, m.msg_id, r.body
+                   FROM webchat_messages m
+                   JOIN webchat_raw r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
+                  WHERE m.chat_jid LIKE '%@g.us' AND m.sender LIKE '%@g.us'`
+            ).all();
+            if (badRaw.length) {
+                const fixStmt = db.prepare(
+                    `UPDATE webchat_messages
+                        SET sender = ?, push_name = CASE WHEN push_name = '' AND ? <> '' THEN ? ELSE push_name END
+                      WHERE chat_jid = ? AND msg_id = ?`
+                );
+                for (const row of badRaw) {
+                    try {
+                        const parsed = JSON.parse(row.body);
+                        const realSender = msgSenderOf(parsed);
+                        if (realSender && !realSender.endsWith('@g.us')) {
+                            const realPush = cleanDisplayName(parsed?.pushName || '');
+                            fixStmt.run(realSender, realPush, realPush, row.chat_jid, row.msg_id);
+                        }
+                    } catch (_) {}
+                }
+            }
+            db.prepare(`UPDATE webchat_messages SET sender = '' WHERE chat_jid LIKE '%@g.us' AND sender LIKE '%@g.us'`).run();
+        } catch (_) {}
+    }
+    let storeReady;
+    if (db.driver === 'sql.js' && db.ready && typeof db.ready.then === 'function') {
+        storeReady = db.ready.then(() => { repairLegacyGroupSenders(); }).catch(() => {});
+    } else {
+        repairLegacyGroupSenders();
+        storeReady = db.ready || Promise.resolve();
+    }
     // Prune blank non-group ghost rows created by stale app-state pin actions (no messages, no timestamp, no preview).
     try {
         db.prepare(
@@ -278,11 +316,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             const text = messageText(msg, opts);
             if (!text) return;
             const push = cleanDisplayName(msg.pushName || '');
+            const sender = msgSenderOf(msg);
             insertStmt.run(
                 jid,
                 String(msg.key.id),
                 msg.key.fromMe ? 1 : 0,
-                msg.key.participant || jid,
+                sender,
                 push,
                 text,
                 msgTs(msg) || Date.now()
@@ -293,9 +332,12 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
             if (['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].some((k) => inner[k])) {
                 saveRaw(jid, String(msg.key.id), msgTs(msg) || Date.now(), msg);
             }
-            // Phonebook: remember the WhatsApp profile name of everyone who DMs us.
-            if (!msg.key.fromMe && push && !msg.key.participant) {
-                const num = digits(jid);
+            // Phonebook: remember the WhatsApp profile name of incoming senders (both 1:1 DMs
+            // and group participants), never attributing a member's pushName to a group JID.
+            const hasParticipant = !!(msg.key.participant || msg.participant || msg.key.participantAlt);
+            if (!msg.key.fromMe && push) {
+                const targetJid = hasParticipant ? sender : (!jid.endsWith('@g.us') ? jid : '');
+                const num = targetJid ? digits(targetJid) : '';
                 // A saved contact name (from the address book) always wins over a profile name.
                 if (num && !phonebook[num]?.saved && phonebook[num]?.name !== push) {
                     phonebook[num] = { name: push, updated: Date.now() };
@@ -1007,7 +1049,7 @@ function createWebChatStore({ dbPath, phonebookPath, log }) {
 
     return {
         get driver() { return db.driver || 'unknown'; },
-        ready: db.ready || Promise.resolve(),
+        ready: storeReady,
         logMessage,
         search,
         pageBefore,

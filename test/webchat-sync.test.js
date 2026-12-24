@@ -1752,6 +1752,170 @@ test('Mentions resolution (@LID -> name + isMe pill), silent control frame filte
     assert.equal(memberLabelOf(unwrapMessage({ extendedTextMessage: { text: 'yo', contextInfo: { memberLabel: { label: 'JuneX' } } } })), 'JuneX');
 });
 
+test('HistorySync top-level participant extraction, LID groupMetadata learning, +phone fallback & legacy @g.us DB self-heal', async (t) => {
+    const { msgSenderOf } = require('../utils/webChatText');
+    const { openWebChatDb } = require('../utils/webchat/sqliteDriver');
+    const GROUP_JID = '120363423796737468@g.us';
+    const OLIVE_LID = '144000111222333@lid';
+    const OLIVE_PN = '2348011112222@s.whatsapp.net';
+    const MIMI_LID = '144000444555666@lid';
+    const MIMI_PN = '2348033334444@s.whatsapp.net';
+    const ANON_LID = '144000777888999@lid';
+    const ANON_PN = '2348099988877@s.whatsapp.net';
+
+    // Unit checks for msgSenderOf
+    assert.equal(msgSenderOf({ key: { remoteJid: GROUP_JID, participant: OLIVE_LID } }), OLIVE_LID);
+    assert.equal(msgSenderOf({ key: { remoteJid: GROUP_JID }, participant: MIMI_LID }), MIMI_LID);
+    assert.equal(msgSenderOf({ key: { remoteJid: GROUP_JID, participantAlt: ANON_PN } }), ANON_PN);
+    assert.equal(msgSenderOf({ key: { remoteJid: GROUP_JID } }), '', 'missing group participant never falls back to @g.us');
+    assert.equal(msgSenderOf({ key: { remoteJid: OLIVE_PN } }), OLIVE_PN, 'DM still falls back to remoteJid');
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'june-webchat-hist-part-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const baseSec = Math.floor(Date.now() / 1000) - 500;
+
+    // Seed a pre-existing DB with corrupted legacy @g.us sender rows (as written by earlier builds)
+    const dbPath = path.join(dir, 'webchat.db');
+    const seedDb = openWebChatDb(dbPath);
+    seedDb.exec(`
+        CREATE TABLE IF NOT EXISTS webchat_messages (
+            chat_jid TEXT NOT NULL, msg_id TEXT NOT NULL, from_me INTEGER NOT NULL,
+            sender TEXT, push_name TEXT, text TEXT NOT NULL, ts INTEGER NOT NULL,
+            deleted INTEGER DEFAULT 0, PRIMARY KEY (chat_jid, msg_id)
+        );
+        CREATE TABLE IF NOT EXISTS webchat_raw (
+            chat_jid TEXT NOT NULL, msg_id TEXT NOT NULL, ts INTEGER NOT NULL,
+            body TEXT NOT NULL, PRIMARY KEY (chat_jid, msg_id)
+        );
+    `);
+    seedDb.prepare(
+        'INSERT INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted) VALUES (?, ?, 0, ?, ?, ?, ?, 0)'
+    ).run(GROUP_JID, 'LEGACY_PHOTO_RAW', GROUP_JID, '', 'Reproductive health topics', (baseSec - 30) * 1000);
+    seedDb.prepare(
+        'INSERT INTO webchat_raw (chat_jid, msg_id, ts, body) VALUES (?, ?, ?, ?)'
+    ).run(GROUP_JID, 'LEGACY_PHOTO_RAW', (baseSec - 30) * 1000, JSON.stringify({
+        key: { id: 'LEGACY_PHOTO_RAW', remoteJid: GROUP_JID, fromMe: false },
+        participant: OLIVE_LID,
+        message: { imageMessage: { caption: 'Reproductive health topics', mimetype: 'image/jpeg', contextInfo: { isForwarded: true, forwardingScore: 1 } } },
+        messageTimestamp: baseSec - 30,
+    }));
+    seedDb.prepare(
+        'INSERT INTO webchat_messages (chat_jid, msg_id, from_me, sender, push_name, text, ts, deleted) VALUES (?, ?, 0, ?, ?, ?, ?, 0)'
+    ).run(GROUP_JID, 'LEGACY_TEXT_NO_RAW', GROUP_JID, '', 'https://chat.whatsapp.com/ABC123', (baseSec - 20) * 1000);
+    if (seedDb.ready) await seedDb.ready;
+    seedDb.flush?.();
+    seedDb.close();
+
+    // Mock sock returns LID-addressed groupMetadata (p.id is @lid, p.phoneNumber is PN, p.lid is undefined!)
+    const mockSock = {
+        user: { id: '2348158109977:12@s.whatsapp.net', lid: '199999999999999:12@lid', name: 'Owner' },
+        groupMetadata: async (jid) => jid === GROUP_JID ? ({
+            id: GROUP_JID,
+            subject: 'IUTH 200l Nurses',
+            announce: false,
+            participants: [
+                { id: OLIVE_LID, phoneNumber: OLIVE_PN, admin: null },
+                { id: MIMI_LID, phoneNumber: MIMI_PN, admin: null },
+                { id: ANON_LID, phoneNumber: ANON_PN, admin: null },
+                { id: '199999999999999@lid', phoneNumber: '2348158109977@s.whatsapp.net', admin: null },
+            ],
+        }) : null,
+    };
+
+    const ctx = await startHarness({ sockRef: { current: mockSock }, dbDir: dir });
+    t.after(() => ctx.cleanup(true));
+
+    // Olive is saved in address book under her PN; Mimi only has a PUSH_NAME notify; Anon has neither!
+    ctx.handle.handleContacts([
+        { id: OLIVE_PN, name: 'Olive luth' },
+        { id: MIMI_PN, notify: 'Mimi' },
+    ], 'sync');
+
+    // HistorySync messages carry sender ONLY on top-level `m.participant` (key.participant is undefined)
+    ctx.handle.handleHistorySync({
+        syncType: 0,
+        chats: [{ id: GROUP_JID, name: 'IUTH 200l Nurses', conversationTimestamp: baseSec + 40 }],
+        messages: [
+            {
+                key: { id: 'HS_FWD_IMG', remoteJid: GROUP_JID, fromMe: false },
+                participant: OLIVE_LID,
+                pushName: '',
+                message: {
+                    imageMessage: {
+                        caption: 'Presentation list',
+                        mimetype: 'image/jpeg',
+                        contextInfo: { isForwarded: true, forwardingScore: 2 },
+                    },
+                },
+                messageTimestamp: baseSec + 10,
+            },
+            {
+                key: { id: 'HS_QUOTED_STICKER', remoteJid: GROUP_JID, fromMe: false },
+                participant: MIMI_LID,
+                pushName: '',
+                message: {
+                    stickerMessage: {
+                        mimetype: 'image/webp',
+                        contextInfo: {
+                            stanzaId: 'HS_FWD_IMG',
+                            participant: OLIVE_LID,
+                            quotedMessage: { audioMessage: { ptt: true, seconds: 5 } },
+                        },
+                    },
+                },
+                messageTimestamp: baseSec + 20,
+            },
+            {
+                key: { id: 'HS_ANON_TEXT', remoteJid: GROUP_JID, fromMe: false },
+                participant: ANON_LID,
+                pushName: '',
+                message: { conversation: 'Follow this link to join' },
+                messageTimestamp: baseSec + 30,
+            },
+        ],
+    });
+
+    // Opening the group warms groupAccess -> learns LID↔PN pairs BEFORE enrichQuotedNames runs!
+    const res = await ctx.get(`/api/messages?jid=${encodeURIComponent(GROUP_JID)}`);
+    const byId = new Map(res.messages.map((m) => [m.id, m]));
+
+    // 1. Legacy raw-backed row self-healed from @g.us to Olive luth!
+    const legPhoto = byId.get('LEGACY_PHOTO_RAW');
+    assert.equal(legPhoto?.sender, OLIVE_LID, 'legacy media row recovered real participant from webchat_raw');
+    assert.equal(legPhoto?.pushName, 'Olive luth', 'recovered sender resolved to saved contact name');
+    assert.equal(legPhoto?.avatarJid, OLIVE_PN, 'recovered sender avatarJid canonicalized to PN');
+
+    // 2. Legacy text-only row without webchat_raw NEVER exposes group JID as sender or avatar
+    const legText = byId.get('LEGACY_TEXT_NO_RAW');
+    assert.equal(legText?.sender, '', 'legacy text row cleared @g.us sender instead of showing group ID');
+    assert.ok(!legText?.avatarJid, 'legacy text row has no bogus group avatarJid');
+
+    // 3. HistorySync top-level participant messages resolve saved name, pushName, and +phone cleanly
+    const fwdImg = byId.get('HS_FWD_IMG');
+    assert.equal(fwdImg?.sender, OLIVE_LID);
+    assert.equal(fwdImg?.pushName, 'Olive luth');
+    assert.equal(fwdImg?.avatarJid, OLIVE_PN);
+    assert.equal(fwdImg?.forwarded, true);
+
+    const sticker = byId.get('HS_QUOTED_STICKER');
+    assert.equal(sticker?.sender, MIMI_LID);
+    assert.equal(sticker?.pushName, 'Mimi', 'unsaved group sender resolved from notify/phonebook across LID↔PN');
+    assert.equal(sticker?.avatarJid, MIMI_PN);
+    assert.equal(sticker?.media?.kind, 'sticker');
+    assert.equal(sticker?.quoted?.pushName, 'Olive luth', 'quoted sender resolved to saved contact name');
+
+    const anon = byId.get('HS_ANON_TEXT');
+    assert.equal(anon?.sender, ANON_LID);
+    assert.equal(anon?.pushName, '+2348099988877', 'unknown unsaved LID member formats linked +phone instead of raw LID');
+    assert.equal(anon?.avatarJid, ANON_PN);
+
+    // Sanity check: ZERO messages in the response contain @g.us in sender or avatarJid
+    for (const m of res.messages) {
+        assert.ok(!String(m.sender || '').endsWith('@g.us'), `message ${m.id} must not have @g.us sender`);
+        assert.ok(!String(m.avatarJid || '').endsWith('@g.us'), `message ${m.id} must not have @g.us avatarJid`);
+    }
+});
+
 
 
 

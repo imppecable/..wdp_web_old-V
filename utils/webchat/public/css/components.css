@@ -786,7 +786,7 @@
 }
 
 .msg-sender-row {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
@@ -818,7 +818,7 @@
 }
 
 .msg-fwd {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 4px;
   font-size: 0.74rem;
@@ -1113,12 +1113,31 @@
 }
 
 .media-img.sticker {
-  min-width: 110px;
-  min-height: 110px;
-  max-width: 168px;
-  max-height: 168px;
+  min-width: 72px;
+  min-height: 72px;
+  max-width: 120px;
+  max-height: 120px;
+  width: auto;
+  height: auto;
   object-fit: contain;
   background: transparent;
+  cursor: default;
+}
+
+.bubble:not(.sticker-bubble) .media-img.sticker {
+  max-width: 112px;
+  max-height: 112px;
+}
+
+@media (max-width: 520px) {
+  .media-img.sticker {
+    max-width: 112px;
+    max-height: 112px;
+  }
+  .bubble:not(.sticker-bubble) .media-img.sticker {
+    max-width: 104px;
+    max-height: 104px;
+  }
 }
 
 /* Floating borderless sticker bubbles (matches WhatsApp Web) */
@@ -1138,6 +1157,7 @@
 }
 
 .bubble.sticker-bubble .msg-sender-row {
+  display: inline-flex;
   background: var(--bg-bubble-them);
   padding: 4px 10px;
   border-radius: 10px;

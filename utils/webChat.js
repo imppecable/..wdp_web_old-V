@@ -47,7 +47,7 @@ const pollCrypto = require('./webChatPoll');
 const {
     unwrapMessage, extractMedia, slimMessage, msgTs, STATUS, normalizeStatus,
     extractMessageStatus, cleanDisplayName, applyReaction, quotedFromContext,
-    quotedDescriptor, editedTextFromProtocol, digits, protoTypeOf, secretEditOf,
+    quotedDescriptor, editedTextFromProtocol, digits, msgSenderOf, protoTypeOf, secretEditOf,
     messageText, mediaKindOf, isSilentRow, extractMentions, isSystemStub,
     isSystemNoticeText, normalizeStubNoticeText, forwardedNewsletterOf,
     memberLabelOf, isForwardedMsg, isViewOnceMsg, viewOnceInfo, viewOnceLabel,
@@ -574,10 +574,11 @@ function attachChatUI(app, deps) {
         } catch (_) {}
     }
 
-    // Messages often carry the chat's other address (LID ↔ PN) — learn it.
+    // Messages often carry the chat's or sender's other address (LID ↔ PN) — learn both.
     function linkKey(key) {
         try {
             if (key?.remoteJid && key?.remoteJidAlt) getJidMap().link(key.remoteJid, key.remoteJidAlt);
+            if (key?.participant && key?.participantAlt) getJidMap().link(key.participant, key.participantAlt);
         } catch (_) {}
     }
 
@@ -1068,6 +1069,20 @@ function attachChatUI(app, deps) {
         }
     }
 
+    // Learn LID ↔ PN pairs from Baileys GroupParticipant entries.
+    // In LID-addressed groups Baileys puts the LID in `p.id` and PN in `p.phoneNumber`
+    // (leaving `p.lid` undefined); in PN-addressed groups `p.id` is PN and `p.lid` is LID.
+    function learnGroupParticipants(participants) {
+        if (!Array.isArray(participants)) return;
+        for (const p of participants) {
+            if (!p) continue;
+            const id = String(p.id || '');
+            const lid = p.lid || (id.endsWith('@lid') ? id : '');
+            const pn = p.phoneNumber || (id.endsWith('@s.whatsapp.net') ? id : '');
+            if (lid && pn) handleLidMapping({ lid, pn });
+        }
+    }
+
     // Group metadata updates (groups.upsert / groups.update / groupFetchAllParticipating).
     function handleGroups(groups, source) {
         try {
@@ -1082,14 +1097,7 @@ function attachChatUI(app, deps) {
                 const canon = getJidMap().canonical(jid);
                 const subject = typeof g.subject === 'string' ? g.subject.trim() : '';
                 if (subject) groupNames.set(canon, subject);
-                // Learn LID ↔ PN pairs from group participants when present.
-                if (Array.isArray(g.participants)) {
-                    for (const p of g.participants) {
-                        if (p?.lid && (p.phoneNumber || (String(p.id || '').endsWith('@s.whatsapp.net') && p.id))) {
-                            handleLidMapping({ lid: p.lid, pn: p.phoneNumber || p.id });
-                        }
-                    }
-                }
+                learnGroupParticipants(g.participants);
                 const ts = toTsMs(g.conversationTimestamp || g.subjectTime || g.creation || 0);
                 if (typeof g.suspended === 'boolean') chatStore.setFlag(canon, 'suspended', g.suspended);
                 chatStore.upsertChat?.({
@@ -1114,8 +1122,9 @@ function attachChatUI(app, deps) {
     function formatGroupPreviewSender(senderJid, pushName) {
         try {
             const raw = String(senderJid || '').trim();
+            if (raw.endsWith('@g.us') || raw.endsWith('@newsletter')) return '';
             const canon = raw ? canonicalChat(raw) : '';
-            if (canon && myDigits().has(digits(canon))) return '';
+            if (canon && (canon.endsWith('@g.us') || myDigits().has(digits(canon)))) return '';
             // 1. Saved contact name (phonebook) wins — no "~" prefix (matches WhatsApp).
             if (canon) {
                 const entry = chatStore.phonebookEntry?.(canon) || (raw !== canon ? chatStore.phonebookEntry?.(raw) : null);
@@ -2258,8 +2267,49 @@ function attachChatUI(app, deps) {
         if (!jid) return null;
         const canon = canonicalChat(jid);
         if (!canon || canon.endsWith('@g.us') || canon.endsWith('@newsletter')) return null;
-        const entry = chatStore.phonebookEntry?.(canon);
-        return entry?.saved ? cleanDisplayName(entry.name) || null : null;
+        const cands = [canon, String(jid), ...getJidMap().related(jid)];
+        for (const c of cands) {
+            if (!c || c.endsWith('@g.us') || c.endsWith('@newsletter')) continue;
+            const entry = chatStore.phonebookEntry?.(c);
+            if (entry?.saved) {
+                const clean = cleanDisplayName(entry.name);
+                if (clean) return clean;
+            }
+        }
+        return null;
+    }
+
+    // Resolve the display label for an incoming group sender (or group quoted sender):
+    // 1. Saved address-book contact name (wins over raw push names).
+    // 2. Clean non-numeric push name from the message, contacts notify, phonebook, or prior messages.
+    // 3. Formatted +phone number when a PN JID is known (preferring PN over raw LID).
+    // Never returns a group JID (@g.us) or blank/invisible characters.
+    function resolveGroupSenderName(senderJid, rawPushName) {
+        const raw = String(senderJid || '').trim();
+        if (raw && !raw.endsWith('@g.us') && !raw.endsWith('@newsletter')) {
+            const saved = savedContactName(raw);
+            if (saved) return saved;
+        }
+        const cleanMsgPush = cleanDisplayName(rawPushName || '');
+        if (cleanMsgPush && !/^\+?\d{6,}$/.test(cleanMsgPush)) return cleanMsgPush;
+        if (raw && !raw.endsWith('@g.us') && !raw.endsWith('@newsletter')) {
+            const canon = canonicalChat(raw);
+            const cands = Array.from(new Set([canon, raw, ...getJidMap().related(raw)].filter(
+                (c) => c && !c.endsWith('@g.us') && !c.endsWith('@newsletter')
+            )));
+            for (const c of cands) {
+                const n = cleanDisplayName(notifyNames.get(c) || '');
+                if (n) return n;
+                const pb = chatStore.phonebookEntry?.(c);
+                const pbName = pb?.name ? cleanDisplayName(pb.name) : '';
+                if (pbName) return pbName;
+                const sn = cleanDisplayName(chatStore.senderName?.(c) || '');
+                if (sn) return sn;
+            }
+            const pn = cands.find((c) => c.endsWith('@s.whatsapp.net') && digits(c));
+            if (pn) return `+${digits(pn)}`;
+        }
+        return cleanMsgPush || '';
     }
 
     function viewOnceFromTextFallback(text) {
@@ -2473,23 +2523,32 @@ function attachChatUI(app, deps) {
         const dmSavedName = !isGroup ? savedContactName(canon) : null;
         const memberLabels = isGroup ? (chatStore.getMemberLabels?.(canon) || new Map()) : null;
         for (const d of dtos) {
+            // Never let a group JID (@g.us) leak as a group message sender or avatar.
+            if (isGroup && d.sender && String(d.sender).endsWith('@g.us')) {
+                d.sender = '';
+                d.avatarJid = '';
+            }
             // Saved address-book contact names always win over raw WhatsApp pushNames
             // on both incoming sender labels and quoted reply cards.
             if (!d.fromMe && !d.system) {
-                const senderSaved = isGroup ? savedContactName(d.sender) : dmSavedName;
-                if (senderSaved) d.pushName = senderSaved;
-                if (isGroup && d.sender) {
-                    const senderCanon = canonicalChat(d.sender);
-                    d.avatarJid = senderCanon || d.sender;
-                    if (!d.memberLabel && memberLabels && memberLabels.size) {
-                        let lbl = memberLabels.get(senderCanon) || memberLabels.get(d.sender) || null;
-                        if (!lbl) {
-                            for (const rj of getJidMap().related(d.sender)) {
-                                if (memberLabels.has(rj)) { lbl = memberLabels.get(rj); break; }
+                if (isGroup) {
+                    const resolved = resolveGroupSenderName(d.sender, d.pushName);
+                    if (resolved) d.pushName = resolved;
+                    if (d.sender) {
+                        const senderCanon = canonicalChat(d.sender);
+                        d.avatarJid = (senderCanon && !senderCanon.endsWith('@g.us')) ? senderCanon : d.sender;
+                        if (!d.memberLabel && memberLabels && memberLabels.size) {
+                            let lbl = memberLabels.get(senderCanon) || memberLabels.get(d.sender) || null;
+                            if (!lbl) {
+                                for (const rj of getJidMap().related(d.sender)) {
+                                    if (memberLabels.has(rj)) { lbl = memberLabels.get(rj); break; }
+                                }
                             }
+                            if (lbl) d.memberLabel = lbl;
                         }
-                        if (lbl) d.memberLabel = lbl;
                     }
+                } else if (dmSavedName) {
+                    d.pushName = dmSavedName;
                 }
             }
             if (!d.system && !d.deleted && d.text) {
@@ -2510,7 +2569,9 @@ function attachChatUI(app, deps) {
                             const idx = chatStore.getIndexed?.(j, d.quoted.id);
                             if (idx) {
                                 d.quoted.fromMe = !!idx.fromMe;
-                                if (!d.quoted.sender && idx.sender) d.quoted.sender = idx.sender;
+                                if (!d.quoted.sender && idx.sender && !String(idx.sender).endsWith('@g.us')) {
+                                    d.quoted.sender = idx.sender;
+                                }
                                 break;
                             }
                         }
@@ -2518,21 +2579,32 @@ function attachChatUI(app, deps) {
                 }
                 if (qm) {
                     d.quoted.fromMe = !!qm.key?.fromMe;
-                    if (!d.quoted.sender) d.quoted.sender = qm.key?.participant || qm.key?.remoteJid || '';
+                    if (!d.quoted.sender) d.quoted.sender = msgSenderOf(qm);
                     if (!d.quoted.pushName && qm.pushName) d.quoted.pushName = qm.pushName;
+                }
+                if (isGroup && d.quoted.sender && String(d.quoted.sender).endsWith('@g.us')) {
+                    d.quoted.sender = '';
                 }
                 const quotedIsMe = d.quoted.fromMe === true ||
                     (d.quoted.fromMe !== false && !!d.quoted.sender && mine.has(digits(d.quoted.sender)));
                 if (quotedIsMe) {
                     d.quoted.pushName = 'You';
                     d.quoted.fromMe = true;
-                } else {
-                    const targetJid = isGroup ? canonicalChat(d.quoted.sender) : canon;
-                    const saved = isGroup ? savedContactName(targetJid) : dmSavedName;
-                    if (saved) {
-                        d.quoted.pushName = saved;
+                } else if (isGroup) {
+                    const resolvedQ = resolveGroupSenderName(d.quoted.sender, d.quoted.pushName);
+                    if (resolvedQ) {
+                        d.quoted.pushName = resolvedQ;
                     } else if (!cleanDisplayName(d.quoted.pushName)) {
-                        d.quoted.pushName = chatDisplayName(targetJid, null) ||
+                        const targetJid = d.quoted.sender ? canonicalChat(d.quoted.sender) : '';
+                        d.quoted.pushName = (targetJid && !targetJid.endsWith('@g.us'))
+                            ? (chatDisplayName(targetJid, null) || String(d.quoted.sender).split('@')[0])
+                            : 'Message';
+                    }
+                } else {
+                    if (dmSavedName) {
+                        d.quoted.pushName = dmSavedName;
+                    } else if (!cleanDisplayName(d.quoted.pushName)) {
+                        d.quoted.pushName = chatDisplayName(canon, null) ||
                             String(d.quoted.sender || canon).split('@')[0];
                     }
                 }
@@ -2579,6 +2651,7 @@ function attachChatUI(app, deps) {
             }
             const oldDtos = page.map((r) => dbRowToDto(r, oldMetas.get(r.id) || {}, mineOld))
                 .filter((d) => !d.hidden);
+            if (jid.endsWith('@g.us')) await groupAccess(jid);
             applyDmStatusInference(oldDtos, canonJid);
             enrichQuotedNames(oldDtos, jids, canonJid, mineOld);
             return res.json({
@@ -2631,6 +2704,7 @@ function attachChatUI(app, deps) {
             .filter((d) => !d.hidden) // protocol rows are not shown; the target carries the state
             .sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.id).localeCompare(String(b.id)))
             .slice(-limit);
+        const access = jid.endsWith('@g.us') ? await groupAccess(jid) : null;
         applyDmStatusInference(dtos, canonJid);
         enrichQuotedNames(dtos, jids, canonJid, mine);
         // Cursor = oldest message on screen. With nothing in memory, ask the
@@ -2639,7 +2713,6 @@ function attachChatUI(app, deps) {
         const cursorId = dtos.length ? dtos[0].id : '';
         const hasMore = all.length > list.length
             || (cursorTs > 0 && chatStore.pageBefore(jids, cursorTs, 1, cursorId).length > 0);
-        const access = jid.endsWith('@g.us') ? await groupAccess(jid) : null;
         const blocked = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBlockedChat(canonJid);
         const isBusiness = !canonJid.endsWith('@g.us') && !canonJid.endsWith('@newsletter') && isBusinessChat(canonJid);
         const suspended = canonJid.endsWith('@g.us') && isSuspendedGroup(canonJid);
@@ -3020,7 +3093,8 @@ function attachChatUI(app, deps) {
                     const msgs = store?.messages?.get(k);
                     if (!msgs || !msgs.size) continue;
                     const last = Array.from(msgs.values()).filter((m) => m?.key).pop();
-                    lastMessages = lastMessageForSync(k, last?.key?.id, last?.key?.fromMe, last?.key?.participant, msgTs(last));
+                    const lastPart = last?.key?.participant || last?.participant || last?.key?.participantAlt || null;
+                    lastMessages = lastMessageForSync(k, last?.key?.id, last?.key?.fromMe, lastPart, msgTs(last));
                     if (lastMessages) break;
                 }
                 // Archived chats are often not in memory any more; use the newest stored message.
@@ -3028,7 +3102,7 @@ function attachChatUI(app, deps) {
                     for (const k of getJidMap().related(canon)) {
                         const lk = chatStore.latestKey(k);
                         if (!lk) continue;
-                        const participant = lk.sender && lk.sender !== k ? lk.sender : null;
+                        const participant = lk.sender && lk.sender !== k && !String(lk.sender).endsWith('@g.us') ? lk.sender : null;
                         lastMessages = lastMessageForSync(k, lk.id, lk.fromMe, participant, lk.ts);
                         if (lastMessages) break;
                     }
@@ -3135,14 +3209,15 @@ function attachChatUI(app, deps) {
                 const msgs = store?.messages?.get(k);
                 if (!msgs || !msgs.size) continue;
                 const last = Array.from(msgs.values()).filter((m) => m?.key).pop();
-                lastMessages = lastMessageForSync(k, last?.key?.id, last?.key?.fromMe, last?.key?.participant, msgTs(last));
+                const lastPart = last?.key?.participant || last?.participant || last?.key?.participantAlt || null;
+                lastMessages = lastMessageForSync(k, last?.key?.id, last?.key?.fromMe, lastPart, msgTs(last));
                 if (lastMessages) break;
             }
             if (!lastMessages) {
                 for (const k of related) {
                     const lk = chatStore.latestKey(k);
                     if (!lk) continue;
-                    const participant = lk.sender && lk.sender !== k ? lk.sender : null;
+                    const participant = lk.sender && lk.sender !== k && !String(lk.sender).endsWith('@g.us') ? lk.sender : null;
                     lastMessages = lastMessageForSync(k, lk.id, lk.fromMe, participant, lk.ts);
                     if (lastMessages) break;
                 }
@@ -3302,7 +3377,7 @@ function attachChatUI(app, deps) {
             const voterPn = myPnJid();
             const sock = getSock();
             if (!sock || !voterPn) return res.status(503).json({ ok: false, error: 'bot is not connected' });
-            const creatorRaw = found.msg.key.fromMe ? (myLidJid() || voterPn) : (found.msg.key.participant || found.msg.key.remoteJid);
+            const creatorRaw = found.msg.key.fromMe ? (myLidJid() || voterPn) : (msgSenderOf(found.msg) || found.msg.key.remoteJid);
             const creatorJid = creatorRaw.endsWith('@lid')
                 ? creatorRaw
                 : (jidCandidates(creatorRaw).find((j) => j.endsWith('@lid')) || creatorRaw);
@@ -3849,6 +3924,7 @@ function attachChatUI(app, deps) {
             const silent = opts?.silent === true;
             // Learn LID ↔ PN pairs from the message's alternate address.
             linkKey(msg?.key);
+            if (msg?.participant && msg?.key?.participantAlt) getJidMap().link(msg.participant, msg.key.participantAlt);
             if (msg?.verifiedBizName && msg?.key?.remoteJid && !msg.key.remoteJid.endsWith('@g.us') && msg.key.remoteJid !== 'status@broadcast') {
                 const bizChat = canonicalChat(msg.key.remoteJid);
                 chatStore.setFlag(msg.key.remoteJid, 'business', true);
@@ -4033,6 +4109,7 @@ function attachChatUI(app, deps) {
         if (sock && typeof sock.groupMetadata === 'function') {
             try {
                 const meta = await withTimeout(sock.groupMetadata(jid), 4000);
+                learnGroupParticipants(meta?.participants);
                 const mine = myDigits();
                 const me = (meta?.participants || []).find((p) => {
                     const ids = [p?.id, p?.lid, p?.phoneNumber].filter(Boolean).map(String);
@@ -4234,7 +4311,7 @@ function attachChatUI(app, deps) {
         const chat = canonicalChat(creation.remoteJid);
         const meta = chatStore.getMsgMeta(chat, String(creation.id));
         if (!meta?.poll || !meta.pollSecret) return;
-        const voterRaw = msg.key.fromMe ? myPnJid() : (msg.key.participant || msg.key.remoteJid);
+        const voterRaw = msg.key.fromMe ? myPnJid() : (msgSenderOf(msg) || msg.key.remoteJid);
         if (!voterRaw) return;
         // Baileys #2342: WhatsApp encrypts with LID for the creator and PN for
         // the voter in 1:1 chats — try every known address combination.
